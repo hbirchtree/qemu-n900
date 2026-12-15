@@ -11,38 +11,7 @@
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
  */
 
-#define MS_BIND     4096
-#define MS_MOVE     8192
-#define O_WRONLY    1
-#define O_RDWR      2
-#define O_CREAT     0100
-#define S_IFCHR     0020000
-
-enum {
-    SYS_exit = 1, SYS_fork = 2, SYS_read = 3, SYS_write = 4, SYS_open = 5,
-    SYS_close = 6, SYS_execve = 11, SYS_chdir = 12, SYS_mount = 21,
-    SYS_access = 33, SYS_dup2 = 63, SYS_setsid = 66, SYS_chroot = 61,
-    SYS_ioctl = 54, SYS_nanosleep = 162, SYS_getdents64 = 217,
-    SYS_inotify_init = 316, SYS_inotify_add_watch = 317, SYS_openat = 322,
-};
-
-static long syscall5(long n, long a, long b, long c, long d, long e)
-{
-    register long r7 asm("r7") = n;
-    register long r0 asm("r0") = a;
-    register long r1 asm("r1") = b;
-    register long r2 asm("r2") = c;
-    register long r3 asm("r3") = d;
-    register long r4 asm("r4") = e;
-
-    asm volatile("svc #0" : "+r"(r0)
-                 : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4)
-                 : "memory", "cc");
-    return r0;
-}
-
-#define SYS(n, a, b, c, d, e) \
-    syscall5(SYS_##n, (long)(a), (long)(b), (long)(c), (long)(d), (long)(e))
+#include "sys.h"
 
 static void print(const char *s)
 {
@@ -65,13 +34,6 @@ static void print_number(long n)
         n /= 10;
     } while (n && i);
     print(buf + i);
-}
-
-static void sleep_ms(long ms)
-{
-    long ts[2] = { ms / 1000, ms % 1000 * 1000000 };
-
-    SYS(nanosleep, ts, 0, 0, 0, 0);
 }
 
 static void copy_string(char *dst, const char *src)
@@ -321,6 +283,7 @@ __attribute__((used)) void start(long *sp)
     if (shell) {
         debug_shell(envp);
     }
+    keyboard();
     SYS(execve, argv[0], argv, envp, 0, 0);
     print("overlay: cannot run /sbin/preinit\n");
     for (;;) {

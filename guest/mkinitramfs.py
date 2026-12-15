@@ -12,6 +12,8 @@ OVERLAY = {
     "libGLESv2.so": "/usr/lib/libGLESv2.so",
     # Not part of the firmware, but of the package libgles1-sgx-img
     "libGLES_CM.so": "?/usr/lib/libGLES_CM.so",
+    # Layout of the full-size keyboard, see keyboard.c
+    "keyboard-layout": "/usr/share/X11/xkb/symbols/inet",
     # Reports a modem without a SIM card instead of a broken modem
     "nomodem": "/usr/sbin/sscd",
     # Ethernet as a network for Maemo's connectivity daemon

@@ -25,7 +25,7 @@
     user-select: none; -webkit-user-select: none; }
   button.on { background: #1d5fa8; border-color: #3a86d8; }
   button:focus-visible { outline: 2px solid #6cb2ff; }
-  #typing { position: absolute; bottom: 0; left: 0; width: 1px; height: 1px;
+  #typing, #keys { position: absolute; bottom: 0; left: 0; width: 1px; height: 1px;
     opacity: 0; border: 0; padding: 0; font-size: 16px; }
   @media (max-height: 420px) { button { padding: 5px 9px; font-size: 13px; } }
 </style>
@@ -35,11 +35,13 @@
   <video id="screen" autoplay playsinline></video>
   <input id="typing" autocapitalize="off" autocomplete="off" autocorrect="off"
     spellcheck="false" aria-label="Text for the N900">
+  <input id="keys" type="password" autocomplete="off" tabindex="-1"
+    aria-label="Keyboard of the N900. It takes all keys; Ctrl+Alt+G releases them.">
   <div id="hint" role="status"></div>
   <div id="start"><button id="go">Connect</button><div id="status" role="status"></div></div>
 </div>
 <div id="bar">
-  <button data-key="esc">Power</button>
+  <button data-key="power">Power</button>
   <button data-key="f2">Lock</button>
   <button data-key="f1">Slide</button>
   <button data-key="f7">Vol −</button>
@@ -54,7 +56,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const screenEl = $("screen"), typing = $("typing");
+const screenEl = $("screen"), typing = $("typing"), keys = $("keys");
 const key = location.hash.slice(1);
 let peer = null, channel = null, session = null, micSender = null;
 
@@ -117,6 +119,7 @@ async function connect() {
       if (pc.connectionState === "connected") {
         $("start").style.display = "none";
         screenEl.play().catch(() => {});
+        if (matchMedia("(pointer: fine)").matches) keys.focus();
       } else if (["failed", "disconnected"].includes(pc.connectionState)) {
         disconnect();
         showStart("Connection lost");
@@ -174,6 +177,7 @@ screenEl.addEventListener("pointerdown", e => {
   finger = e.pointerId;
   screenEl.setPointerCapture(finger);
   touch(e, true);
+  if (e.pointerType === "mouse") keys.focus();
   e.preventDefault();
 });
 screenEl.addEventListener("pointermove", e => {
@@ -210,45 +214,78 @@ for (const b of document.querySelectorAll("[data-key]")) {
   b.addEventListener("blur", () => set(false));
 }
 
-/* Hardware keyboard: characters by meaning, the rest by key */
+/*
+ * Hardware keyboard: characters by meaning, so that every layout works, and
+ * the rest by key. The N900 repeats keys by itself. Buttons below the screen
+ * that were reached with the Tab key keep the browser's own keys.
+ *
+ * What is not handled here ends up in a hidden text field: accents that a dead
+ * key and a letter make together, and on-screen keyboards of phones. With a
+ * hardware keyboard, the field is one for passwords, because input methods for
+ * Asian languages leave those alone.
+ */
 const special = {
   ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
-  Enter: "ret", Backspace: "backspace", Escape: "esc", F1: "f1", F2: "f2",
-  F3: "f3", F4: "f4", F5: "f5", F6: "f6", F7: "f7", F8: "f8",
+  Enter: "ret", Backspace: "backspace", Escape: "esc", Tab: "tab",
+  Delete: "delete", Insert: "insert", Home: "home", End: "end",
+  PageUp: "pgup", PageDown: "pgdn", ContextMenu: "compose", PrintScreen: "print",
+  Alt: "alt", F1: "f1", F2: "f2", F3: "f3", F4: "f4", F5: "f5", F6: "f6",
+  F7: "f7", F8: "f8", F9: "f9", F10: "f10",
 };
-const pressed = new Map();
+const sides = {
+  ShiftLeft: "shift", ShiftRight: "shift_r", ControlLeft: "ctrl",
+  ControlRight: "ctrl_r",
+};
+const pressed = new Map(); // key of the computer: message that pressed it
+function press(code, message) {
+  if (pressed.has(code)) return;
+  pressed.set(code, message);
+  send(message);
+}
+function release(code) {
+  const message = pressed.get(code);
+  if (!message) return;
+  pressed.delete(code);
+  const [type, [what]] = Object.entries(message)[0];
+  send({ [type]: [what, false] });
+}
+function releaseAll() {
+  for (const code of [...pressed.keys()]) release(code);
+}
 addEventListener("keydown", e => {
-  if (!channel || e.isComposing || e.key === "Unidentified" || e.metaKey) return;
-  if (e.target.tagName === "BUTTON" && (e.key === "Enter" || e.key === " ")) {
+  if (!channel || e.isComposing || e.metaKey) return;
+  if (document.activeElement && $("bar").contains(document.activeElement)) {
     return;
   }
-  let name = special[e.key];
-  if (!name && /^[a-z ]$/.test(e.key)) name = e.key === " " ? "spc" : e.key;
-  if (!name && e.ctrlKey && /^[a-z]$/i.test(e.key)) name = e.key.toLowerCase();
-  if (name) {
-    if (!pressed.has(e.code)) {
-      if (e.ctrlKey) send({ key: ["ctrl", true] });
-      send({ key: [name, true] });
-      pressed.set(e.code, name);
-    }
-  } else if (e.key.length === 1) {
-    send({ text: e.key });
+  if (e.ctrlKey && e.altKey && e.code === "KeyG" &&
+      !e.getModifierState("AltGraph")) { // way out without a mouse
+    releaseAll();
+    $("bar").querySelector("button").focus();
+  } else if (e.key === "F11") {
+    if (!e.repeat) toggleFullScreen();
+  } else if (e.key === "AltGraph") {
+    // Windows reports Ctrl and Alt before it
+    for (const code of ["ControlLeft", "AltLeft", "AltRight"]) release(code);
+  } else if (sides[e.code] && (e.key === "Shift" || e.key === "Control")) {
+    press(e.code, { key: [sides[e.code], true] });
+  } else if (special[e.key]) {
+    press(e.code, { key: [special[e.key], true] });
+  } else if ([...e.key].length === 1) {
+    press(e.code, { character: [e.key, true] });
   } else {
-    return;
+    return; // "Dead", "Unidentified", "Process", and F12 for the browser
   }
   e.preventDefault();
 });
 addEventListener("keyup", e => {
-  if (e.key === "Control") send({ key: ["ctrl", false] });
-  if (!pressed.has(e.code)) return;
-  send({ key: [pressed.get(e.code), false] });
-  pressed.delete(e.code);
+  release(e.code);
+  // Systems lose the end of some combinations
+  if (e.key === "Shift" && !e.shiftKey) {
+    release("ShiftLeft");
+    release("ShiftRight");
+  }
 });
-addEventListener("blur", () => {
-  for (const name of pressed.values()) send({ key: [name, false] });
-  send({ key: ["ctrl", false] });
-  pressed.clear();
-});
+addEventListener("blur", releaseAll);
 
 /* On-screen keyboards of phones only report text */
 $("keyboard").addEventListener("click", () => {
@@ -256,23 +293,25 @@ $("keyboard").addEventListener("click", () => {
 });
 typing.addEventListener("focus", () => $("keyboard").classList.add("on"));
 typing.addEventListener("blur", () => $("keyboard").classList.remove("on"));
-typing.value = " "; // something to delete
-typing.addEventListener("input", e => {
-  if (e.inputType && e.inputType.startsWith("delete")) {
-    send({ text: "\b" });
-  } else if (e.inputType === "insertLineBreak") {
-    send({ text: "\n" });
-  } else if (e.data && !e.isComposing) {
+for (const field of [typing, keys]) {
+  field.value = " "; // something to delete
+  field.addEventListener("input", e => {
+    if (e.inputType && e.inputType.startsWith("delete")) {
+      send({ text: "\b" });
+    } else if (e.inputType === "insertLineBreak") {
+      send({ text: "\n" });
+    } else if (e.data && !e.isComposing) {
+      send({ text: e.data });
+    } else {
+      return;
+    }
+    field.value = " ";
+  });
+  field.addEventListener("compositionend", e => {
     send({ text: e.data });
-  } else {
-    return;
-  }
-  typing.value = " ";
-});
-typing.addEventListener("compositionend", e => {
-  send({ text: e.data });
-  typing.value = " ";
-});
+    field.value = " ";
+  });
+}
 
 /*
  * Accelerometer. Browsers report the reaction to gravity in m/s², with axes
@@ -334,15 +373,24 @@ $("mic").addEventListener("click", async () => {
   $("mic").classList.toggle("on", !!micSender.track);
 });
 
-$("full").addEventListener("click", async () => {
+async function toggleFullScreen() {
   if (document.fullscreenElement) return document.exitFullscreen();
   const root = document.documentElement;
   if (!root.requestFullscreen) return;
   await root.requestFullscreen();
+  // Chromium then also gives us Esc, Ctrl+W and what else it keeps to itself;
+  // holding Esc leaves the full screen
+  if (navigator.keyboard && navigator.keyboard.lock) {
+    navigator.keyboard.lock().catch(() => {});
+  }
   if (screen.orientation && screen.orientation.lock) {
     screen.orientation.lock("landscape").catch(() => {});
   }
-});
+}
+$("full").addEventListener("click", toggleFullScreen);
+
+// A click on a button must not take the keyboard away from the screen
+$("bar").addEventListener("mousedown", e => e.preventDefault());
 
 $("go").addEventListener("click", connect);
 addEventListener("pagehide", disconnect);

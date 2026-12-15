@@ -15,7 +15,10 @@ DISPATCH := ../qemu/hw/arm/n900_gles_api.c.inc
 
 all: initramfs.cpio $(DISPATCH)
 
-init true: %: %.c
+init: init.c keyboard.c sys.h
+	$(CC) $(CFLAGS) -static -nostdlib -o $@ init.c keyboard.c -lgcc
+
+true: %: %.c
 	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
 
 libpvr2d.so: pvr2d.c libc.h
@@ -69,7 +72,7 @@ LIBS := libpvr2d.so libIMGegl.so libEGL.so libGLESv2.so \
         libGLES_CM.so         libicd_network_ethernet.so
 
 # Always made anew: sources.list is optional and may come or go
-initramfs.cpio: init true nomodem https-ca-job ../https/ca.pem gconf-tree.xml gconf-path \
+initramfs.cpio: init true nomodem keyboard-layout https-ca-job ../https/ca.pem gconf-tree.xml gconf-path \
                  dnsmasq.conf $(LIBS) mkinitramfs.py FORCE
 	$(PYTHON) mkinitramfs.py $@
 

@@ -1,0 +1,342 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Tue, 15 Dec 2026 21:00:33 +0100
+Subject: [PATCH] hw/arm/nokia_n900: Add a full-size keyboard
+
+The N900's own keyboard lacks Esc, Tab, Delete, Home, End and many
+characters, and its kernel cannot learn about more keys in the matrix. But
+Maemo supports Bluetooth keyboards, so add something like one: a device on
+the serial port of the Bluetooth chip sends key events to a helper in the
+guest, which passes them on to uinput. Keys go to the matrix as before until
+the helper has announced itself.
+
+Esc is no longer the power button then. That is now F9, or the power key.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/meson.build             |   2 +-
+ hw/arm/n900_keyboard.c         | 128 +++++++++++++++++++++++++++++++++
+ hw/arm/nokia_n900.c            |  40 +++++++++--
+ hw/arm/omap3.c                 |   4 +-
+ include/hw/arm/n900_keyboard.h |  20 ++++++
+ include/hw/arm/omap3.h         |   1 +
+ 6 files changed, 188 insertions(+), 7 deletions(-)
+ create mode 100644 hw/arm/n900_keyboard.c
+ create mode 100644 include/hw/arm/n900_keyboard.h
+
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 429b915..5f413cc 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -23,7 +23,7 @@ arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP', if_true: files('omap1.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3.c'))
+-arm_common_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('nokia_n900.c'))
++arm_common_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('nokia_n900.c', 'n900_keyboard.c'))
+ egl = dependency('egl', required: false)
+ glesv2 = dependency('glesv2', required: false)
+ if egl.found() and glesv2.found()
+diff --git a/hw/arm/n900_keyboard.c b/hw/arm/n900_keyboard.c
+new file mode 100644
+index 0000000..9a85dce
+--- /dev/null
++++ b/hw/arm/n900_keyboard.c
+@@ -0,0 +1,128 @@
++/*
++ * Full-size keyboard for the Nokia N900
++ *
++ * The phone's own keyboard lacks Esc, Tab, Delete, Home, End and many
++ * characters. Its kernel cannot learn about more keys in the matrix, but
++ * Maemo supports Bluetooth keyboards. This stands in for one: a helper in the
++ * guest (see guest/keyboard.c next to the QEMU tree) reads key events from a
++ * serial port and passes them on to Linux' uinput.
++ *
++ * Each event is one byte: the Linux key code, and bit 7 for pressed. The
++ * helper announces itself with the byte 0xa5. Until then there is no keyboard.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/fifo8.h"
++#include "qemu/module.h"
++#include "hw/arm/n900_keyboard.h"
++
++#define TYPE_CHARDEV_N900_KEYBOARD "chardev-n900-keyboard"
++OBJECT_DECLARE_SIMPLE_TYPE(N900Keyboard, CHARDEV_N900_KEYBOARD)
++
++#define HELLO       0xa5
++#define PRESSED     0x80
++#define MAX_KEY     0x7f
++
++struct N900Keyboard {
++    Chardev parent_obj;
++
++    bool present;
++    Fifo8 events;
++};
++
++static void n900_keyboard_accept_input(Chardev *chr)
++{
++    N900Keyboard *s = CHARDEV_N900_KEYBOARD(chr);
++    uint32_t len = qemu_chr_be_can_write(chr);
++
++    while (len && !fifo8_is_empty(&s->events)) {
++        uint32_t size;
++        const uint8_t *buf = fifo8_pop_bufptr(&s->events,
++            MIN(len, fifo8_num_used(&s->events)), &size);
++
++        qemu_chr_be_write(chr, buf, size);
++        len = qemu_chr_be_can_write(chr);
++    }
++}
++
++static int n900_keyboard_write(Chardev *chr, const uint8_t *buf, int len)
++{
++    if (memchr(buf, HELLO, len)) {
++        CHARDEV_N900_KEYBOARD(chr)->present = true;
++    }
++    return len;
++}
++
++bool n900_keyboard_event(Chardev *chr, unsigned int key, bool down)
++{
++    N900Keyboard *s;
++
++    if (!chr || key > MAX_KEY) {
++        return false;
++    }
++    s = CHARDEV_N900_KEYBOARD(chr);
++    if (!s->present) {
++        return false;
++    }
++    if (!fifo8_is_full(&s->events)) {
++        fifo8_push(&s->events, key | (down ? PRESSED : 0));
++    }
++    n900_keyboard_accept_input(chr);
++    return true;
++}
++
++void n900_keyboard_reset(Chardev *chr)
++{
++    if (chr) {
++        N900Keyboard *s = CHARDEV_N900_KEYBOARD(chr);
++
++        s->present = false;
++        fifo8_reset(&s->events);
++    }
++}
++
++Chardev *n900_keyboard_new(void)
++{
++    return qemu_chardev_new("n900-keyboard", TYPE_CHARDEV_N900_KEYBOARD, NULL,
++                            NULL, &error_fatal);
++}
++
++static bool n900_keyboard_open(Chardev *chr, ChardevBackend *backend,
++                               Error **errp)
++{
++    fifo8_create(&CHARDEV_N900_KEYBOARD(chr)->events, 1024);
++    return true;
++}
++
++static void n900_keyboard_finalize(Object *obj)
++{
++    fifo8_destroy(&CHARDEV_N900_KEYBOARD(obj)->events);
++}
++
++static void n900_keyboard_class_init(ObjectClass *klass, const void *data)
++{
++    ChardevClass *cc = CHARDEV_CLASS(klass);
++
++    cc->internal = true;
++    cc->chr_open = n900_keyboard_open;
++    cc->chr_write = n900_keyboard_write;
++    cc->chr_accept_input = n900_keyboard_accept_input;
++}
++
++static const TypeInfo n900_keyboard_info = {
++    .name = TYPE_CHARDEV_N900_KEYBOARD,
++    .parent = TYPE_CHARDEV,
++    .instance_size = sizeof(N900Keyboard),
++    .instance_finalize = n900_keyboard_finalize,
++    .class_init = n900_keyboard_class_init,
++};
++
++static void n900_keyboard_register_types(void)
++{
++    type_register_static(&n900_keyboard_info);
++}
++
++type_init(n900_keyboard_register_types)
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index ba2df32..b80aaa1 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -8,6 +8,7 @@
+ #include "hw/arm/boot.h"
+ #include "hw/arm/machines-qom.h"
+ #include "hw/arm/n900_gles.h"
++#include "hw/arm/n900_keyboard.h"
+ #include "hw/arm/omap3.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/irq.h"
+@@ -28,6 +29,7 @@
+ #include "standard-headers/linux/input-event-codes.h"
+ #include "system/address-spaces.h"
+ #include "system/blockdev.h"
++#include "system/system.h"
+ #include "ui/input.h"
+ 
+ #define N900_BOARD_ID       1955        /* MACH_TYPE_NOKIA_RX51 */
+@@ -170,10 +172,14 @@ static const struct {
+ 
+ /*
+  * Buttons and switches outside the keypad matrix:
+- *   Esc  power button          F1  open or close the keyboard slide
+- *   F2   lock switch           F3  open or close the camera cover
+- *   F4   camera focus          F5  camera shutter
+- *   F6   plug or unplug the headphones
++ *   F1  open or close the keyboard slide
++ *   F2  lock switch            F3  open or close the camera cover
++ *   F4  camera focus           F5  camera shutter
++ *   F6  plug or unplug the headphones
++ *   F9  power button, as well as the key "power"
++ * F7 and F8, the volume keys, are in the matrix. All others belong to the
++ * full-size keyboard if the guest supports it. Otherwise, Esc is another power
++ * button, and only the keys of the matrix work.
+  */
+ #define TYPE_N900_BUTTONS "n900-buttons"
+ OBJECT_DECLARE_SIMPLE_TYPE(N900ButtonsState, N900_BUTTONS)
+@@ -183,6 +189,7 @@ struct N900ButtonsState {
+ 
+     Omap3State *soc;
+     DeviceState *twl;
++    Chardev *keyboard;
+     bool slide_open;
+     bool cover_open;
+     bool headphones;
+@@ -202,7 +209,8 @@ static void n900_buttons_event(DeviceState *dev, QemuConsole *src,
+     bool down = evt->key.down;
+ 
+     switch (evt->key.key) {
+-    case KEY_ESC:
++    case KEY_POWER:
++    case KEY_F9:
+         qemu_set_irq(qdev_get_gpio_in_named(s->twl, "pwron", 0), down);
+         return;
+     case KEY_F2:
+@@ -226,6 +234,17 @@ static void n900_buttons_event(DeviceState *dev, QemuConsole *src,
+         s->headphones ^= down;
+         n900_buttons_update(s);
+         return;
++    case KEY_F7:
++    case KEY_F8:
++        break;
++    default:
++        if (n900_keyboard_event(s->keyboard, evt->key.key, down)) {
++            return;
++        }
++        if (evt->key.key == KEY_ESC) {
++            qemu_set_irq(qdev_get_gpio_in_named(s->twl, "pwron", 0), down);
++            return;
++        }
+     }
+     for (int i = 0; i < ARRAY_SIZE(n900_keymap); i++) {
+         if (n900_keymap[i].key == evt->key.key) {
+@@ -257,11 +276,17 @@ static void n900_buttons_realize(DeviceState *dev, Error **errp)
+         qemu_input_handler_register(dev, &n900_buttons_handler));
+ }
+ 
++static void n900_buttons_reset(DeviceState *dev)
++{
++    n900_keyboard_reset(N900_BUTTONS(dev)->keyboard);
++}
++
+ static void n900_buttons_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
+     dc->realize = n900_buttons_realize;
++    device_class_set_legacy_reset(dc, n900_buttons_reset);
+     dc->user_creatable = false;
+     dc->desc = "Nokia N900 buttons and switches";
+ }
+@@ -463,6 +488,10 @@ static void n900_init(MachineState *machine)
+     if (machine->audiodev) {
+         qdev_prop_set_string(DEVICE(soc), "audiodev", machine->audiodev);
+     }
++    if (!serial_hd(2)) {
++        /* In the place of the Bluetooth chip */
++        soc->uart2 = n900_keyboard_new();
++    }
+     qdev_realize(DEVICE(soc), NULL, &error_fatal);
+     object_unref(OBJECT(soc));
+ 
+@@ -482,6 +511,7 @@ static void n900_init(MachineState *machine)
+     object_property_add_child(OBJECT(machine), "buttons", OBJECT(buttons));
+     N900_BUTTONS(buttons)->soc = soc;
+     N900_BUTTONS(buttons)->twl = twl;
++    N900_BUTTONS(buttons)->keyboard = soc->uart2;
+     qdev_realize_and_unref(buttons, NULL, &error_fatal);
+ 
+     arm_load_kernel(soc->cpu, machine, &n900_binfo);
+diff --git a/hw/arm/omap3.c b/hw/arm/omap3.c
+index 8544dc8..a541cd8 100644
+--- a/hw/arm/omap3.c
++++ b/hw/arm/omap3.c
+@@ -300,10 +300,12 @@ static void omap3_realize(DeviceState *dev, Error **errp)
+          * backend.
+          */
+         static const int backend[OMAP3_NUM_UARTS] = { 1, 2, 0 };
++        Chardev *chr = serial_hd(backend[i]);
+ 
+         s->uart[i] = serial_mm_init(sysmem, uart_map[i].base, 2,
+                                     qdev_get_gpio_in(s->intc, uart_map[i].irq),
+-                                    48000000 / 16, serial_hd(backend[i]),
++                                    48000000 / 16,
++                                    chr || i != 1 ? chr : s->uart2,
+                                     DEVICE_LITTLE_ENDIAN);
+         omap3_create_regbank(s, OMAP3_REGS_UART_EXT, uart_map[i].base + 0x20);
+     }
+diff --git a/include/hw/arm/n900_keyboard.h b/include/hw/arm/n900_keyboard.h
+new file mode 100644
+index 0000000..c9e3159
+--- /dev/null
++++ b/include/hw/arm/n900_keyboard.h
+@@ -0,0 +1,20 @@
++/*
++ * Full-size keyboard for the Nokia N900
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_N900_KEYBOARD_H
++#define HW_ARM_N900_KEYBOARD_H
++
++#include "chardev/char.h"
++
++/* To be connected to a serial port */
++Chardev *n900_keyboard_new(void);
++
++/* Returns false if the guest has no use for the keyboard or for this key */
++bool n900_keyboard_event(Chardev *chr, unsigned int key, bool down);
++
++void n900_keyboard_reset(Chardev *chr);
++
++#endif
+diff --git a/include/hw/arm/omap3.h b/include/hw/arm/omap3.h
+index 00ceed9..b7a884e 100644
+--- a/include/hw/arm/omap3.h
++++ b/include/hw/arm/omap3.h
+@@ -67,6 +67,7 @@ struct Omap3State {
+     DeviceState parent_obj;
+ 
+     char *audiodev;
++    Chardev *uart2;             /* if there is no third -serial option */
+     ARMCPU *cpu;
+     DeviceState *intc;
+     DeviceState *prcm;

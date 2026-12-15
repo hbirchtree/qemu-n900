@@ -4,7 +4,7 @@ Runs Maemo 5 (Fremantle) from Nokia's unmodified firmware in QEMU, with
 accelerated OpenGL ES 1.1 and 2.0, sound, network, touch screen, keyboard and
 accelerometer.
 
-It consists of QEMU 11.1.4 with four patches (`patches/qemu/`) and a small
+It consists of QEMU 11.1.4 with a few patches (`patches/qemu/`) and a small
 initramfs (`guest/`) that lays replacement libraries over the firmware's while
 it boots. Flash contents never change because of it.
 
@@ -37,6 +37,27 @@ The first boot takes a little longer. All changes go to
     ./run.sh -display none
     ./run.sh -icount shift=1,align=on           # about as slow as a real N900
     ./run.sh -d trace:n900_gles_call -D gl.log  # log all OpenGL ES calls
+
+## Keyboard and buttons
+
+Besides the N900's own keys, the emulator has a full-size keyboard, with Esc,
+Tab, Delete, Home, End, Page Up and Down, Alt and all punctuation. The keys F1
+to F9 are the buttons and switches on the case:
+
+| Key | Button | Key | Button |
+|---|---|---|---|
+| F1 | Open or close the slide | F6 | Plug in headphones |
+| F2 | Lock switch | F7, F8 | Volume |
+| F3 | Camera cover | F9 | Power |
+| F4, F5 | Camera, half and fully pressed | | |
+
+QEMU's own window has the layout of US keyboards. The web page instead follows
+the layout of your computer, including letters like å, ü and é. There, F11 is
+full screen, where Chromium hands over combinations like Ctrl+W, too, and
+Ctrl+Alt+G gives the keyboard back to the browser.
+
+At the start of a sentence, Maemo writes capitals by itself, and Shift then
+gives small letters. That can be switched off in its settings for text input.
 
 ## Console, files and SSH
 
@@ -120,7 +141,7 @@ Anyone who has the printed address controls the device.
 | Directory | Contents |
 |---|---|
 | `patches/qemu/` | OMAP3430 and N900 models, and three general fixes |
-| `guest/` | Overlay for Maemo: EGL, OpenGL ES, PVR2D, Ethernet, "no SIM card" |
+| `guest/` | Overlay for Maemo: OpenGL ES, keyboard, Ethernet, "no SIM card" |
 | `https/` | Proxy that lets Maemo's browser open today's HTTPS sites |
 | `webrtc/` | Access from a web browser |
 | `tools/` | Firmware unpacker, makers of disk images, C++ examples |

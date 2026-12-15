@@ -46,19 +46,34 @@ SILENCE = 30                # seconds until a browser counts as gone
 SAMPLE_BYTES = 4            # stereo, 16 bits
 AUDIO_CAPS = "audio/x-raw,format=S16LE,rate=48000,channels=2,layout=interleaved"
 
-# Keys of the N900 and the buttons of the page, as QEMU key codes
-KEYS = set("qwertyuiopasdfghjklzxcvbnm") | {
-    "comma", "dot", "backspace", "ret", "spc", "up", "down", "left", "right",
-    "ctrl", "shift", "alt", "esc", "f1", "f2", "f3", "f4", "f5", "f6", "f7",
-    "f8",
+# Keys that the page may press, as QEMU key codes. F1 to F9 and "power" are the
+# buttons on the case, see qemu/hw/arm/nokia_n900.c.
+KEYS = {
+    "esc", "tab", "backspace", "ret", "delete", "insert", "home", "end",
+    "pgup", "pgdn", "up", "down", "left", "right", "compose", "print", "power",
+    "shift", "shift_r", "ctrl", "ctrl_r", "alt", "meta_l",
+    *(f"f{i}" for i in range(1, 13)),
 }
 
-# Characters on the English keyboard: key alone, with Shift, with Fn (alt)
-PLAIN = {" ": "spc", "\n": "ret", "\b": "backspace", ",": "comma", ".": "dot"}
-SHIFTED = {";": "comma", ":": "dot"}
-FN = dict(zip("1234567890=", [*"qwertyuiop", "comma"]))
-FN.update(zip("*+#-_()&!?", [*"asdfghjkl", "dot"]))
-FN.update(zip("£$€/\\\"'@", [*"zxcvbnm", "spc"]))
+# Characters of the layout in guest/keyboard-layout: key alone, with Shift,
+# with the right Alt key, with both
+CHARACTERS = {
+    "grave_accent": "`~", "1": "1!¡¹", "2": "2@²", "3": "3#³", "4": "4$¤£",
+    "5": "5%€", "6": "6^ûÛ", "7": "7&½", "8": "8*âÂ", "9": "9(îÎ",
+    "0": "0)ß§", "minus": "-_¥µ", "equal": "=+×÷", "bracket_left": "[{«",
+    "bracket_right": "]}»", "backslash": "\\|¬¦", "semicolon": ";:¶°",
+    "apostrophe": "'\"´¨", "slash": "/?¿", "less": "<>", "comma": ",",
+    "dot": ".", "spc": " ", "ret": "\n", "tab": "\t", "backspace": "\b",
+    "ro": "åÅëË", "hiragana": "æÆíÍ", "henkan": "øØóÓ", "muhenkan": "äÄúÚ",
+    "katakanahiragana": "öÖáÁ", "yen": "üÜðÐ", "lang1": "éÉêÊ",
+    "lang2": "èÈòÒ", "kp_comma": "çÇùÙ", "kp_equals": "àÀìÌ", "lf": "ñÑôÔ",
+    **{c: c + c.upper() for c in "abcdefghijklmnopqrstuvwxyz"},
+}
+CHARACTERS = {c: (key, bool(level & 1), level > 1)
+              for key, characters in CHARACTERS.items()
+              for level, c in enumerate(characters)}
+SHIFT, RIGHT_ALT = ("shift", "shift_r"), ("alt_r",)
+MODIFIERS = {*SHIFT, *RIGHT_ALT, "ctrl", "ctrl_r", "alt", "meta_l"}
 
 
 def log(*args):
@@ -129,20 +144,41 @@ class Qmp:
 class Device:
     """Buttons, touch screen and sensors"""
 
-    # The N900 scans its key matrix and misses anything shorter
-    KEY_TIME = 0.025
-
     def __init__(self, qmp):
         self.qmp = qmp
-        self.keys = queue.Queue()
-        threading.Thread(target=self._send_keys, daemon=True).start()
+        self.wanted = set()         # modifiers that the user holds
+        self.pressed = set()        # modifiers as the N900 sees them
+        self.characters = {}        # held characters and their keys
+        self.unused = set()         # modifiers pressed without another key yet
 
-    def _send_keys(self):
-        while True:
-            name, down = self.keys.get()
-            self.qmp.input(("key", {"key": {"type": "qcode", "data": name},
-                                    "down": down}))
-            time.sleep(self.KEY_TIME)
+    def _press(self, name, down):
+        if name not in MODIFIERS:
+            self.unused.clear()
+        self.qmp.input(("key", {"key": {"type": "qcode", "data": name},
+                                "down": bool(down)}))
+
+    def _set_modifiers(self, modifiers):
+        if self.unused & (self.pressed - modifiers):
+            # Maemo applies a modifier that was only tapped to the next key,
+            # unless another key comes in between
+            self._press("scroll_lock", True)
+            self._press("scroll_lock", False)
+        for name in sorted(self.pressed - modifiers):
+            self._press(name, False)
+        for name in sorted(modifiers - self.pressed):
+            self._press(name, True)
+            self.unused.add(name)
+        self.pressed = modifiers
+
+    def _modifiers_for(self, shift, right_alt):
+        """What the user holds, but with Shift and right Alt as needed"""
+        modifiers = set(self.wanted)
+        for needed, names in (shift, SHIFT), (right_alt, RIGHT_ALT):
+            if not needed:
+                modifiers.difference_update(names)
+            elif not modifiers.intersection(names):
+                modifiers.add(names[0])
+        return modifiers
 
     def touch(self, x, y, down):
         self.qmp.input(("abs", {"axis": "x", "value": int(x * 32767)}),
@@ -150,27 +186,34 @@ class Device:
                        ("btn", {"button": "left", "down": down}))
 
     def key(self, name, down):
-        self.keys.put((name, bool(down)))
+        if name not in MODIFIERS:
+            self._press(name, down)
+            return
+        (self.wanted.add if down else self.wanted.discard)(name)
+        if not self.characters:
+            self._set_modifiers(set(self.wanted))
+
+    def character(self, c, down):
+        """
+        Press or release the key for a character. On the user's keyboard it may
+        need other modifiers than on the N900's: those stay as the N900 needs
+        them until the key is up, since it repeats the key by itself.
+        """
+        if not down:
+            if c in self.characters:
+                self._press(self.characters.pop(c), False)
+            if not self.characters:
+                self._set_modifiers(set(self.wanted))
+        elif c in CHARACTERS and c not in self.characters:
+            key, shift, right_alt = CHARACTERS[c]
+            self._set_modifiers(self._modifiers_for(shift, right_alt))
+            self._press(key, True)
+            self.characters[c] = key
 
     def type(self, text):
         for c in text:
-            modifier = None
-            if c in PLAIN:
-                key = PLAIN[c]
-            elif c in SHIFTED:
-                key, modifier = SHIFTED[c], "shift"
-            elif c in FN:
-                key, modifier = FN[c], "alt"
-            elif c.lower() in KEYS:
-                key, modifier = c.lower(), None if c.islower() else "shift"
-            else:
-                continue
-            if modifier:
-                self.key(modifier, True)
-            self.key(key, True)
-            self.key(key, False)
-            if modifier:
-                self.key(modifier, False)
+            self.character(c, True)
+            self.character(c, False)
 
     def motion(self, x, y, z):
         for axis, value in (("x", x), ("y", y), ("z", z)):
@@ -420,6 +463,7 @@ class Session:
         self.id = secrets.token_urlsafe(12)
         self.heard_from = time.monotonic()
         self.held = set()           # keys
+        self.characters = set()     # held, too
         self.touching = None
         self.offer = queue.Queue()
         self.size = None
@@ -561,12 +605,18 @@ class Session:
                 if name in KEYS:
                     (self.held.add if down else self.held.discard)(name)
                     device.key(name, down)
+            elif "character" in message:
+                c, down = message["character"]
+                (self.characters.add if down else self.characters.discard)(c)
+                device.character(c, down)
             elif "text" in message:
                 device.type(str(message["text"])[:200])
         except (ValueError, TypeError, AttributeError) as e:
             log(f"session {self.id[:4]}: bad message: {e}")
 
     def close(self):
+        for c in self.characters:
+            self.server.device.character(c, False)
         for name in self.held:
             self.server.device.key(name, False)
         if self.touching:
