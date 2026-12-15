@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Nokia N900</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ddd;
+    font: 15px system-ui, sans-serif; overflow: hidden; }
+  body { display: flex; flex-direction: column; }
+  #stage { flex: 1; min-height: 0; position: relative; }
+  video { width: 100%; height: 100%; object-fit: contain; display: block;
+    touch-action: none; user-select: none; -webkit-user-select: none; }
+  #start { position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 1em; background: #111; }
+  #start button { font-size: 1.3em; padding: .7em 1.6em; }
+  #hint { position: absolute; left: 50%; bottom: 12px; padding: 6px 12px;
+    transform: translateX(-50%); background: #7a2d2d; border-radius: 6px; }
+  #hint:empty { display: none; }
+  #bar { display: flex; gap: 6px; padding: 6px; justify-content: center;
+    flex-wrap: wrap; padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  button { background: #2b2b2b; color: #ddd; border: 1px solid #444;
+    border-radius: 6px; padding: 8px 12px; font: inherit; touch-action: none;
+    user-select: none; -webkit-user-select: none; }
+  button.on { background: #1d5fa8; border-color: #3a86d8; }
+  button:focus-visible { outline: 2px solid #6cb2ff; }
+  #typing { position: absolute; bottom: 0; left: 0; width: 1px; height: 1px;
+    opacity: 0; border: 0; padding: 0; font-size: 16px; }
+  @media (max-height: 420px) { button { padding: 5px 9px; font-size: 13px; } }
+</style>
+</head>
+<body>
+<div id="stage">
+  <video id="screen" autoplay playsinline></video>
+  <input id="typing" autocapitalize="off" autocomplete="off" autocorrect="off"
+    spellcheck="false" aria-label="Text for the N900">
+  <div id="hint" role="status"></div>
+  <div id="start"><button id="go">Connect</button><div id="status" role="status"></div></div>
+</div>
+<div id="bar">
+  <button data-key="esc">Power</button>
+  <button data-key="f2">Lock</button>
+  <button data-key="f1">Slide</button>
+  <button data-key="f7">Vol −</button>
+  <button data-key="f8">Vol +</button>
+  <button data-key="f5">Camera</button>
+  <button data-key="f6">Headphones</button>
+  <button id="keyboard">Keyboard</button>
+  <button id="tilt" hidden>Tilt</button>
+  <button id="mic">Microphone</button>
+  <button id="full">Full screen</button>
+</div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const screenEl = $("screen"), typing = $("typing");
+const key = location.hash.slice(1);
+let peer = null, channel = null, session = null, micSender = null;
+
+const send = message => {
+  if (channel && channel.readyState === "open") {
+    channel.send(JSON.stringify(message));
+  }
+};
+
+// Tells the bridge that this page is still there
+setInterval(() => send({}), 5000);
+
+const request = (path, method, body) =>
+  fetch(path, { method, body, headers: { Authorization: "Bearer " + key } });
+
+function showStart(text) {
+  $("start").hidden = false;
+  $("start").style.display = "";
+  $("status").textContent = text;
+}
+
+let hintTimer = 0;
+function hint(text) {
+  $("hint").textContent = text;
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => { $("hint").textContent = ""; }, 5000);
+}
+
+function canDecode(codec) {
+  const c = window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities &&
+    RTCRtpReceiver.getCapabilities("video");
+  return !c || c.codecs.some(x => x.mimeType.toUpperCase() === "VIDEO/" + codec);
+}
+
+async function connect() {
+  disconnect();
+  $("status").textContent = "Connecting…";
+  try {
+    const codec = canDecode("H264") ? "H264" : "VP8";
+    const reply = await request("/session?codec=" + codec, "POST");
+    if (!reply.ok) {
+      throw new Error(reply.status === 403 ?
+        "Wrong key: use the complete address that the bridge printed." :
+        await reply.text());
+    }
+    const offer = await reply.json();
+    session = offer.id;
+    const pc = peer = new RTCPeerConnection();
+    const stream = new MediaStream();
+    screenEl.srcObject = stream;
+    pc.ontrack = e => {
+      stream.addTrack(e.track);
+      // As little buffering as possible
+      if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0;
+      if ("playoutDelayHint" in e.receiver) e.receiver.playoutDelayHint = 0;
+    };
+    pc.ondatachannel = e => { channel = e.channel; };
+    pc.onconnectionstatechange = () => {
+      if (pc !== peer) return;
+      if (pc.connectionState === "connected") {
+        $("start").style.display = "none";
+        screenEl.play().catch(() => {});
+      } else if (["failed", "disconnected"].includes(pc.connectionState)) {
+        disconnect();
+        showStart("Connection lost");
+      }
+    };
+    await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+    for (const t of pc.getTransceivers()) {
+      if (t.receiver.track.kind === "audio") {
+        t.direction = "sendrecv"; // so that the microphone can join later
+        micSender = t.sender;
+      }
+    }
+    const answer = await pc.createAnswer();
+    // Opus is mono by default
+    answer.sdp = answer.sdp.replace(/(a=fmtp:97 [^\r\n]*)/,
+                                    "$1;stereo=1;sprop-stereo=1");
+    await pc.setLocalDescription(answer);
+    await new Promise(done => {
+      if (pc.iceGatheringState === "complete") return done();
+      pc.onicegatheringstatechange = () =>
+        pc.iceGatheringState === "complete" && done();
+      setTimeout(done, 1000);
+    });
+    const ok = await request("/session/" + session, "POST",
+                             pc.localDescription.sdp);
+    if (!ok.ok) throw new Error(await ok.text());
+  } catch (e) {
+    disconnect();
+    showStart(e.message);
+  }
+}
+
+function disconnect() {
+  if (session) {
+    request("/session/" + session, "DELETE").catch(() => {});
+  }
+  if (peer) peer.close();
+  if (micSender && micSender.track) micSender.track.stop();
+  $("mic").classList.remove("on");
+  peer = channel = session = micSender = null;
+}
+
+/* Touch screen: a single finger, as on the resistive original */
+let finger = null;
+function touch(e, down) {
+  const box = screenEl.getBoundingClientRect();
+  const w = screenEl.videoWidth || 800, h = screenEl.videoHeight || 480;
+  const scale = Math.min(box.width / w, box.height / h);
+  const x = (e.clientX - box.left - (box.width - w * scale) / 2) / (w * scale);
+  const y = (e.clientY - box.top - (box.height - h * scale) / 2) / (h * scale);
+  send({ touch: [+x.toFixed(4), +y.toFixed(4), down] });
+}
+screenEl.addEventListener("pointerdown", e => {
+  if (finger !== null || e.button) return;
+  finger = e.pointerId;
+  screenEl.setPointerCapture(finger);
+  touch(e, true);
+  e.preventDefault();
+});
+screenEl.addEventListener("pointermove", e => {
+  if (e.pointerId === finger) touch(e, true);
+});
+for (const type of ["pointerup", "pointercancel"]) {
+  screenEl.addEventListener(type, e => {
+    if (e.pointerId !== finger) return;
+    finger = null;
+    touch(e, false);
+  });
+}
+screenEl.addEventListener("contextmenu", e => e.preventDefault());
+
+/* Buttons on the case */
+for (const b of document.querySelectorAll("[data-key]")) {
+  let held = false;
+  const set = down => {
+    if (held === down) return;
+    held = down;
+    b.classList.toggle("on", down);
+    send({ key: [b.dataset.key, down] });
+  };
+  b.addEventListener("pointerdown", e => {
+    b.setPointerCapture(e.pointerId);
+    set(true);
+  });
+  b.addEventListener("pointerup", () => set(false));
+  b.addEventListener("pointercancel", () => set(false));
+  b.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { set(true); e.stopPropagation(); }
+  });
+  b.addEventListener("keyup", e => { set(false); e.stopPropagation(); });
+  b.addEventListener("blur", () => set(false));
+}
+
+/* Hardware keyboard: characters by meaning, the rest by key */
+const special = {
+  ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
+  Enter: "ret", Backspace: "backspace", Escape: "esc", F1: "f1", F2: "f2",
+  F3: "f3", F4: "f4", F5: "f5", F6: "f6", F7: "f7", F8: "f8",
+};
+const pressed = new Map();
+addEventListener("keydown", e => {
+  if (!channel || e.isComposing || e.key === "Unidentified" || e.metaKey) return;
+  if (e.target.tagName === "BUTTON" && (e.key === "Enter" || e.key === " ")) {
+    return;
+  }
+  let name = special[e.key];
+  if (!name && /^[a-z ]$/.test(e.key)) name = e.key === " " ? "spc" : e.key;
+  if (!name && e.ctrlKey && /^[a-z]$/i.test(e.key)) name = e.key.toLowerCase();
+  if (name) {
+    if (!pressed.has(e.code)) {
+      if (e.ctrlKey) send({ key: ["ctrl", true] });
+      send({ key: [name, true] });
+      pressed.set(e.code, name);
+    }
+  } else if (e.key.length === 1) {
+    send({ text: e.key });
+  } else {
+    return;
+  }
+  e.preventDefault();
+});
+addEventListener("keyup", e => {
+  if (e.key === "Control") send({ key: ["ctrl", false] });
+  if (!pressed.has(e.code)) return;
+  send({ key: [pressed.get(e.code), false] });
+  pressed.delete(e.code);
+});
+addEventListener("blur", () => {
+  for (const name of pressed.values()) send({ key: [name, false] });
+  send({ key: ["ctrl", false] });
+  pressed.clear();
+});
+
+/* On-screen keyboards of phones only report text */
+$("keyboard").addEventListener("click", () => {
+  if (document.activeElement === typing) typing.blur(); else typing.focus();
+});
+typing.addEventListener("focus", () => $("keyboard").classList.add("on"));
+typing.addEventListener("blur", () => $("keyboard").classList.remove("on"));
+typing.value = " "; // something to delete
+typing.addEventListener("input", e => {
+  if (e.inputType && e.inputType.startsWith("delete")) {
+    send({ text: "\b" });
+  } else if (e.inputType === "insertLineBreak") {
+    send({ text: "\n" });
+  } else if (e.data && !e.isComposing) {
+    send({ text: e.data });
+  } else {
+    return;
+  }
+  typing.value = " ";
+});
+typing.addEventListener("compositionend", e => {
+  send({ text: e.data });
+  typing.value = " ";
+});
+
+/*
+ * Accelerometer. Browsers report the reaction to gravity in m/s², with axes
+ * fixed to the phone's portrait position; Apple has the opposite sign. The
+ * N900 reports the direction of gravity in 1/1000 g, with x to the right and
+ * y up in landscape.
+ */
+const apple = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+let tilting = false, lastMotion = 0;
+function motion(e) {
+  const a = e.accelerationIncludingGravity;
+  if (!a || a.x === null || e.timeStamp - lastMotion < 30) return;
+  lastMotion = e.timeStamp;
+  const unit = (apple ? 1 : -1) * 1000 / 9.81;
+  const angle = screen.orientation ? screen.orientation.angle :
+    (window.orientation || 0);
+  let x = a.x, y = a.y;
+  switch ((angle + 360) % 360) {
+  case 90: [x, y] = [-a.y, a.x]; break;
+  case 180: [x, y] = [-a.x, -a.y]; break;
+  case 270: [x, y] = [a.y, -a.x]; break;
+  }
+  send({ motion: [x * unit, y * unit, a.z * unit].map(Math.round) });
+}
+async function setTilt(on) {
+  if (on && DeviceMotionEvent.requestPermission &&
+      await DeviceMotionEvent.requestPermission() !== "granted") {
+    throw new Error("the browser does not share the motion sensor");
+  }
+  tilting = on;
+  $("tilt").classList.toggle("on", on);
+  if (on) {
+    addEventListener("devicemotion", motion);
+  } else {
+    removeEventListener("devicemotion", motion);
+    send({ motion: [0, 0, -1000] }); // lying on a table
+  }
+}
+if (window.DeviceMotionEvent && navigator.maxTouchPoints) {
+  $("tilt").hidden = false;
+  $("tilt").addEventListener("click",
+    () => setTilt(!tilting).catch(e => hint("Tilt: " + e.message)));
+}
+
+$("mic").addEventListener("click", async () => {
+  if (!micSender) return;
+  if (micSender.track) {
+    micSender.track.stop();
+    await micSender.replaceTrack(null);
+  } else {
+    try {
+      const media = await navigator.mediaDevices.getUserMedia({ audio: true });
+      await micSender.replaceTrack(media.getAudioTracks()[0]);
+    } catch (e) {
+      hint("Microphone: " + e.message);
+    }
+  }
+  $("mic").classList.toggle("on", !!micSender.track);
+});
+
+$("full").addEventListener("click", async () => {
+  if (document.fullscreenElement) return document.exitFullscreen();
+  const root = document.documentElement;
+  if (!root.requestFullscreen) return;
+  await root.requestFullscreen();
+  if (screen.orientation && screen.orientation.lock) {
+    screen.orientation.lock("landscape").catch(() => {});
+  }
+});
+
+$("go").addEventListener("click", connect);
+addEventListener("pagehide", disconnect);
+if (!key) showStart("Use the complete address that the bridge printed.");
+</script>
+</body>
+</html>

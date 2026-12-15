@@ -1,0 +1,23 @@
+# Recreated by setup.sh
+/qemu/
+# Nokia's firmware and everything made from it
+/images/
+# Private to this computer
+/https/ca.key
+/https/ca.pem
+/https/cache/
+/webrtc/certificate/
+# Built by guest/Makefile
+/guest/init
+/guest/true
+/guest/nomodem
+/guest/stubs/
+/guest/*.so
+/guest/initramfs.cpio
+/guest/gpu_ops.h
+/guest/gles_stubs.c
+__pycache__/
+# Pictures of other people's software; the emulator does not need them
+/screenshots/
+# Other projects
+/maemulator/

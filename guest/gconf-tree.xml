@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<!-- Default settings for the Ethernet connection, see icd_ethernet.c -->
+<gconf>
+  <dir name="system">
+    <dir name="osso">
+      <dir name="connectivity">
+        <dir name="IAP">
+          <dir name="Ethernet">
+            <entry name="type" mtime="1" type="string"><stringvalue>ETHERNET</stringvalue></entry>
+            <entry name="name" mtime="1" type="string"><stringvalue>Ethernet</stringvalue></entry>
+            <entry name="autoconnect" mtime="1" type="bool" value="true"/>
+            <!-- For HTTPS only, see https/https_proxy.py -->
+            <entry name="proxytype" mtime="1" type="string"><stringvalue>MANUAL</stringvalue></entry>
+            <entry name="proxy_https" mtime="1" type="string"><stringvalue>10.0.2.100</stringvalue></entry>
+            <entry name="proxy_https_port" mtime="1" type="int" value="8080"/>
+          </dir>
+        </dir>
+        <dir name="network_type">
+          <entry name="auto_connect" mtime="1" type="list" ltype="string"><li type="string"><stringvalue>ETHERNET</stringvalue></li><li type="string"><stringvalue>WLAN_INFRA</stringvalue></li></entry>
+          <dir name="ETHERNET">
+            <entry name="network_modules" mtime="1" type="list" ltype="string"><li type="string"><stringvalue>libicd_network_ethernet.so</stringvalue></li><li type="string"><stringvalue>libicd_network_ipv4.so</stringvalue></li></entry>
+            <entry name="name" mtime="1" type="string"><stringvalue>Ethernet</stringvalue></entry>
+            <entry name="icon_name" mtime="1" type="string"><stringvalue>general_wlan</stringvalue></entry>
+            <entry name="statusbar_icon_name" mtime="1" type="string"><stringvalue>general_wlan</stringvalue></entry>
+            <entry name="statusbar_dimmed_icon_name" mtime="1" type="string"><stringvalue>statusarea_internetconnection_no</stringvalue></entry>
+          </dir>
+        </dir>
+      </dir>
+    </dir>
+  </dir>
+</gconf>

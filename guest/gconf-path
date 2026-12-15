@@ -1,0 +1,8 @@
+# GConf settings of Maemo 5, plus defaults for the emulator in /srv
+xml:readonly:/etc/gconf/gconf.xml.mandatory
+include /etc/gconf/2/local-mandatory.path
+include "$(HOME)/.gconf.path"
+xml:readwrite:/etc/osso-af-init/gconf-dir
+include /etc/gconf/2/local-defaults.path
+xml:readonly:/srv
+xml:readonly:/etc/gconf/gconf.xml.defaults

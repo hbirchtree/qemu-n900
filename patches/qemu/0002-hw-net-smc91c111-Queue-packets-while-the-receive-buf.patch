@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Tue, 15 Dec 2026 18:28:47 +0100
+Subject: [PATCH] hw/net/smc91c111: Queue packets while the receive buffers are
+ full
+
+Returning -1 from the receive callback drops the packet. Return 0 instead,
+so that the network layer keeps it until buffers become free. Without this,
+every burst of packets lost one and TCP downloads crawled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/net/smc91c111.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/hw/net/smc91c111.c b/hw/net/smc91c111.c
+index 3b52652..f404348 100644
+--- a/hw/net/smc91c111.c
++++ b/hw/net/smc91c111.c
+@@ -830,9 +830,10 @@ static ssize_t smc91c111_receive(NetClientState *nc, const uint8_t *buf, size_t
+     if (packetsize > MAX_PACKET_SIZE) {
+         return -1;
+     }
++    if (!smc91c111_can_receive(s)) {
++        return 0; /* stays queued until the guest releases a buffer */
++    }
+     packetnum = smc91c111_allocate_packet(s);
+-    if (packetnum == 0x80)
+-        return -1;
+     s->rx_fifo[s->rx_fifo_len++] = packetnum;
+ 
+     /* allocate_packet() will not hand us back an invalid packet number */

@@ -1,0 +1,20 @@
+description "Make Maemo trust the emulator's HTTPS proxy"
+
+start on started dbus
+
+console none
+
+# Maemo checks the list of common authorities against a signature. Its own tool
+# adds ours to copies in memory, so nothing changes in flash. This takes the
+# place of the job that boots the video DSP, which is not emulated; the DSP's
+# driver would crash.
+script
+    [ -e /srv/n900-https-ca.pem ] || exit 0
+    for dir in /etc/certs/common-ca /etc/secure/s; do
+        cp -a $dir /tmp/https-ca
+        mount -t ramfs -o mode=755 ramfs $dir
+        cp -a /tmp/https-ca/. $dir/
+        rm -rf /tmp/https-ca
+    done
+    cmcli -c common-ca -a /srv/n900-https-ca.pem
+end script
