@@ -60,7 +60,7 @@ To connect from another terminal instead, as often as you like:
     ./run.sh -serial stdio
 
 **SSH and file copies.** Install OpenSSH in the root shell, with a package source
-that still works:
+that still works (see below):
 
     apt-get update
     apt-get install openssh
@@ -80,6 +80,28 @@ The phone's SSH is old, so current clients must be told to accept its key type:
 
 Keep the address `127.0.0.1` in the forwarding rule: without it, the phone's
 2009 SSH server is open to your network.
+
+## Package sources
+
+The servers that Maemo knows are Nokia's and no longer useful. To use others,
+write them into `guest/sources.list` in apt's format. A comment above a line is
+its name in Maemo's Application Manager:
+
+    # maemo.org Extras
+    deb http://example.org/extras/ fremantle-1.3 free non-free
+    # Nokia system software
+    deb http://example.org/fremantle/ssu/mr0/ ./
+
+Then run `make -C guest` and restart the emulator. The list replaces Maemo's own
+for `apt-get` and the Application Manager while the emulator runs; flash is not
+changed, and without the file Maemo's own is back. Use `http://`, as Maemo's SSL
+is too old for most servers.
+
+A new phone connects to the network only after you have answered its first
+screen. Nokia's signing key expired in 2012, so `apt-get` warns about packages
+from Nokia. It also refuses everything from the Ovi store ("Handler silently
+failed"), like on a real N900: download those packages and install them with
+`dpkg -i`.
 
 ## In a web browser
 

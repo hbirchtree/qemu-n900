@@ -2,6 +2,7 @@
 """Pack the guest overlay into an initramfs. Needs no privileges."""
 import os
 import sys
+from xml.sax.saxutils import escape
 
 # file here: path it covers in Maemo's root filesystem
 OVERLAY = {
@@ -28,6 +29,49 @@ OVERLAY = {
 SKIP = [
     "/usr/sbin/pvrsrvinit",         # loads firmware into the GPU
 ]
+
+
+def package_sources(path):
+    """
+    Turn the user's list of package sources, in apt's format, into the files
+    that replace Maemo's: one for apt and one for the Application Manager,
+    which otherwise overwrites apt's. A comment right above a line becomes the
+    name of the catalogue there.
+    """
+    lines, catalogues, name = [], [], None
+    with open(path) as f:
+        for number, line in enumerate(f, 1):
+            line = line.strip()
+            if not line.startswith("deb "):
+                if line and not line.startswith("#"):
+                    sys.exit(f"{path}:{number}: expected a line like "
+                             "\"deb http://host/path/ dist components\"")
+                name = line.lstrip("# ") or None
+                continue
+            line = line.split("#")[0].strip()
+            words = line.split()
+            if len(words) < 3 or (len(words) == 3) != words[2].endswith("/"):
+                sys.exit(f"{path}:{number}: needs either a distribution and "
+                         "components, or a directory that ends with a slash")
+            lines.append(line + "\n")
+            uri, dist, components = words[1], words[2], " ".join(words[3:])
+            catalogues.append(
+                f"  <catalogue>\n    <id>user-{len(lines)}</id>\n"
+                f"    <name>{escape(name or uri)}</name>\n"
+                f"    <uri>{escape(uri)}</uri>\n"
+                f"    <dist>{escape(dist)}</dist>\n" +
+                (f"    <components>{escape(components)}</components>\n"
+                 if components else "") +
+                f"    <enabled/>\n    <sort-weight>{100 - len(lines)}"
+                "</sort-weight>\n  </catalogue>\n")
+            name = None
+    return {
+        "/etc/apt/sources.list.d/hildon-application-manager.list":
+            "".join(lines),
+        "/usr/share/hildon-application-manager/catalogues/"
+        "variant-catalogues.xexp":
+            "<config>\n" + "".join(catalogues) + "</config>\n",
+    }
 
 
 class Cpio:
@@ -64,6 +108,12 @@ def main():
             with open(os.path.join(here, path), "rb") as f:
                 cpio.add(f"overlay/{name}", 0o100755, f.read())
             listing += f"/overlay/{name} {dest}\n"
+        sources = os.path.join(here, "sources.list")
+        if os.path.exists(sources):
+            for dest, text in package_sources(sources).items():
+                name = os.path.basename(dest)
+                cpio.add(f"overlay/{name}", 0o100644, text.encode())
+                listing += f"/overlay/{name} {dest}\n"
         with open(os.path.join(here, "true"), "rb") as f:
             cpio.add("overlay/true", 0o100755, f.read())
         for dest in SKIP:

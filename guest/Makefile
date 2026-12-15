@@ -68,11 +68,12 @@ libicd_network_ethernet.so: icd_ethernet.c libc.h
 LIBS := libpvr2d.so libIMGegl.so libEGL.so libGLESv2.so \
         libGLES_CM.so         libicd_network_ethernet.so
 
+# Always made anew: sources.list is optional and may come or go
 initramfs.cpio: init true nomodem https-ca-job ../https/ca.pem gconf-tree.xml gconf-path \
-                 dnsmasq.conf $(LIBS) mkinitramfs.py
+                 dnsmasq.conf $(LIBS) mkinitramfs.py FORCE
 	$(PYTHON) mkinitramfs.py $@
 
 clean:
 	rm -rf init true nomodem *.so initramfs.cpio gpu_ops.h gles_stubs.c stubs
 
-.PHONY: all clean
+.PHONY: all clean FORCE
