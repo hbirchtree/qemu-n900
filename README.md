@@ -38,6 +38,49 @@ The first boot takes a little longer. All changes go to
     ./run.sh -icount shift=1,align=on           # about as slow as a real N900
     ./run.sh -d trace:n900_gles_call -D gl.log  # log all OpenGL ES calls
 
+## Console, files and SSH
+
+**Root shell.** The phone's first serial port gets a shell, without a password,
+if you ask for one:
+
+    N900_SHELL=1 ./run.sh -serial null -serial mon:stdio
+
+It appears in the terminal some seconds after the start; press Enter for a
+prompt. Ctrl-C goes to the phone. Ctrl-A C switches to QEMU's monitor and back,
+and Ctrl-A X ends the emulator.
+
+To connect from another terminal instead, as often as you like:
+
+    N900_SHELL=1 ./run.sh -serial null \
+        -serial unix:shell.sock,server=on,wait=off
+    socat -,raw,echo=0,escape=0x1d UNIX-CONNECT:shell.sock    # Ctrl-] leaves
+
+**Kernel log.** The other serial port, which is the first `-serial` option:
+
+    ./run.sh -serial stdio
+
+**SSH and file copies.** Install OpenSSH in the root shell, with a package source
+that still works:
+
+    apt-get update
+    apt-get install openssh
+
+The installation waits for a root password, which it asks for *on the phone's
+screen*. Afterwards start the server once, with `/etc/init.d/ssh start`; from
+the next start on it runs by itself.
+
+Then forward a port in QEMU's monitor (Ctrl-A C), each time the emulator runs:
+
+    hostfwd_add tcp:127.0.0.1:2222-:22
+
+The phone's SSH is old, so current clients must be told to accept its key type:
+
+    ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa root@127.0.0.1
+    scp -P 2222 -o HostKeyAlgorithms=+ssh-rsa FILE root@127.0.0.1:/home/user/MyDocs/
+
+Keep the address `127.0.0.1` in the forwarding rule: without it, the phone's
+2009 SSH server is open to your network.
+
 ## In a web browser
 
 `webrtc/n900_webrtc.py` starts the emulator and shows it on a web page, with
