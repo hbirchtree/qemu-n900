@@ -2,9 +2,14 @@
 # Start the emulated N900. Extra arguments go to QEMU, for example:
 #   ./run.sh -display none
 #   ./run.sh -d trace:n900_gles_call -D gl.log
+#   SHARE=DIRECTORY ./run.sh            # appears as MyDocs/host in the phone
+#   SHARE=DIRECTORY SHARE_READ_ONLY=1 ./run.sh
 #   N900_SHELL=1 ./run.sh -serial null -serial mon:stdio    # root shell
 # Changes are kept in images/{flash,emmc}.qcow2; delete both for a fresh phone.
 set -e
+if [ -n "$SHARE" ]; then
+    shared_directory=$(cd "$SHARE" && pwd)      # before changing directory
+fi
 cd "$(dirname "$0")"
 PATH=$PWD/qemu/build:$PATH      # qemu-img
 for disk in flash emmc; do
@@ -12,19 +17,34 @@ for disk in flash emmc; do
         -b "$PWD/images/$disk.img" -F raw images/$disk.qcow2
 done
 
+# A directory of this computer for the phone (share/nfs_server.py)
+share=
+share_option=
+if [ -n "$SHARE" ]; then
+    export N900_SHARE="$shared_directory" N900_SHARE_RO="$SHARE_READ_ONLY"
+    export N900_SHARE_ID=$$     # stays the same when QEMU takes over below
+    share_option=" N900_SHARE=$([ -n "$SHARE_READ_ONLY" ] && echo ro || echo rw)"
+    share=,guestfwd=tcp:10.0.2.101:2049-cmd:share/nfs_server.py
+fi
+
 # Network, if QEMU was built with libslirp, with a proxy for HTTPS sites that
 # no longer accept the phone's old SSL (https/https_proxy.py)
 case " $* " in
 *" -nic "*|*" -net "*|*" -netdev "*) ;;
 *)  if qemu/build/qemu-system-arm -M n900 -netdev help | grep -qx user; then
         proxy=tcp:10.0.2.100:8080-cmd:https/https_proxy.py
-        set -- -nic "user,guestfwd=$proxy" "$@"
+        set -- -nic "user,guestfwd=$proxy$share" "$@"
+        share=
     fi ;;
 esac
+if [ -n "$share" ]; then
+    echo "SHARE needs QEMU's user network, without options of your own" >&2
+    exit 1
+fi
 
 exec qemu/build/qemu-system-arm -M n900 \
     -kernel images/pr13/00-kernel-2.6.28-20103103+0m5.bin \
     -initrd guest/initramfs.cpio \
-    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}" \
+    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option" \
     -drive if=mtd,file=images/flash.qcow2,format=qcow2 \
     -drive if=sd,file=images/emmc.qcow2,format=qcow2 "$@"

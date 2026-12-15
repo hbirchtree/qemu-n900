@@ -102,6 +102,26 @@ The phone's SSH is old, so current clients must be told to accept its key type:
 Keep the address `127.0.0.1` in the forwarding rule: without it, the phone's
 2009 SSH server is open to your network.
 
+## Sharing a directory
+
+A directory of your computer can appear in the phone, as the folder `host` in
+its documents (`/home/user/MyDocs/host`):
+
+    SHARE=~/maemo-files ./run.sh
+    SHARE=~/maemo-files SHARE_READ_ONLY=1 ./run.sh
+    SHARE=~/maemo-files webrtc/n900_webrtc.py
+
+It shows up once the network is connected. Changes on either side reach the other
+within two seconds or so, and programs can be started from there.
+
+Unless it is read-only, everything that runs in the phone can change and delete
+what is in the directory, with your rights, but nothing outside of it. So share
+one that is meant for this. Links that point out of the directory lead into the
+phone's own files there.
+
+The phone uses the NFS client of its own kernel. QEMU starts the server,
+`share/nfs_server.py`, by itself; no other computer can reach it.
+
 ## Package sources
 
 The servers that Maemo knows are Nokia's and no longer useful. To use others,
@@ -143,6 +163,7 @@ Anyone who has the printed address controls the device.
 | `patches/qemu/` | OMAP3430 and N900 models, and three general fixes |
 | `guest/` | Overlay for Maemo: OpenGL ES, keyboard, Ethernet, "no SIM card" |
 | `https/` | Proxy that lets Maemo's browser open today's HTTPS sites |
+| `share/` | Server for the shared directory |
 | `webrtc/` | Access from a web browser |
 | `tools/` | Firmware unpacker, makers of disk images, C++ examples |
 
