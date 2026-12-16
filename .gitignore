@@ -18,6 +18,8 @@
 /guest/stubs/
 /guest/*.so
 /guest/initramfs.cpio
+/guest/opt/
+/guest/build-openssh/
 /guest/gpu_ops.h
 /guest/gles_stubs.c
 __pycache__/

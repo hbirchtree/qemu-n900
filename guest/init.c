@@ -9,6 +9,7 @@
  *
  * Kernel command line:
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
+ *   N900_SSH=1     start the SSH server from guest/opt
  *   N900_SHARE=rw  mount the directory that the host shares; ro: only to read
  */
 
@@ -295,10 +296,11 @@ __attribute__((used)) void start(long *sp)
 {
     static char *const argv[] = { "/sbin/preinit", 0 };
     char **envp = (char **)sp + 1 + sp[0] + 1;
-    int shell = 0, shared = 0, read_only = 0;
+    int shell = 0, ssh = 0, shared = 0, read_only = 0;
 
     for (char **e = envp; *e; e++) {
         shell |= starts_with(*e, "N900_SHELL=1");
+        ssh |= starts_with(*e, "N900_SSH=1");
         shared |= starts_with(*e, "N900_SHARE=");
         read_only |= starts_with(*e, "N900_SHARE=ro");
     }
@@ -317,6 +319,7 @@ __attribute__((used)) void start(long *sp)
     if (late_source[0]) {
         wait_for_file(late_source, late_path);
     }
+    opt(ssh, envp);
     if (SYS(mount, ".", "/", 0, MS_MOVE, 0) || SYS(chroot, ".", 0, 0, 0, 0)) {
         print("overlay: cannot switch to the Maemo root filesystem\n");
     }

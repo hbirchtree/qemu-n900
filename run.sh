@@ -5,6 +5,7 @@
 #   SHARE=DIRECTORY ./run.sh            # appears as MyDocs/host in the phone
 #   SHARE=DIRECTORY SHARE_READ_ONLY=1 ./run.sh
 #   N900_SHELL=1 ./run.sh -serial null -serial mon:stdio    # root shell
+#   SSH_PORT=2222 ./run.sh              # SSH, for this computer only
 #   CONFIG=FILE ./run.sh                # instead of config.yml
 # Lasting settings belong in config.yml, see config.example.yml.
 # Changes are kept in images/{flash,emmc}.qcow2; delete both for a fresh phone.
@@ -22,6 +23,7 @@ if [ -n "$CONFIG" ]; then
         SHARE_READ_ONLY=${SHARE_READ_ONLY-$config_share_read_only}
     fi
     N900_SHELL=${N900_SHELL-$config_root_shell}
+    SSH_PORT=${SSH_PORT-$config_ssh_port}
     eval "set -- $config_options \"\$@\""
     case " $* " in
     *" -icount "*) ;;
@@ -57,24 +59,37 @@ if [ -n "$SHARE" ]; then
     share=,guestfwd=tcp:10.0.2.101:2049-cmd:share/nfs_server.py
 fi
 
+# SSH to the server from guest/openssh.sh, for this computer only
+ssh=
+ssh_option=
+if [ -n "$SSH_PORT" ]; then
+    if [ ! -e guest/opt/ssh/authorized_keys ]; then
+        echo "SSH needs guest/opt/ssh/authorized_keys, see README.md" >&2
+        exit 1
+    fi
+    ssh_option=" N900_SSH=1"
+    ssh=,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22
+fi
+
 # Network, if QEMU was built with libslirp, with a proxy for HTTPS sites that
 # no longer accept the phone's old SSL (https/https_proxy.py)
 case " $* " in
 *" -nic "*|*" -net "*|*" -netdev "*) ;;
 *)  if qemu/build/qemu-system-arm -M n900 -netdev help | grep -qx user; then
         proxy=tcp:10.0.2.100:8080-cmd:https/https_proxy.py
-        set -- -nic "user,guestfwd=$proxy$share" "$@"
+        set -- -nic "user,guestfwd=$proxy$share$ssh" "$@"
         share=
+        ssh=
     fi ;;
 esac
-if [ -n "$share" ]; then
-    echo "SHARE needs QEMU's user network, without options of your own" >&2
+if [ -n "$share$ssh" ]; then
+    echo "SHARE and SSH_PORT need QEMU's user network, without options of your own" >&2
     exit 1
 fi
 
 exec qemu/build/qemu-system-arm -M n900 -m "$config_memory" \
     -kernel images/pr13/00-kernel-2.6.28-20103103+0m5.bin \
     -initrd guest/initramfs.cpio \
-    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$vmalloc" \
+    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option$vmalloc" \
     -drive if=mtd,file=images/flash.qcow2,format=qcow2 \
     -drive if=sd,file=images/emmc.qcow2,format=qcow2 "$@"

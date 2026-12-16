@@ -96,27 +96,30 @@ To connect from another terminal instead, as often as you like:
 
     ./run.sh -serial stdio
 
-**SSH and file copies.** Install OpenSSH in the root shell, with a package source
-that still works (see below):
+**SSH and file copies.** Build a current OpenSSH server for the phone, which
+takes about two minutes, and tell it which keys may log in:
 
-    apt-get update
-    apt-get install openssh
+    guest/openssh.sh
+    cp ~/.ssh/id_ed25519.pub guest/opt/ssh/authorized_keys
+    make -C guest
 
-The installation waits for a root password, which it asks for *on the phone's
-screen*. Afterwards start the server once, with `/etc/init.d/ssh start`; from
-the next start on it runs by itself.
+Then start the emulator with a port for it, or set `ssh_port` in `config.yml`:
 
-Then forward a port in QEMU's monitor (Ctrl-A C), each time the emulator runs:
+    SSH_PORT=2222 ./run.sh
+    SSH_PORT=2222 webrtc/n900_webrtc.py
 
-    hostfwd_add tcp:127.0.0.1:2222-:22
+It answers once the phone's network is connected, for `root` and for `user`,
+the account that Maemo's programs run as:
 
-The phone's SSH is old, so current clients must be told to accept its key type:
+    ssh -p 2222 root@127.0.0.1
+    scp -P 2222 FILE user@127.0.0.1:MyDocs/
 
-    ssh -p 2222 -o HostKeyAlgorithms=+ssh-rsa root@127.0.0.1
-    scp -P 2222 -o HostKeyAlgorithms=+ssh-rsa FILE root@127.0.0.1:/home/user/MyDocs/
+The port is only open on 127.0.0.1, also when the web page is open to your
+network. Passwords are not accepted, because Maemo's are widely known.
 
-Keep the address `127.0.0.1` in the forwarding rule: without it, the phone's
-2009 SSH server is open to your network.
+The emulator copies everything in `guest/opt/` to `/opt` on the phone's large
+storage at each start, so other programs can be added there, too. Files that
+you remove from `guest/opt/` stay on the phone.
 
 ## Sharing a directory
 

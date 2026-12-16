@@ -23,5 +23,9 @@ share:
 # Root shell without a password on the phone's first serial port
 root_shell: false
 
+# Port on this computer that leads to the phone's SSH server, for example 2222.
+# Only this computer can use it. See README.md for building the server.
+ssh_port:
+
 # More options for QEMU, for example ["-display", "none"]
 qemu_options: []

@@ -15,8 +15,8 @@ DISPATCH := ../qemu/hw/arm/n900_gles_api.c.inc
 
 all: initramfs.cpio $(DISPATCH)
 
-init: init.c keyboard.c share.c sys.h
-	$(CC) $(CFLAGS) -static -nostdlib -o $@ init.c keyboard.c share.c \
+init: init.c keyboard.c opt.c share.c sys.h
+	$(CC) $(CFLAGS) -static -nostdlib -o $@ init.c keyboard.c opt.c share.c \
 		-lgcc
 
 true: %: %.c

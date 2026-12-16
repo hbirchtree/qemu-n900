@@ -44,13 +44,16 @@ def main():
 
     s = take(settings or {}, {
         "memory": 256, "cpu_speed": "full", "share": {}, "root_shell": False,
-        "qemu_options": []})
+        "ssh_port": "", "qemu_options": []})
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
 
     if type(s["memory"]) is not int or not 256 <= s["memory"] <= 352:
         fail("memory must be a number from 256 to 352")
     if s["cpu_speed"] not in SPEEDS:
         fail(f"cpu_speed must be one of: {', '.join(map(str, SPEEDS))}")
+    port = s["ssh_port"]
+    if port != "" and (type(port) is not int or not 1024 <= port <= 65535):
+        fail("ssh_port must be a number from 1024 to 65535")
     options = s["qemu_options"]
     if not isinstance(options, list) or \
             not all(isinstance(o, (str, int)) for o in options):
@@ -67,6 +70,7 @@ def main():
         "share": directory,
         "share_read_only": flag(share["read_only"], "share.read_only"),
         "root_shell": flag(s["root_shell"], "root_shell"),
+        "ssh_port": port,
         "options": shlex.join(str(o) for o in options),
     }.items():
         print(f"config_{name}={shlex.quote(str(value))}")

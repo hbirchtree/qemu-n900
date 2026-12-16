@@ -78,6 +78,28 @@ def package_sources(path):
     }
 
 
+def opt_files(cpio, here):
+    """
+    Everything in opt/ goes to /opt on the phone, see opt.c. Returns the list
+    for it: directories with a slash in front, then their files.
+    """
+    listing = ""
+    top = os.path.join(here, "opt")
+    for path, directories, files in os.walk(top):
+        directories.sort()
+        relative = os.path.relpath(path, here)
+        cpio.add(relative, 0o40755)
+        if path != top:
+            listing += f"/{relative[4:]} 755\n"
+        for name in sorted(files):
+            file = os.path.join(path, name)
+            mode = os.stat(file).st_mode & 0o755
+            with open(file, "rb") as f:
+                cpio.add(f"{relative}/{name}", 0o100000 | mode, f.read())
+            listing += f"{relative[4:]}/{name} {mode:o}\n".lstrip("/")
+    return listing
+
+
 class Cpio:
     def __init__(self, out):
         self.out = out
@@ -125,6 +147,8 @@ def main():
             cpio.add("overlay/true", 0o100755, f.read())
         for dest in SKIP:
             listing += f"/overlay/true {dest}\n"
+        if os.path.isdir(os.path.join(here, "opt")):
+            cpio.add("opt.list", 0o100644, opt_files(cpio, here).encode())
         cpio.add("overlay.list", 0o100644, listing.encode())
         cpio.add("TRAILER!!!", 0)
 
