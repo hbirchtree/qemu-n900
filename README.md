@@ -209,6 +209,8 @@ phone, its vibration and motion sensor:
 
 Anyone who has the printed address controls the device.
 
+<img width="844" height="390" alt="webrtc-page" src="https://github.com/user-attachments/assets/b6a6064d-ea8b-48f4-9e3e-d5199db799c4" />
+
 "Webcam" lets the N900's cameras see through yours, for the viewfinder and for
 photos. Your camera runs only while a program on the N900 uses one of its own.
 On a phone, the N900's main camera gets the one on the back and its front camera
