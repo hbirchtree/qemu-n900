@@ -162,7 +162,8 @@ failed"), like on a real N900: download those packages and install them with
 ## In a web browser
 
 `webrtc/n900_webrtc.py` starts the emulator and shows it on a web page, with
-sound, microphone, keyboard, touch and a phone's motion sensor:
+sound, microphone, keyboard, touch, the notification light and a phone's motion
+sensor:
 
     sudo apt install gstreamer1.0-nice gir1.2-gst-plugins-base-1.0 \
         gir1.2-gst-plugins-bad-1.0

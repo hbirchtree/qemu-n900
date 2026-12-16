@@ -6,20 +6,27 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>Nokia N900</title>
 <style>
-  html, body { margin: 0; height: 100%; background: #111; color: #ddd;
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd;
     font: 15px system-ui, sans-serif; overflow: hidden; }
   body { display: flex; flex-direction: column; }
   #stage { flex: 1; min-height: 0; position: relative; }
   video { width: 100%; height: 100%; object-fit: contain; display: block;
     touch-action: none; user-select: none; -webkit-user-select: none; }
   #start { position: absolute; inset: 0; display: flex; flex-direction: column;
-    align-items: center; justify-content: center; gap: 1em; background: #111; }
+    align-items: center; justify-content: center; gap: 1em; background: #000; }
   #start button { font-size: 1.3em; padding: .7em 1.6em; }
   #hint { position: absolute; left: 50%; bottom: 12px; padding: 6px 12px;
     transform: translateX(-50%); background: #7a2d2d; border-radius: 6px; }
   #hint:empty { display: none; }
   #bar { display: flex; gap: 6px; padding: 6px; justify-content: center;
     flex-wrap: wrap; padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+  /* The notification light: --light is its color, --glow how bright it is */
+  #light { width: 12px; height: 12px; border-radius: 50%; align-self: center;
+    margin: 4px 8px; background: #1c1c1c; position: relative; flex: none; }
+  #light::after { content: ""; position: absolute; inset: 0; border-radius: 50%;
+    background: var(--light); opacity: var(--glow, 0);
+    box-shadow: 0 0 6px 1px var(--light), 0 0 18px 5px var(--light);
+    transition: opacity 60ms linear; }
   button { background: #2b2b2b; color: #ddd; border: 1px solid #444;
     border-radius: 6px; padding: 8px 12px; font: inherit; touch-action: none;
     user-select: none; -webkit-user-select: none; }
@@ -28,6 +35,19 @@
   #typing, #keys { position: absolute; bottom: 0; left: 0; width: 1px; height: 1px;
     opacity: 0; border: 0; padding: 0; font-size: 16px; }
   @media (max-height: 420px) { button { padding: 5px 9px; font-size: 13px; } }
+  /* Wider than tall, like a phone on its side: buttons beside the screen, in
+     two columns. Rows are as high as fits, up to a comfortable size. */
+  @media (min-aspect-ratio: 1/1) {
+    body { flex-direction: row; padding-left: env(safe-area-inset-left); }
+    #stage { min-width: 0; }
+    #bar { display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+      grid-auto-rows: minmax(min-content, 52px); align-content: center;
+      box-sizing: border-box; height: 100%; overflow-y: auto;
+      padding-right: max(6px, env(safe-area-inset-right)); }
+    #bar button { padding: 4px 8px; }
+    #light { grid-column: span 2; justify-self: center; margin: 8px; }
+    #tilt:not([hidden]) ~ #full { grid-column: span 2; }
+  }
 </style>
 </head>
 <body>
@@ -41,11 +61,13 @@
   <div id="start"><button id="go">Connect</button><div id="status" role="status"></div></div>
 </div>
 <div id="bar">
+  <div id="light" role="img" aria-label="Notification light"
+    title="Notification light"></div>
   <button data-key="power">Power</button>
   <button data-key="f2">Lock</button>
-  <button data-key="f1">Slide</button>
   <button data-key="f7">Vol −</button>
   <button data-key="f8">Vol +</button>
+  <button data-key="ctrl+backspace">Tasks</button>
   <button data-key="f5">Camera</button>
   <button data-key="f6">Headphones</button>
   <button id="keyboard">Keyboard</button>
@@ -85,6 +107,18 @@ function hint(text) {
   hintTimer = setTimeout(() => { $("hint").textContent = ""; }, 5000);
 }
 
+/* Takes the three brightnesses, 0 to 255. Eyes see a dimmed light as brighter
+   than its power says, screens expect the same */
+function showLight(levels) {
+  const most = Math.max(...levels), style = $("light").style;
+  const seen = part => Math.pow(part, 1 / 2.2);
+  if (most) {
+    style.setProperty("--light", "rgb(" +
+      levels.map(v => Math.round(255 * seen(v / most))).join(" ") + ")");
+  }
+  style.setProperty("--glow", seen(most / 255).toFixed(3));
+}
+
 function canDecode(codec) {
   const c = window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities &&
     RTCRtpReceiver.getCapabilities("video");
@@ -113,7 +147,13 @@ async function connect() {
       if ("jitterBufferTarget" in e.receiver) e.receiver.jitterBufferTarget = 0;
       if ("playoutDelayHint" in e.receiver) e.receiver.playoutDelayHint = 0;
     };
-    pc.ondatachannel = e => { channel = e.channel; };
+    pc.ondatachannel = e => {
+      channel = e.channel;
+      channel.onmessage = m => {
+        const message = JSON.parse(m.data);
+        if (message.light) showLight(message.light);
+      };
+    };
     pc.onconnectionstatechange = () => {
       if (pc !== peer) return;
       if (pc.connectionState === "connected") {
@@ -159,6 +199,7 @@ function disconnect() {
   if (peer) peer.close();
   if (micSender && micSender.track) micSender.track.stop();
   $("mic").classList.remove("on");
+  showLight([0, 0, 0]);
   peer = channel = session = micSender = null;
 }
 
@@ -199,7 +240,10 @@ for (const b of document.querySelectorAll("[data-key]")) {
     if (held === down) return;
     held = down;
     b.classList.toggle("on", down);
-    send({ key: [b.dataset.key, down] });
+    const names = b.dataset.key.split("+"); // a combination, modifiers first
+    for (const name of down ? names : names.reverse()) {
+      send({ key: [name, down] });
+    }
   };
   b.addEventListener("pointerdown", e => {
     b.setPointerCapture(e.pointerId);

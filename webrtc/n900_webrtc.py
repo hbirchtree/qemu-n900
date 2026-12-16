@@ -468,6 +468,7 @@ class Session:
         self.offer = queue.Queue()
         self.size = None
         self.sound_time = 0
+        self.open = False           # the data channel
 
         self.pipeline = Gst.parse_launch(
             "webrtcbin name=peer bundle-policy=max-bundle latency=20 "
@@ -500,7 +501,7 @@ class Session:
         self.pipeline.set_state(Gst.State.PLAYING)
         self.channel = self.peer.emit("create-data-channel", "control", None)
         self.channel.connect("on-message-string", self._message)
-        self.channel.connect("on-open", lambda c: self.refresh())
+        self.channel.connect("on-open", self._opened)
         promise = Gst.Promise.new_with_change_func(self._offer_created, None)
         self.peer.emit("create-offer", None, promise)
 
@@ -538,6 +539,16 @@ class Session:
         error, detail = message.parse_error()
         log(f"session {self.id[:4]}: {error.message} ({detail})")
         GLib.idle_add(self.server.end, self.id)
+
+    def _opened(self, _):
+        self.open = True
+        GLib.idle_add(self.refresh)
+        GLib.idle_add(self.show_light, self.server.light)
+
+    def show_light(self, levels):
+        if self.open:
+            self.channel.emit("send-string", json.dumps({"light": levels}))
+        return False
 
     def refresh(self):
         self.push_frame(self.server.display.frame)
@@ -741,6 +752,9 @@ class Bridge:
         self.last_frame = 0
         self.repeats = 0
         GLib.timeout_add(100, self._idle)
+        self.light = [0, 0, 0]
+        threading.Thread(target=self._watch_light, args=(qmp,),
+                         daemon=True).start()
 
         self.http = Server((args.listen, args.port), Handler)
         self.http.bridge = self
@@ -782,6 +796,28 @@ class Bridge:
     def _sound(self, data):
         for session in list(self.sessions.values()):
             session.push_sound(data)
+
+    def _watch_light(self, qmp):
+        """The notification light fades and blinks by itself, so ask often"""
+        while True:
+            time.sleep(0.05)
+            if not self.sessions:
+                continue
+            try:
+                color = qmp.call("qom-get", path="/machine", property="light")
+            except RuntimeError:
+                return              # QEMU is older than this
+            except queue.Empty:
+                continue
+            levels = list(bytes.fromhex(color[1:]))
+            if levels != self.light:
+                self.light = levels
+                GLib.idle_add(self._show_light, levels)
+
+    def _show_light(self, levels):
+        for session in self.sessions.values():
+            session.show_light(levels)
+        return False
 
     def _idle(self):
         """Repeat a still picture: its quality improves, and so that late

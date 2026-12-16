@@ -1,0 +1,702 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 02:37:08 +0100
+Subject: [PATCH] hw/misc: Run the programs of the Nokia N900's LED driver
+
+The LP5523 fades and blinks the notification light by itself, with programs
+that Maemo loads. So far they were accepted, but not run. The machine's
+"light" property tells the color that comes out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/nokia_n900.c        |  22 ++
+ hw/misc/lp5523.c           | 489 +++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build        |   2 +-
+ hw/misc/n900_i2c.c         |  38 ---
+ include/hw/misc/lp5523.h   |  21 ++
+ include/hw/misc/n900_i2c.h |   3 -
+ 6 files changed, 533 insertions(+), 42 deletions(-)
+ create mode 100644 hw/misc/lp5523.c
+ create mode 100644 include/hw/misc/lp5523.h
+
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index 4ac0c0a..5370d78 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -16,6 +16,7 @@
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/display/acx565akm.h"
+ #include "hw/input/tsc2005.h"
++#include "hw/misc/lp5523.h"
+ #include "hw/misc/n900_i2c.h"
+ #include "hw/misc/twl4030.h"
+ #include "hw/net/smc91c111.h"
+@@ -50,6 +51,11 @@
+ #define N900_GPIO_SD_COVER      160     /* low when a card is usable */
+ #define N900_GPIO_HEADPHONE     177     /* low when connected */
+ 
++/* Outputs of the LED driver; the others light the keyboard */
++#define N900_LED_BLUE           4
++#define N900_LED_GREEN          5
++#define N900_LED_RED            6
++
+ /* Boot tags the Nokia bootloader passes to the kernel in ATAG_BOARD */
+ #define OMAP_TAG_GPIO_SWITCH    0x4f06
+ #define OMAP_TAG_PARTITION      0x4f0b
+@@ -362,6 +368,21 @@ static const struct {
+     { TYPE_LIS302DL,    2, 0x1d },
+ };
+ 
++/*
++ * The notification light as "#rrggbb". It shows what Maemo wants to signal,
++ * even in daylight, when it turns the current for the light off.
++ */
++static char *n900_get_light(Object *obj, Error **errp)
++{
++    DeviceState *chip = DEVICE(object_resolve_path_component(obj,
++                                                             TYPE_LP5523));
++
++    return g_strdup_printf("#%02x%02x%02x",
++                           lp5523_brightness(chip, N900_LED_RED),
++                           lp5523_brightness(chip, N900_LED_GREEN),
++                           lp5523_brightness(chip, N900_LED_BLUE));
++}
++
+ static void n900_create_i2c_chips(MachineState *machine, Omap3State *soc)
+ {
+     for (int i = 0; i < ARRAY_SIZE(n900_i2c_chips); i++) {
+@@ -382,6 +403,7 @@ static void n900_create_i2c_chips(MachineState *machine, Omap3State *soc)
+                                   omap3_gpio_in(soc, N900_GPIO_LP5523_IRQ));
+         }
+     }
++    object_property_add_str(OBJECT(machine), "light", n900_get_light, NULL);
+ }
+ 
+ static void n900_create_onenand(Omap3State *soc)
+diff --git a/hw/misc/lp5523.c b/hw/misc/lp5523.c
+new file mode 100644
+index 0000000..7b139ee
+--- /dev/null
++++ b/hw/misc/lp5523.c
+@@ -0,0 +1,489 @@
++/*
++ * TI/National LP5523 LED driver with three programmable engines
++ *
++ * Nine outputs, each with its own brightness (PWM) register. The engines run
++ * small programs that change the brightness by themselves, for blinking and
++ * fading while the CPU sleeps.
++ *
++ * Brightness is calculated when somebody asks for it. A timer only runs at
++ * the end of ramps and waits, where an engine goes on to its next command.
++ * Not implemented: commands with variables, the general purpose outputs and
++ * the master faders.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/lp5523.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(LP5523State, LP5523)
++
++#define ENGINES         3
++#define PROGRAM_SIZE    96      /* commands */
++#define PAGE_SIZE       16
++
++#define R_ENABLE        0x00    /* and engine execution, two bits each */
++#define   ENABLE_CHIP           0x40
++#define   EXEC_RUN              2
++#define R_OP_MODE       0x01    /* two bits for each engine, first on top */
++#define   MODE_RUN              2
++#define R_PWM           0x16
++#define R_CURRENT       0x26
++#define R_PC            0x37
++#define R_STATUS        0x3a    /* finished engines, first in bit 2 */
++#define R_RESET         0x3d
++#define R_START         0x4c
++#define R_PAGE          0x4f
++#define R_PROGRAM       0x50
++
++/* Cycles that steps of ramps and waits are counted in: 16 and 512 / 32768 Hz */
++#define SHORT_CYCLE_NS  (NANOSECONDS_PER_SECOND * 16 / 32768)
++#define LONG_CYCLE_NS   (NANOSECONDS_PER_SECOND * 512 / 32768)
++
++/* Commands that take no time, until an engine must let time pass */
++#define MAX_COMMANDS    32
++
++typedef struct Engine {
++    bool running;
++    bool waiting;               /* for triggers of other engines */
++    uint8_t pc;
++    uint8_t wanted;             /* triggers, one bit per sending engine */
++    uint8_t triggers;           /* those that arrived */
++    uint16_t leds;              /* outputs under control of this engine */
++    uint8_t map, map_start, map_end;    /* table of outputs in the program */
++    uint8_t level;              /* brightness at the start of the command */
++    int8_t direction;
++    uint8_t steps;
++    int64_t start;              /* time when the command started */
++    int64_t step_ns;
++    int64_t end;                /* time of the next command */
++    uint8_t loops[PROGRAM_SIZE];
++} Engine;
++
++struct LP5523State {
++    I2CSlave parent_obj;
++
++    qemu_irq irq;
++    QEMUTimer *timer;
++    uint8_t regs[256];
++    uint16_t program[PROGRAM_SIZE];
++    uint8_t reg;
++    bool reg_set;
++    Engine engine[ENGINES];
++};
++
++static int engine_bits(uint8_t value, int n)
++{
++    return value >> (2 * (ENGINES - 1 - n)) & 3;
++}
++
++static uint8_t engine_level(const Engine *e, int64_t now)
++{
++    int64_t steps;
++
++    if (!e->direction) {
++        return e->level;
++    }
++    steps = MIN((now - e->start) / e->step_ns, e->steps);
++    return CLAMP(e->level + e->direction * steps, 0, 255);
++}
++
++/* Bring the brightness registers up to date */
++static void lp5523_update(LP5523State *s, int64_t now)
++{
++    for (int n = 0; n < ENGINES; n++) {
++        const Engine *e = &s->engine[n];
++
++        for (int i = 0; e->running && i < LP5523_LEDS; i++) {
++            if (e->leds & (1 << i)) {
++                s->regs[R_PWM + i] = engine_level(e, now);
++            }
++        }
++    }
++}
++
++static void engine_set_map(LP5523State *s, Engine *e, uint8_t address)
++{
++    e->map = address < PROGRAM_SIZE ? address : 0;
++    e->leds = s->program[e->map] & MAKE_64BIT_MASK(0, LP5523_LEDS);
++}
++
++/* Returns false when the engine has to wait for something */
++static bool engine_command(LP5523State *s, int n, int64_t now)
++{
++    Engine *e = &s->engine[n];
++    uint16_t command = s->program[e->pc];
++    uint8_t at = e->pc;
++    int target;
++
++    e->pc = (e->pc + 1) % PROGRAM_SIZE;
++
++    if (command == 0) {                         /* go to start */
++        e->pc = s->regs[R_START + n] % PROGRAM_SIZE;
++        return true;
++    }
++    if ((command & 0xfe00) == 0x4000) {         /* set brightness */
++        e->level = command;
++        return true;
++    }
++    if (!(command & 0x8000)) {                  /* ramp, or wait if 0 steps */
++        e->step_ns = extract32(command, 9, 5) *
++                     (command & 0x4000 ? LONG_CYCLE_NS : SHORT_CYCLE_NS);
++        e->step_ns = MAX(e->step_ns, SHORT_CYCLE_NS);
++        e->steps = command;
++        e->direction = !e->steps ? 0 : command & 0x100 ? -1 : 1;
++        e->start = now;
++        e->end = now + e->step_ns * MAX(e->steps, 1);
++        return false;
++    }
++    switch (command & 0xff80) {
++    case 0x9c00:                                /* table starts here */
++        e->map_start = command & 0x7f;
++        engine_set_map(s, e, e->map_start);
++        return true;
++    case 0x9c80:                                /* table ends here */
++        e->map_end = command & 0x7f;
++        return true;
++    case 0x9d00:                                /* one output, or none */
++        target = command & 0x7f;
++        e->leds = target && target <= LP5523_LEDS ? 1 << (target - 1) : 0;
++        return true;
++    case 0x9d80:                                /* next or previous entry */
++        if (command & 0x40) {
++            target = e->map <= e->map_start ? e->map_end : e->map - 1;
++        } else {
++            target = e->map >= e->map_end ? e->map_start : e->map + 1;
++        }
++        if (command & 1) {
++            e->map = target;
++        } else {
++            engine_set_map(s, e, target);
++        }
++        return true;
++    case 0x9e00:                                /* table start, not used yet */
++        e->map_start = e->map = command & 0x7f;
++        return true;
++    case 0x9f00:                                /* entry, not used yet */
++        e->map = command & 0x7f;
++        return true;
++    case 0x9f80:                                /* entry */
++        engine_set_map(s, e, command & 0x7f);
++        return true;
++    }
++    switch (command >> 13) {
++    case 5:                                     /* branch: count, target */
++        if (extract32(command, 7, 6)) {
++            if (e->loops[at] == extract32(command, 7, 6)) {
++                e->loops[at] = 0;
++                return true;
++            }
++            e->loops[at]++;
++        }
++        e->pc = (s->regs[R_START + n] + (command & 0x7f)) % PROGRAM_SIZE;
++        return true;
++    case 6:                                     /* end */
++        e->running = false;
++        if (command & 0x0800) {
++            e->pc = s->regs[R_START + n] % PROGRAM_SIZE;
++        } else {
++            e->pc = at;
++        }
++        if (command & 0x1000) {
++            s->regs[R_STATUS] |= 4 >> n;
++            qemu_irq_lower(s->irq);
++        }
++        return false;
++    case 7:                                     /* triggers */
++        for (int i = 0; i < ENGINES; i++) {
++            if (command & (2 << i)) {
++                s->engine[i].triggers |= 1 << n;
++            }
++        }
++        e->wanted = extract32(command, 7, ENGINES);
++        e->waiting = e->wanted;
++        return !e->waiting;
++    }
++    qemu_log_mask(LOG_UNIMP, "lp5523: command 0x%04x\n", command);
++    e->running = false;
++    return false;
++}
++
++/* Run all engines up to now and set the timer for what comes next */
++static void lp5523_run(LP5523State *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t next = INT64_MAX;
++    bool again;
++
++    do {
++        again = false;
++        for (int n = 0; n < ENGINES; n++) {
++            Engine *e = &s->engine[n];
++            int budget = MAX_COMMANDS;
++
++            if (!e->running) {
++                continue;
++            }
++            if (e->waiting) {
++                if ((e->triggers & e->wanted) != e->wanted) {
++                    continue;
++                }
++                e->triggers &= ~e->wanted;
++                e->waiting = false;
++                e->end = now;
++            }
++            if (e->end > now) {
++                continue;
++            }
++            e->level = engine_level(e, now);
++            e->direction = 0;
++            while (budget && engine_command(s, n, now)) {
++                budget--;
++            }
++            if (!budget) {
++                /* A program without pauses, such as for a steady light */
++                e->end = now + SHORT_CYCLE_NS * MAX_COMMANDS;
++            }
++            lp5523_update(s, now);
++            again = true;       /* may have triggered another engine */
++        }
++    } while (again);
++
++    for (int n = 0; n < ENGINES; n++) {
++        if (s->engine[n].running && !s->engine[n].waiting) {
++            next = MIN(next, s->engine[n].end);
++        }
++    }
++    if (next != INT64_MAX) {
++        timer_mod(s->timer, next);
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static void lp5523_timer(void *opaque)
++{
++    lp5523_run(opaque);
++}
++
++/* Start and stop engines as the two control registers say */
++static void lp5523_control(LP5523State *s)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    lp5523_update(s, now);
++    for (int n = 0; n < ENGINES; n++) {
++        Engine *e = &s->engine[n];
++        bool run = (s->regs[R_ENABLE] & ENABLE_CHIP) &&
++                   engine_bits(s->regs[R_ENABLE], n) == EXEC_RUN &&
++                   engine_bits(s->regs[R_OP_MODE], n) == MODE_RUN;
++
++        if (run && !e->running) {
++            e->pc = s->regs[R_START + n] % PROGRAM_SIZE;
++            e->waiting = false;
++            e->triggers = 0;
++            e->direction = 0;
++            e->level = 0;
++            e->end = now;
++            memset(e->loops, 0, sizeof(e->loops));
++        }
++        e->running = run;
++    }
++    lp5523_run(s);
++}
++
++uint8_t lp5523_brightness(DeviceState *dev, int led)
++{
++    LP5523State *s = LP5523(dev);
++
++    g_assert(led >= 0 && led < LP5523_LEDS);
++    if (!(s->regs[R_ENABLE] & ENABLE_CHIP)) {
++        return 0;
++    }
++    lp5523_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    return s->regs[R_PWM + led];
++}
++
++static void lp5523_reset(DeviceState *dev)
++{
++    LP5523State *s = LP5523(dev);
++
++    timer_del(s->timer);
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->program, 0, sizeof(s->program));
++    memset(s->engine, 0, sizeof(s->engine));
++    for (int i = 0; i < LP5523_LEDS; i++) {
++        s->regs[R_CURRENT + i] = 0xaf;          /* 17.5 mA */
++    }
++    s->regs[R_START + 1] = 0x10;
++    s->regs[R_START + 2] = 0x20;
++    s->reg = 0;
++    s->reg_set = false;
++    qemu_irq_raise(s->irq);
++}
++
++static int lp5523_event(I2CSlave *i2c, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        LP5523(i2c)->reg_set = false;
++    }
++    return 0;
++}
++
++/* Program byte behind a register; the odd ones hold the low half */
++static uint16_t *lp5523_program(LP5523State *s, uint8_t reg)
++{
++    int command = s->regs[R_PAGE] * PAGE_SIZE + (reg - R_PROGRAM) / 2;
++
++    if (reg < R_PROGRAM || reg >= R_PROGRAM + 2 * PAGE_SIZE ||
++        command >= PROGRAM_SIZE) {
++        return NULL;
++    }
++    return &s->program[command];
++}
++
++static uint8_t lp5523_recv(I2CSlave *i2c)
++{
++    LP5523State *s = LP5523(i2c);
++    uint8_t reg = s->reg++;
++    uint16_t *command = lp5523_program(s, reg);
++    uint8_t value;
++
++    if (command) {
++        return reg & 1 ? *command : *command >> 8;
++    }
++    if (reg >= R_PC && reg < R_PC + ENGINES) {
++        return s->engine[reg - R_PC].pc;
++    }
++    lp5523_update(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    value = s->regs[reg];
++    if (reg == R_STATUS) {
++        s->regs[reg] = 0;
++        qemu_irq_raise(s->irq);
++    }
++    return value;
++}
++
++static int lp5523_send(I2CSlave *i2c, uint8_t data)
++{
++    LP5523State *s = LP5523(i2c);
++    uint16_t *command;
++    uint8_t reg;
++
++    if (!s->reg_set) {
++        s->reg = data;
++        s->reg_set = true;
++        return 0;
++    }
++    reg = s->reg++;
++    command = lp5523_program(s, reg);
++    if (command) {
++        *command = reg & 1 ? deposit32(*command, 0, 8, data)
++                           : deposit32(*command, 8, 8, data);
++        return 0;
++    }
++    if (reg == R_RESET) {
++        if (data == 0xff) {
++            device_cold_reset(DEVICE(s));
++        }
++        return 0;
++    }
++    if (reg == R_STATUS) {
++        return 0;
++    }
++    s->regs[reg] = data;
++    if (reg == R_ENABLE || reg == R_OP_MODE) {
++        lp5523_control(s);
++    }
++    return 0;
++}
++
++static void lp5523_init(Object *obj)
++{
++    LP5523State *s = LP5523(obj);
++
++    qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, lp5523_timer, s);
++}
++
++static void lp5523_finalize(Object *obj)
++{
++    timer_free(LP5523(obj)->timer);
++}
++
++static const VMStateDescription vmstate_lp5523_engine = {
++    .name = "lp5523-engine",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(running, Engine),
++        VMSTATE_BOOL(waiting, Engine),
++        VMSTATE_UINT8(pc, Engine),
++        VMSTATE_UINT8(wanted, Engine),
++        VMSTATE_UINT8(triggers, Engine),
++        VMSTATE_UINT16(leds, Engine),
++        VMSTATE_UINT8(map, Engine),
++        VMSTATE_UINT8(map_start, Engine),
++        VMSTATE_UINT8(map_end, Engine),
++        VMSTATE_UINT8(level, Engine),
++        VMSTATE_INT8(direction, Engine),
++        VMSTATE_UINT8(steps, Engine),
++        VMSTATE_INT64(start, Engine),
++        VMSTATE_INT64(step_ns, Engine),
++        VMSTATE_INT64(end, Engine),
++        VMSTATE_UINT8_ARRAY(loops, Engine, PROGRAM_SIZE),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_lp5523 = {
++    .name = TYPE_LP5523,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, LP5523State),
++        VMSTATE_TIMER_PTR(timer, LP5523State),
++        VMSTATE_UINT8_ARRAY(regs, LP5523State, 256),
++        VMSTATE_UINT16_ARRAY(program, LP5523State, PROGRAM_SIZE),
++        VMSTATE_UINT8(reg, LP5523State),
++        VMSTATE_BOOL(reg_set, LP5523State),
++        VMSTATE_STRUCT_ARRAY(engine, LP5523State, ENGINES, 1,
++                             vmstate_lp5523_engine, Engine),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void lp5523_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    dc->desc = "LP5523 LED driver";
++    dc->vmsd = &vmstate_lp5523;
++    device_class_set_legacy_reset(dc, lp5523_reset);
++    k->event = lp5523_event;
++    k->recv = lp5523_recv;
++    k->send = lp5523_send;
++}
++
++static const TypeInfo lp5523_info = {
++    .name = TYPE_LP5523,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(LP5523State),
++    .instance_init = lp5523_init,
++    .instance_finalize = lp5523_finalize,
++    .class_init = lp5523_class_init,
++};
++
++static void lp5523_register_types(void)
++{
++    type_register_static(&lp5523_info);
++}
++
++type_init(lp5523_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 26063b1..1a5231d 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -50,7 +50,7 @@ system_ss.add(when: 'CONFIG_OMAP3', if_true: files(
+   'omap3_regbank.c',
+ ))
+ system_ss.add(when: 'CONFIG_TWL4030', if_true: files('twl4030.c'))
+-system_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('n900_i2c.c'))
++system_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('lp5523.c', 'n900_i2c.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_A10_CCM', if_true: files('allwinner-a10-ccm.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_A10_DRAMC', if_true: files('allwinner-a10-dramc.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3-ccu.c'))
+diff --git a/hw/misc/n900_i2c.c b/hw/misc/n900_i2c.c
+index 433c653..9d05276 100644
+--- a/hw/misc/n900_i2c.c
++++ b/hw/misc/n900_i2c.c
+@@ -24,7 +24,6 @@ OBJECT_DECLARE_TYPE(N900I2CChip, N900I2CChipClass, N900_I2C_CHIP)
+ struct N900I2CChip {
+     I2CSlave parent_obj;
+ 
+-    qemu_irq irq;
+     qemu_irq rate;              /* codec: sample rate in Hz */
+     uint8_t regs[256];
+     uint8_t reg;
+@@ -99,7 +98,6 @@ static void chip_reset(DeviceState *dev)
+     }
+     s->reg = 0;
+     s->reg_set = false;
+-    qemu_irq_raise(s->irq);
+ }
+ 
+ static void chip_get_value(Object *obj, Visitor *v, const char *name,
+@@ -119,7 +117,6 @@ static void chip_init(Object *obj)
+     N900I2CChip *s = N900_I2C_CHIP(obj);
+     const ChipValue *val = N900_I2C_CHIP_GET_CLASS(s)->values;
+ 
+-    qdev_init_gpio_out(DEVICE(obj), &s->irq, 1);
+     for (int i = 0; val && val[i].name; i++) {
+         s->value[i] = val[i].initial;
+         object_property_add(obj, val[i].name, "int32", chip_get_value,
+@@ -247,40 +244,6 @@ static void tsl2563_class_init(ObjectClass *klass, const void *data)
+     DEVICE_CLASS(klass)->desc = "TSL2563 light sensor";
+ }
+ 
+-/* LP5523 LED driver: programs are not run, they just report completion */
+-
+-#define LP5523_OP_MODE          0x01
+-#define LP5523_STATUS           0x3a
+-#define LP5523_OP_MODE_RUN      0x2a
+-
+-static uint8_t lp5523_read(N900I2CChip *s, uint8_t reg)
+-{
+-    uint8_t value = s->regs[reg];
+-
+-    if (reg == LP5523_STATUS) {
+-        s->regs[reg] = 0;
+-        qemu_irq_raise(s->irq);
+-    }
+-    return value;
+-}
+-
+-static void lp5523_write(N900I2CChip *s, uint8_t reg, uint8_t value)
+-{
+-    if (reg == LP5523_OP_MODE && (value & LP5523_OP_MODE_RUN)) {
+-        s->regs[LP5523_STATUS] = 0x07; /* all three engines */
+-        qemu_irq_lower(s->irq);
+-    }
+-}
+-
+-static void lp5523_class_init(ObjectClass *klass, const void *data)
+-{
+-    N900I2CChipClass *c = N900_I2C_CHIP_CLASS(klass);
+-
+-    c->read = lp5523_read;
+-    c->write = lp5523_write;
+-    DEVICE_CLASS(klass)->desc = "LP5523 LED driver";
+-}
+-
+ /* BQ27200 fuel gauge for a 1320 mAh battery */
+ 
+ #define BATTERY_MAH             1320
+@@ -499,7 +462,6 @@ static const TypeInfo n900_i2c_types[] = {
+     { .name = type, .parent = TYPE_N900_I2C_CHIP, .class_init = init }
+     CHIP(TYPE_LIS302DL, lis302dl_class_init),
+     CHIP(TYPE_TSL2563, tsl2563_class_init),
+-    CHIP(TYPE_LP5523, lp5523_class_init),
+     CHIP(TYPE_BQ27200, bq27200_class_init),
+     CHIP(TYPE_BQ24150, bq24150_class_init),
+     CHIP(TYPE_TPA6130A2, tpa6130a2_class_init),
+diff --git a/include/hw/misc/lp5523.h b/include/hw/misc/lp5523.h
+new file mode 100644
+index 0000000..a6e4b5a
+--- /dev/null
++++ b/include/hw/misc/lp5523.h
+@@ -0,0 +1,21 @@
++/*
++ * TI/National LP5523 LED driver with three programmable engines
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_LP5523_H
++#define HW_MISC_LP5523_H
++
++/* Unnamed GPIO output: interrupt, active low */
++#define TYPE_LP5523     "lp5523"
++
++#define LP5523_LEDS     9
++
++/*
++ * Present brightness of an output, 0 to 255. That is its share of the time,
++ * without regard to the current that the output is set to.
++ */
++uint8_t lp5523_brightness(DeviceState *dev, int led);
++
++#endif
+diff --git a/include/hw/misc/n900_i2c.h b/include/hw/misc/n900_i2c.h
+index 0d6913e..28cdc7f 100644
+--- a/include/hw/misc/n900_i2c.h
++++ b/include/hw/misc/n900_i2c.h
+@@ -19,9 +19,6 @@
+  */
+ #define TYPE_TSL2563    "tsl2563"
+ 
+-/* LED driver; unnamed GPIO output: interrupt, active low */
+-#define TYPE_LP5523     "lp5523"
+-
+ /*
+  * Battery fuel gauge. QOM properties "charge" (percent), "voltage" (mV),
+  * "current" (mA) and "temperature" (degrees Celsius).
