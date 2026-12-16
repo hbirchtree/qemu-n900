@@ -1,0 +1,131 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 02:41:11 +0100
+Subject: [PATCH] hw/misc/twl4030: Tell what the vibrator does
+
+The "vibration" property has its present strength. "vibration-time" grows
+with each pulse, as many are too short to be seen otherwise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/twl4030.c         | 43 +++++++++++++++++++++++++++++++++++++++
+ include/hw/misc/twl4030.h |  3 +++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/hw/misc/twl4030.c b/hw/misc/twl4030.c
+index f18f857..a49fe11 100644
+--- a/hw/misc/twl4030.c
++++ b/hw/misc/twl4030.c
+@@ -17,6 +17,7 @@
+ #include "hw/i2c/i2c.h"
+ #include "hw/misc/twl4030.h"
+ #include "migration/vmstate.h"
++#include "qapi/visitor.h"
+ #include "qemu/bcd.h"
+ #include "qemu/cutils.h"
+ #include "qemu/module.h"
+@@ -31,6 +32,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(Twl4030State, TWL4030)
+ enum { PAGE_USB, PAGE_AUX, PAGE_KEYPAD, PAGE_POWER, NUM_PAGES };
+ 
+ /* PAGE_AUX: audio, GPIO and primary interrupt handler */
++#define VIBRA_CTL           0x45
++#define VIBRA_SET           0x46
+ #define PIH_ISR_P1          0x81
+ #define PIH_ISR_P2          0x82
+ #define GPIO_DATAOUT        0x9e
+@@ -68,6 +71,7 @@ enum { PAGE_USB, PAGE_AUX, PAGE_KEYPAD, PAGE_POWER, NUM_PAGES };
+ #define P1_SW_EVENTS        0x46
+ #define P3_SW_EVENTS        0x48
+ 
++#define VIBRA_ENABLE        (1 << 0)
+ #define SIH_CTRL_COR        (1 << 2)    /* clear status on read */
+ #define MADC_SW_START       (1 << 5)
+ #define MADC_SW_DONE        0x3e        /* all conversions complete */
+@@ -100,6 +104,8 @@ struct Twl4030State {
+     uint16_t adc[TWL4030_NUM_ADC];
+     int64_t rtc_offset;
+     uint32_t rtc_periodic_count;
++    int64_t vibra_start;        /* when the motor was last switched on */
++    int64_t vibra_total;        /* time it ran before that, in ns */
+ };
+ 
+ typedef struct RegDefault {
+@@ -400,8 +406,16 @@ static void twl4030_write_usb(Twl4030State *s, uint8_t reg, uint8_t value)
+ static void twl4030_write_aux(Twl4030State *s, uint8_t reg, uint8_t value)
+ {
+     uint8_t *r = s->regs[PAGE_AUX];
++    int64_t now;
+ 
+     switch (reg) {
++    case VIBRA_CTL:
++        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        if (r[reg] & VIBRA_ENABLE) {
++            s->vibra_total += now - s->vibra_start;
++        }
++        s->vibra_start = now;
++        break;
+     case PIH_ISR_P1:
+     case PIH_ISR_P2:
+         return;
+@@ -601,10 +615,35 @@ static const VMStateDescription vmstate_twl4030 = {
+         VMSTATE_UINT16_ARRAY(adc, Twl4030State, TWL4030_NUM_ADC),
+         VMSTATE_INT64(rtc_offset, Twl4030State),
+         VMSTATE_UINT32(rtc_periodic_count, Twl4030State),
++        VMSTATE_INT64(vibra_start, Twl4030State),
++        VMSTATE_INT64(vibra_total, Twl4030State),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+ 
++static void twl4030_get_vibration(Object *obj, Visitor *v, const char *name,
++                                  void *opaque, Error **errp)
++{
++    Twl4030State *s = TWL4030(obj);
++    uint8_t *r = s->regs[PAGE_AUX];
++    uint8_t level = 0;
++
++    if (r[VIBRA_CTL] & VIBRA_ENABLE) {
++        level = MIN(0x100 - r[VIBRA_SET], 0xff);
++    }
++    visit_type_uint8(v, name, &level, errp);
++}
++
++static void twl4030_get_vibration_time(Object *obj, Visitor *v,
++                                       const char *name, void *opaque,
++                                       Error **errp)
++{
++    Twl4030State *s = TWL4030(obj);
++    uint64_t ms = s->vibra_total / SCALE_MS;
++
++    visit_type_uint64(v, name, &ms, errp);
++}
++
+ static void twl4030_init(Object *obj)
+ {
+     Twl4030State *s = TWL4030(obj);
+@@ -621,6 +660,10 @@ static void twl4030_init(Object *obj)
+         object_property_add_uint16_ptr(obj, name, &s->adc[i],
+                                        OBJ_PROP_FLAG_READWRITE);
+     }
++    object_property_add(obj, "vibration", "uint8", twl4030_get_vibration,
++                        NULL, NULL, NULL);
++    object_property_add(obj, "vibration-time", "uint64",
++                        twl4030_get_vibration_time, NULL, NULL, NULL);
+ }
+ 
+ static void twl4030_finalize(Object *obj)
+diff --git a/include/hw/misc/twl4030.h b/include/hw/misc/twl4030.h
+index 4bd8941..ac9ecdd 100644
+--- a/include/hw/misc/twl4030.h
++++ b/include/hw/misc/twl4030.h
+@@ -14,6 +14,9 @@
+  *  + named GPIO input "vbus": USB cable supplies power
+  *  + named GPIO inputs "key": keypad matrix, index is row * 8 + column
+  *  + QOM properties "adc[0]".."adc[15]": raw 10-bit ADC channel values
++ *  + QOM property "vibration": present strength of the motor, 0 to 255
++ *  + QOM property "vibration-time": how long it ran until it last stopped, in
++ *    ms altogether. Tells of pulses that are over when somebody looks.
+  *
+  * The chip answers on four consecutive I2C addresses; create it at the first.
+  */

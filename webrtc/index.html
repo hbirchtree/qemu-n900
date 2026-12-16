@@ -27,6 +27,11 @@
     background: var(--light); opacity: var(--glow, 0);
     box-shadow: 0 0 6px 1px var(--light), 0 0 18px 5px var(--light);
     transition: opacity 60ms linear; }
+  /* Where the device cannot vibrate, the picture does */
+  @keyframes buzz { 25% { transform: translateX(-2px); }
+    75% { transform: translateX(2px); } }
+  .buzz video { animation: buzz 50ms linear infinite; }
+  @media (prefers-reduced-motion) { .buzz video { animation: none; } }
   button { background: #2b2b2b; color: #ddd; border: 1px solid #444;
     border-radius: 6px; padding: 8px 12px; font: inherit; touch-action: none;
     user-select: none; -webkit-user-select: none; }
@@ -119,6 +124,19 @@ function showLight(levels) {
   style.setProperty("--glow", seen(most / 255).toFixed(3));
 }
 
+/* Computers have the function, too, but nothing to vibrate with */
+const shakes = !navigator.vibrate || matchMedia("(pointer: fine)").matches;
+let buzzTimer = 0;
+function vibrate(ms) {
+  if (navigator.vibrate) navigator.vibrate(ms);
+  document.body.classList.toggle("buzz", shakes && ms > 0);
+  clearTimeout(buzzTimer);
+  if (ms) {
+    buzzTimer = setTimeout(() => document.body.classList.remove("buzz"),
+                           Math.max(ms, 80));
+  }
+}
+
 function canDecode(codec) {
   const c = window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities &&
     RTCRtpReceiver.getCapabilities("video");
@@ -152,6 +170,7 @@ async function connect() {
       channel.onmessage = m => {
         const message = JSON.parse(m.data);
         if (message.light) showLight(message.light);
+        if ("vibrate" in message) vibrate(message.vibrate);
       };
     };
     pc.onconnectionstatechange = () => {
@@ -200,6 +219,7 @@ function disconnect() {
   if (micSender && micSender.track) micSender.track.stop();
   $("mic").classList.remove("on");
   showLight([0, 0, 0]);
+  vibrate(0);
   peer = channel = session = micSender = null;
 }
 

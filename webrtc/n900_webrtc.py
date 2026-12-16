@@ -543,11 +543,11 @@ class Session:
     def _opened(self, _):
         self.open = True
         GLib.idle_add(self.refresh)
-        GLib.idle_add(self.show_light, self.server.light)
+        GLib.idle_add(self.tell, {"light": self.server.light})
 
-    def show_light(self, levels):
+    def tell(self, message):
         if self.open:
-            self.channel.emit("send-string", json.dumps({"light": levels}))
+            self.channel.emit("send-string", json.dumps(message))
         return False
 
     def refresh(self):
@@ -753,7 +753,7 @@ class Bridge:
         self.repeats = 0
         GLib.timeout_add(100, self._idle)
         self.light = [0, 0, 0]
-        threading.Thread(target=self._watch_light, args=(qmp,),
+        threading.Thread(target=self._watch_outputs, args=(qmp,),
                          daemon=True).start()
 
         self.http = Server((args.listen, args.port), Handler)
@@ -797,14 +797,20 @@ class Bridge:
         for session in list(self.sessions.values()):
             session.push_sound(data)
 
-    def _watch_light(self, qmp):
-        """The notification light fades and blinks by itself, so ask often"""
+    def _watch_outputs(self, qmp):
+        """The notification light and the vibrator do not announce changes, and
+        the light fades and blinks by itself. So ask often."""
+        started, renew, buzzed = None, 0, None
         while True:
             time.sleep(0.05)
             if not self.sessions:
+                started = buzzed = None
                 continue
             try:
                 color = qmp.call("qom-get", path="/machine", property="light")
+                strength, total = (
+                    qmp.call("qom-get", path="/machine/twl4030", property=name)
+                    for name in ("vibration", "vibration-time"))
             except RuntimeError:
                 return              # QEMU is older than this
             except queue.Empty:
@@ -812,11 +818,28 @@ class Bridge:
             levels = list(bytes.fromhex(color[1:]))
             if levels != self.light:
                 self.light = levels
-                GLib.idle_add(self._show_light, levels)
+                GLib.idle_add(self._tell, {"light": levels})
+            # A short pulse is told afterwards, with its exact length in ms. A
+            # long one starts after a moment, in pieces that end by themselves
+            # in case that the news of its end is delayed.
+            now = time.monotonic()
+            if strength:
+                if started is None:
+                    started, renew = now, now + 0.12
+                elif now >= renew:
+                    GLib.idle_add(self._tell, {"vibrate": 250})
+                    renew = now + 0.15
+            else:
+                if started is not None and renew > started + 0.12:
+                    GLib.idle_add(self._tell, {"vibrate": 0})
+                elif buzzed is not None and total != buzzed:
+                    GLib.idle_add(self._tell,
+                                  {"vibrate": min(total - buzzed, 250)})
+                started, buzzed = None, total
 
-    def _show_light(self, levels):
+    def _tell(self, message):
         for session in self.sessions.values():
-            session.show_light(levels)
+            session.tell(message)
         return False
 
     def _idle(self):
