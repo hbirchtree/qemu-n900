@@ -72,8 +72,10 @@ def main():
         fail(e)
 
     s = take(settings or {}, {
-        "memory": 256, "cpu_speed": "full", "share": {}, "root_shell": False,
-        "ssh": {}, "qemu_options": []})
+        "memory": 256, "cpu_speed": "full", "images": {}, "share": {},
+        "root_shell": False, "ssh": {}, "qemu_options": []})
+    images = take(s["images"], {"flash": "", "emmc": "", "kernel": "",
+                                "changes": ""}, "images.")
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
     ssh = take(s["ssh"], {"port": "", "keys": []}, "ssh.")
 
@@ -92,9 +94,15 @@ def main():
     if directory:
         directory = beside_config(directory)
 
+    for name, path in images.items():
+        images[name] = path = path and beside_config(str(path))
+        if path and name != "changes" and not os.path.isfile(path):
+            fail(f"images.{name}: there is no file {path}")
+
     for name, value in {
         "memory": s["memory"],
         "icount_shift": SPEEDS[s["cpu_speed"]],
+        **images,
         "share": directory,
         "share_read_only": flag(share["read_only"], "share.read_only"),
         "root_shell": flag(s["root_shell"], "root_shell"),

@@ -8,7 +8,8 @@
 #   SSH_PORT=2222 ./run.sh              # SSH, for this computer only
 #   CONFIG=FILE ./run.sh                # instead of config.yml
 # Lasting settings belong in config.yml, see config.example.yml.
-# Changes are kept in images/{flash,emmc}.qcow2; delete both for a fresh phone.
+# Changes are kept in images/{flash,emmc}.qcow2, unless config.yml has another
+# place; delete both for a fresh phone.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -44,10 +45,36 @@ if [ -n "$SHARE" ]; then
 fi
 cd "$here"
 PATH=$PWD/qemu/build:$PATH      # qemu-img
+
+# Disk images are only read. What the phone writes goes to a file of its own.
+changes=${config_changes:-$PWD/images}
+mkdir -p "$changes"
+image_info() {          # FILE NAME
+    qemu-img info -U "$1" | sed -n "s/^$2: //p" |
+        sed 's/.* (actual path: \(.*\))$/\1/'
+}
 for disk in flash emmc; do
-    [ -e images/$disk.qcow2 ] || qemu-img create -q -f qcow2 \
-        -b "$PWD/images/$disk.img" -F raw images/$disk.qcow2
+    eval "image=\${config_$disk:-\$PWD/images/$disk.img}"
+    case $disk$(image_info "$image" 'virtual size') in
+    emmc*|*"(276824064 bytes)"*) ;;
+    *)  echo "$image is not a flash image made by tools/mkflash.py" >&2
+        exit 1 ;;
+    esac
+    changed=$changes/$disk.qcow2
+    if [ ! -e "$changed" ]; then
+        qemu-img create -q -f qcow2 -b "$image" \
+            -F "$(image_info "$image" 'file format')" "$changed"
+        continue
+    fi
+    original=$(image_info "$changed" 'backing file')
+    if [ -n "$original" ] && [ ! "$original" -ef "$image" ]; then
+        echo "$changed has the changes to another image than $image." \
+            "Choose another directory for images.changes in the settings." >&2
+        exit 1
+    fi
 done
+# Commas separate the options of -drive
+changes=$(printf %s "$changes" | sed 's/,/,,/g')
 
 # A directory of this computer for the phone (share/nfs_server.py)
 share=
@@ -98,8 +125,8 @@ if [ -n "$share$ssh" ]; then
 fi
 
 exec qemu/build/qemu-system-arm -M n900 -m "$config_memory" \
-    -kernel images/pr13/00-kernel-2.6.28-20103103+0m5.bin \
+    -kernel "${config_kernel:-images/pr13/00-kernel-2.6.28-20103103+0m5.bin}" \
     -initrd guest/initramfs.cpio \
     -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option$vmalloc" \
-    -drive if=mtd,file=images/flash.qcow2,format=qcow2 \
-    -drive if=sd,file=images/emmc.qcow2,format=qcow2 "$@"
+    -drive "if=mtd,file=$changes/flash.qcow2,format=qcow2" \
+    -drive "if=sd,file=$changes/emmc.qcow2,format=qcow2" "$@"

@@ -15,6 +15,15 @@ memory: 256
 # The graphics chip is not slowed down.
 cpu_speed: full
 
+# Disk images, for another phone than the one in images/. They are only read:
+# what the phone writes goes to flash.qcow2 and emmc.qcow2 in the directory
+# "changes". Every phone needs a directory of its own there.
+images:
+  flash:                # for example ~/n900/flash.img, made by tools/mkflash.py
+  emmc:                 # for example ~/n900/emmc.img, made by tools/mkemmc.py
+  kernel:               # for example ~/n900/zImage
+  changes:              # for example ~/n900/changes
+
 # A directory of this computer, as the folder "host" in the phone's documents
 share:
   directory:            # for example ~/maemo-files
