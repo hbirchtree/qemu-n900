@@ -1,8 +1,20 @@
 # Nokia N900 emulator
 
+<img width="800" height="480" alt="2026-12-15-launcher" src="https://github.com/user-attachments/assets/e3c701da-a021-475a-8407-3ce98aa3c327" />
+
 Runs Maemo 5 (Fremantle) from Nokia's unmodified firmware in QEMU, with
 accelerated OpenGL ES 1.1 and 2.0, sound, network, touch screen, keyboard and
 accelerometer.
+
+<img width="1440" height="1440" alt="apps" src="https://github.com/user-attachments/assets/8a778de8-21b8-49bb-9c4d-51f1d154380f" />
+
+A lot of applications are able to run in this environment, however it does not emulate lower-level graphics bugs stemming from the PowerVR SGX530, and not its timings either, so games run much faster than they would on real hardware.
+
+This project is not accurately recreating the original NOLO boot environment, and instead boots directly into the kernel, which also grants us support for modifying the kernel command line.
+
+That side, we're able to run things like Bounce Evolution without any issue aside from controlling it:
+
+<img width="800" height="480" alt="bounce-bridge" src="https://github.com/user-attachments/assets/15470ffb-e7f1-4ce1-ba27-ece12e48eb62" />
 
 It consists of QEMU 11.1.4 with a few patches (`patches/qemu/`) and a small
 initramfs (`guest/`) that lays replacement libraries over the firmware's while
@@ -156,6 +168,8 @@ The first start takes about a minute. To go on without a Google account, scroll
 down to "Skip" on that screen. Maemo's flash image is needed too, but Maemo and
 its changes stay as they are. Android draws without the GPU, and there is no
 network.
+
+<img width="480" height="800" alt="nitdroid" src="https://github.com/user-attachments/assets/53a242d6-935a-43be-99dc-a211c77e6c81" />
 
 Android turns its screen off after a minute. F2, "Lock" on the web page, turns it
 on again; touching it does not. The time is in Android's display settings.
