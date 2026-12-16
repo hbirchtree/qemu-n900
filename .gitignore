@@ -7,6 +7,8 @@
 /https/ca.pem
 /https/cache/
 /webrtc/certificate/
+# Your settings, see config.example.yml
+/config.yml
 # Optional: your package sources, see README.md
 /guest/sources.list
 # Built by guest/Makefile

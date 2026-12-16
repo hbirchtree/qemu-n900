@@ -5,12 +5,42 @@
 #   SHARE=DIRECTORY ./run.sh            # appears as MyDocs/host in the phone
 #   SHARE=DIRECTORY SHARE_READ_ONLY=1 ./run.sh
 #   N900_SHELL=1 ./run.sh -serial null -serial mon:stdio    # root shell
+#   CONFIG=FILE ./run.sh                # instead of config.yml
+# Lasting settings belong in config.yml, see config.example.yml.
 # Changes are kept in images/{flash,emmc}.qcow2; delete both for a fresh phone.
 set -e
+here=$(cd "$(dirname "$0")" && pwd)
+
+# Settings from the file, unless the environment has others
+config_memory=256
+[ -n "$CONFIG" ] || [ ! -e "$here/config.yml" ] || CONFIG=$here/config.yml
+if [ -n "$CONFIG" ]; then
+    config=$("$here/tools/config.py" "$CONFIG")
+    eval "$config"
+    if [ -z "${SHARE+set}" ]; then
+        SHARE=$config_share
+        SHARE_READ_ONLY=${SHARE_READ_ONLY-$config_share_read_only}
+    fi
+    N900_SHELL=${N900_SHELL-$config_root_shell}
+    eval "set -- $config_options \"\$@\""
+    case " $* " in
+    *" -icount "*) ;;
+    *)  if [ -n "$config_icount_shift" ]; then
+            set -- -icount "shift=$config_icount_shift,align=on" "$@"
+        fi ;;
+    esac
+fi
+# The kernel has 384 MB of addresses for RAM and drivers together, and by
+# default keeps 128 for the drivers
+vmalloc=
+if [ "$config_memory" -gt 256 ]; then
+    vmalloc=" vmalloc=$((384 - config_memory))M"
+fi
+
 if [ -n "$SHARE" ]; then
     shared_directory=$(cd "$SHARE" && pwd)      # before changing directory
 fi
-cd "$(dirname "$0")"
+cd "$here"
 PATH=$PWD/qemu/build:$PATH      # qemu-img
 for disk in flash emmc; do
     [ -e images/$disk.qcow2 ] || qemu-img create -q -f qcow2 \
@@ -42,9 +72,9 @@ if [ -n "$share" ]; then
     exit 1
 fi
 
-exec qemu/build/qemu-system-arm -M n900 \
+exec qemu/build/qemu-system-arm -M n900 -m "$config_memory" \
     -kernel images/pr13/00-kernel-2.6.28-20103103+0m5.bin \
     -initrd guest/initramfs.cpio \
-    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option" \
+    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$vmalloc" \
     -drive if=mtd,file=images/flash.qcow2,format=qcow2 \
     -drive if=sd,file=images/emmc.qcow2,format=qcow2 "$@"

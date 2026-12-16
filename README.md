@@ -35,8 +35,23 @@ The first boot takes a little longer. All changes go to
 `run.sh` are passed to QEMU:
 
     ./run.sh -display none
-    ./run.sh -icount shift=1,align=on           # about as slow as a real N900
     ./run.sh -d trace:n900_gles_call -D gl.log  # log all OpenGL ES calls
+
+## Settings
+
+Lasting settings go into a file, which `run.sh` and the web page both use:
+
+    cp config.example.yml config.yml
+
+It holds the amount of memory, the speed of the processor, a shared directory,
+the root shell and more options for QEMU; the comments in it explain each.
+`CONFIG=FILE ./run.sh` uses another file. Reading it needs PyYAML
+(`python3-yaml`).
+
+With `cpu_speed: 500` the phone is about as slow as a real N900. That counts
+instructions and knows nothing of caches or of how slow the N900's processor is
+at some of them, so take it as the best case. The graphics chip keeps the speed
+of your computer.
 
 ## Keyboard and buttons
 

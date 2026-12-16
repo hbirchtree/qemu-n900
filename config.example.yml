@@ -1,0 +1,27 @@
+# Settings for ./run.sh and webrtc/n900_webrtc.py. Copy this file to
+# config.yml and change what you like; every line may be left out.
+# Environment variables and options on the command line take precedence.
+
+# RAM in MB, 256 to 352. The phone has 256. Maemo's kernel takes the space for
+# more away from its drivers, so stay at 320 unless you need every bit.
+memory: 256
+
+# Speed of the processor, in million instructions per second:
+#   full   as fast as this computer manages
+#   500    an N900 at its normal 600 MHz, at best
+#   1000   beyond one overclocked to 1 GHz, which reaches about 800
+#   250    an N900 with a program that often waits for memory
+# The phone's clock slows down along with it if this computer cannot keep up.
+# The graphics chip is not slowed down.
+cpu_speed: full
+
+# A directory of this computer, as the folder "host" in the phone's documents
+share:
+  directory:            # for example ~/maemo-files
+  read_only: false
+
+# Root shell without a password on the phone's first serial port
+root_shell: false
+
+# More options for QEMU, for example ["-display", "none"]
+qemu_options: []

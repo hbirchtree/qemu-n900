@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 01:01:46 +0100
+Subject: [PATCH] hw/arm/nokia_n900: Allow up to 368 MiB of RAM
+
+Maemo's kernel maps RAM and its drivers' memory into the same 384 MiB of
+addresses. It can use more than the phone's 256 MiB if told to leave less to
+the drivers, with a "vmalloc=" parameter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/nokia_n900.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index b80aaa1..4ac0c0a 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -34,6 +34,7 @@
+ 
+ #define N900_BOARD_ID       1955        /* MACH_TYPE_NOKIA_RX51 */
+ #define N900_RAM_SIZE       (256 * MiB)
++#define N900_MAX_RAM_SIZE   (368 * MiB)
+ 
+ /* SoC GPIO pins */
+ #define N900_GPIO_LP5523_IRQ    55
+@@ -476,12 +477,16 @@ static void n900_init(MachineState *machine)
+     DeviceState *buttons, *twl;
+     Omap3State *soc;
+ 
+-    if (machine->ram_size != N900_RAM_SIZE) {
+-        g_autofree char *size = size_to_str(N900_RAM_SIZE);
+-
+-        error_report("this machine has a fixed RAM size of %s", size);
++    /*
++     * The N900 has 256 MiB. Maemo's kernel can use more with a "vmalloc="
++     * parameter that leaves room for it: both share 384 MiB of addresses.
++     */
++    if (machine->ram_size < N900_RAM_SIZE ||
++        machine->ram_size > N900_MAX_RAM_SIZE) {
++        error_report("this machine takes 256 to 368 MiB of RAM");
+         exit(1);
+     }
++    n900_binfo.ram_size = machine->ram_size;
+ 
+     soc = OMAP3_SOC(object_new(TYPE_OMAP3_SOC));
+     object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
