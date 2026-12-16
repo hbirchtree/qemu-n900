@@ -1,0 +1,566 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 13:37:34 +0100
+Subject: [PATCH] hw/arm: Decode video for the Nokia N900
+
+The N900 decodes video with TI's programs on the OMAP3's DSP, which are
+not modelled. A library in the guest takes the place of the DSP's driver
+and passes the compressed pictures through a register of coprocessor 7.
+libavcodec decodes them; without it, there is no decoder as before.
+
+Refuse what TI's decoders refuse: more than 1620 macroblocks, and H.264
+other than the Baseline profile.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/meson.build        |  10 +
+ hw/arm/n900_dsp-stub.c    |  27 +++
+ hw/arm/n900_dsp.c         | 439 ++++++++++++++++++++++++++++++++++++++
+ hw/arm/nokia_n900.c       |   2 +
+ include/hw/arm/n900_dsp.h |  15 ++
+ 5 files changed, 493 insertions(+)
+ create mode 100644 hw/arm/n900_dsp-stub.c
+ create mode 100644 hw/arm/n900_dsp.c
+ create mode 100644 include/hw/arm/n900_dsp.h
+
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 23efab3..f552426 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -33,6 +33,16 @@ else
+   arm_common_ss.add(when: 'CONFIG_NOKIA_N900',
+                     if_true: files('n900_gles-stub.c'))
+ endif
++avcodec = dependency('libavcodec', version: '>= 58', required: false)
++avutil = dependency('libavutil', required: false)
++swscale = dependency('libswscale', required: false)
++if avcodec.found() and avutil.found() and swscale.found()
++  arm_common_ss.add(when: ['CONFIG_NOKIA_N900', avcodec, avutil, swscale],
++                    if_true: files('n900_dsp.c'))
++else
++  arm_common_ss.add(when: 'CONFIG_NOKIA_N900',
++                    if_true: files('n900_dsp-stub.c'))
++endif
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('allwinner-a10.c', 'cubieboard.c'))
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orangepi.c'))
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40.c', 'bananapi_m2u.c'))
+diff --git a/hw/arm/n900_dsp-stub.c b/hw/arm/n900_dsp-stub.c
+new file mode 100644
+index 0000000..e159377
+--- /dev/null
++++ b/hw/arm/n900_dsp-stub.c
+@@ -0,0 +1,27 @@
++/*
++ * Nokia N900 without a video decoder: libavcodec was not found when QEMU was
++ * built
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/arm/n900_dsp.h"
++#include "target/arm/cpregs.h"
++#include "target/arm/cpu.h"
++
++/* Programs ask whether there is a decoder: without an answer, there is none */
++static void dsp_call(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
++{
++}
++
++void n900_dsp_init(ARMCPU *cpu)
++{
++    ARMCPRegInfo reg = {
++        .name = "N900_DSP", .cp = 7, .crn = 0, .crm = 0, .opc1 = 0,
++        .opc2 = 2, .access = PL0_W, .type = ARM_CP_NO_RAW,
++        .writefn = dsp_call,
++    };
++
++    define_one_arm_cp_reg(cpu, &reg);
++}
+diff --git a/hw/arm/n900_dsp.c b/hw/arm/n900_dsp.c
+new file mode 100644
+index 0000000..f248496
+--- /dev/null
++++ b/hw/arm/n900_dsp.c
+@@ -0,0 +1,439 @@
++/*
++ * Video decoder of the Nokia N900
++ *
++ * The N900 decodes video with programs of TI on the OMAP3's DSP. Neither is
++ * modelled. Instead, a library in the guest answers for the DSP's driver and
++ * passes compressed pictures here, by writing the address of a DecoderCall to
++ * a register of coprocessor 7. libavcodec decodes them.
++ *
++ * What TI's programs refuse is refused here, too: more than 1620 macroblocks,
++ * which is 864x480 or 720x576, and H.264 other than the Baseline profile.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include <libavcodec/avcodec.h>
++#include <libswscale/swscale.h>
++#include "exec/cpu-common.h"
++#include "hw/arm/n900_dsp.h"
++#include "qemu/bswap.h"
++#include "qemu/units.h"
++#include "system/reset.h"
++#include "target/arm/cpregs.h"
++#include "target/arm/cpu.h"
++
++#define MAX_MACROBLOCKS 1620
++#define MAX_PICTURE_SIZE (MAX_MACROBLOCKS * 16 * 16 * 2)
++#define MAX_DATA_SIZE   (2 * MiB)
++#define MAX_UNITS       1200
++/* Programs that crash leave theirs behind; the oldest one makes room */
++#define MAX_DECODERS    8
++
++/* Shared with the guest library */
++enum { DECODER_PROBE, DECODER_OPEN, DECODER_DECODE, DECODER_CLOSE };
++enum { NO_PICTURE, PICTURE, HEADERS, REFUSED };
++enum { MPEG4 = 1, H263, H264, WMV3, VC1 };
++
++typedef struct DecoderCall {
++    uint32_t status;            /* set to 0, or an address that is not mapped */
++    uint32_t op;
++    uint32_t decoder;
++    uint32_t codec;
++    uint32_t width;
++    uint32_t height;
++    uint32_t data;
++    uint32_t size;
++    uint32_t picture;           /* UYVY, without gaps between the lines */
++    uint32_t picture_size;      /* of the buffer, then of its content */
++    uint32_t number;            /* of the input, then of the picture */
++    uint32_t unit_sizes;        /* H.264: addresses of sizes, or 0 if there */
++    uint32_t num_units;         /* are start codes */
++    uint32_t ret;
++} DecoderCall;
++
++typedef struct Decoder {
++    uint32_t id;
++    uint32_t codec;
++    int width;
++    int height;
++    bool refused;
++    GByteArray *headers;        /* until the first picture */
++    AVCodecContext *avctx;
++    AVPacket *packet;
++    AVFrame *frame;
++    struct SwsContext *sws;
++    uint8_t *picture;           /* the last one */
++    uint32_t picture_size;
++} Decoder;
++
++typedef struct N900DspState {
++    ARMCPU *cpu;
++    GQueue *decoders;           /* oldest first */
++    uint32_t next_id;
++} N900DspState;
++
++/* Register callbacks have no argument for this; there is only one machine */
++static N900DspState *dsp_state;
++
++static bool dsp_copy(N900DspState *s, uint32_t addr, void *buf, size_t len,
++                     bool write, uint32_t *fault)
++{
++    uint8_t *p = buf;
++
++    while (len) {
++        size_t n = MIN(len, 4096 - (addr & 4095));
++
++        if (cpu_memory_rw_debug(CPU(s->cpu), addr, p, n, write) < 0) {
++            *fault = addr;
++            return false;
++        }
++        addr += n;
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++static void decoder_free(Decoder *d)
++{
++    g_byte_array_unref(d->headers);
++    avcodec_free_context(&d->avctx);
++    av_packet_free(&d->packet);
++    av_frame_free(&d->frame);
++    sws_freeContext(d->sws);
++    g_free(d->picture);
++    g_free(d);
++}
++
++static Decoder *decoder_new(N900DspState *s, const DecoderCall *c)
++{
++    Decoder *d;
++
++    if (!c->width || !c->height || c->width > 4096 || c->height > 4096 ||
++        DIV_ROUND_UP(c->width, 16) * DIV_ROUND_UP(c->height, 16) >
++        MAX_MACROBLOCKS || c->codec < MPEG4 || c->codec > VC1) {
++        return NULL;
++    }
++    d = g_new0(Decoder, 1);
++    d->id = s->next_id++;
++    d->codec = c->codec;
++    d->width = c->width;
++    d->height = c->height;
++    d->headers = g_byte_array_new();
++    d->packet = av_packet_alloc();
++    d->frame = av_frame_alloc();
++    d->picture_size = d->width * d->height * 2;
++    d->picture = g_malloc0(MAX_PICTURE_SIZE);
++    return d;
++}
++
++static Decoder *decoder_find(N900DspState *s, uint32_t id)
++{
++    for (GList *l = s->decoders->head; l; l = l->next) {
++        Decoder *d = l->data;
++
++        if (d->id == id) {
++            return d;
++        }
++    }
++    return NULL;
++}
++
++/* Position of the next start code, or @size */
++static size_t next_start_code(const uint8_t *data, size_t size, size_t pos)
++{
++    for (; pos + 3 < size; pos++) {
++        if (!data[pos] && !data[pos + 1] && data[pos + 2] == 1) {
++            return pos;
++        }
++    }
++    return size;
++}
++
++/* The profile of a sequence parameter set */
++static void h264_check_profile(Decoder *d, const uint8_t *sps, size_t size)
++{
++    if (size >= 3) {
++        /* The second byte may tell that Baseline decoders can do it, too */
++        d->refused = sps[1] != 66 && !(sps[2] & 0x80);
++    }
++}
++
++/*
++ * H.264 headers come with their lengths, four bytes each, instead of with
++ * start codes. Returns whether @data looked like that, with start codes now.
++ */
++static bool h264_convert_headers(uint8_t *data, size_t size)
++{
++    size_t pos = 0;
++
++    while (pos + 4 < size && ldl_be_p(data + pos) <= size - pos - 4) {
++        pos += 4 + ldl_be_p(data + pos);
++    }
++    if (pos != size || ldl_be_p(data) <= 1) {
++        return false;
++    }
++    for (pos = 0; pos < size;) {
++        uint32_t len = ldl_be_p(data + pos);
++
++        stl_be_p(data + pos, 1);
++        pos += 4 + len;
++    }
++    return true;
++}
++
++/* Size of the headers at the start of @data, all of it without a picture */
++static size_t decoder_headers_size(Decoder *d, const uint8_t *data, size_t size)
++{
++    size_t pos = 0;
++
++    switch (d->codec) {
++    case H263:
++        return 0;
++    case WMV3:
++        /* A sequence header as in WMV test files, made up by the plug-in */
++        return !d->avctx && size == 20 && ldl_le_p(data) == 0x85ffffff ? size
++                                                                       : 0;
++    }
++    while ((pos = next_start_code(data, size, pos)) < size) {
++        uint8_t type = data[pos + 3];
++
++        if ((d->codec == MPEG4 && type == 0xb6) ||
++            (d->codec == VC1 && type == 0x0d) ||
++            (d->codec == H264 && (type & 31) >= 1 && (type & 31) <= 5)) {
++            return pos;
++        }
++        if (d->codec == H264 && (type & 31) == 7) {
++            h264_check_profile(d, data + pos + 3, size - pos - 3);
++        }
++        pos += 3;
++    }
++    return size;
++}
++
++static bool decoder_start(Decoder *d)
++{
++    static const enum AVCodecID ids[] = {
++        [MPEG4] = AV_CODEC_ID_MPEG4, [H263] = AV_CODEC_ID_H263,
++        [H264] = AV_CODEC_ID_H264, [WMV3] = AV_CODEC_ID_WMV3,
++        [VC1] = AV_CODEC_ID_VC1,
++    };
++    const AVCodec *codec = avcodec_find_decoder(ids[d->codec]);
++    const uint8_t *headers = d->headers->data;
++    size_t size = d->headers->len;
++
++    if (!codec) {
++        return false;
++    }
++    if (d->codec == WMV3 && size == 20) {
++        headers += 8;           /* the codec's own part of the header */
++        size = 4;
++    }
++    d->avctx = avcodec_alloc_context3(codec);
++    d->avctx->width = d->width;
++    d->avctx->height = d->height;
++    d->avctx->thread_count = 1; /* more would delay pictures */
++    if (size) {
++        d->avctx->extradata = av_mallocz(size + AV_INPUT_BUFFER_PADDING_SIZE);
++        d->avctx->extradata_size = size;
++        memcpy(d->avctx->extradata, headers, size);
++    }
++    if (avcodec_open2(d->avctx, codec, NULL) < 0) {
++        avcodec_free_context(&d->avctx);
++        return false;
++    }
++    return true;
++}
++
++static void decoder_convert(Decoder *d, uint32_t max_size)
++{
++    int width = d->frame->width, height = d->frame->height;
++    uint8_t *dst[4] = { d->picture };
++    int stride[4];
++
++    /*
++     * The program may have rounded up the dimensions that it told, but its
++     * buffer fits the real ones. If not, the container had other ones.
++     */
++    if (width * height * 2 != max_size) {
++        width = d->width;
++        height = MIN(d->height, max_size / (width * 2));
++    }
++    if (!height) {
++        return;
++    }
++    stride[0] = width * 2;
++    d->picture_size = width * height * 2;
++    d->sws = sws_getCachedContext(d->sws, d->frame->width, d->frame->height,
++                                  d->frame->format, width, height,
++                                  AV_PIX_FMT_UYVY422, SWS_BILINEAR, NULL, NULL,
++                                  NULL);
++    if (d->sws) {
++        sws_scale(d->sws, (const uint8_t *const *)d->frame->data,
++                  d->frame->linesize, 0, d->frame->height, dst, stride);
++    }
++}
++
++static uint32_t decoder_decode(Decoder *d, uint8_t *data, size_t size,
++                               uint32_t *number, uint32_t max_size)
++{
++    uint32_t ret = NO_PICTURE;
++    size_t headers;
++
++    if (d->codec == H264 && !d->avctx) {
++        h264_convert_headers(data, size);
++    }
++    headers = decoder_headers_size(d, data, size);
++    if (d->refused) {
++        return REFUSED;
++    }
++    if (!d->avctx) {
++        if (d->headers->len + headers <= 64 * KiB) {
++            g_byte_array_append(d->headers, data, headers);
++        }
++        if (headers == size) {
++            return HEADERS;
++        }
++        if (!decoder_start(d)) {
++            d->refused = true;
++            return REFUSED;
++        }
++    }
++
++    d->packet->data = data;
++    d->packet->size = size;
++    d->packet->pts = *number;
++    if (avcodec_send_packet(d->avctx, d->packet) >= 0) {
++        while (avcodec_receive_frame(d->avctx, d->frame) >= 0) {
++            decoder_convert(d, MIN(max_size, MAX_PICTURE_SIZE));
++            *number = d->frame->pts;
++            av_frame_unref(d->frame);
++            ret = PICTURE;
++        }
++    }
++    return ret == NO_PICTURE && headers == size ? HEADERS : ret;
++}
++
++/* Read the data of @c, with start codes for H.264 that has none */
++static GByteArray *dsp_read_data(N900DspState *s, const DecoderCall *c,
++                                 uint32_t *fault)
++{
++    static const uint8_t start_code[4] = { 0, 0, 0, 1 };
++    g_autoptr(GByteArray) data = g_byte_array_new();
++    g_autofree uint32_t *sizes = NULL;
++    uint32_t num = c->unit_sizes ? c->num_units : 1, addr = c->data;
++
++    if (num > MAX_UNITS) {
++        return NULL;
++    }
++    sizes = g_new(uint32_t, num);
++    sizes[0] = c->size;
++    if (c->unit_sizes &&
++        !dsp_copy(s, c->unit_sizes, sizes, num * 4, false, fault)) {
++        return NULL;
++    }
++    for (uint32_t i = 0; i < num; i++) {
++        size_t pos;
++
++        if (sizes[i] > c->data + c->size - addr) {
++            return NULL;
++        }
++        if (c->unit_sizes) {
++            g_byte_array_append(data, start_code, sizeof(start_code));
++        }
++        pos = data->len;
++        g_byte_array_set_size(data, pos + sizes[i]);
++        if (!dsp_copy(s, addr, data->data + pos, sizes[i], false, fault)) {
++            return NULL;
++        }
++        addr += sizes[i];
++    }
++    return g_steal_pointer(&data);
++}
++
++static void dsp_call(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
++{
++    N900DspState *s = dsp_state;
++    g_autoptr(GByteArray) data = NULL;
++    uint32_t fault = 0;
++    DecoderCall c;
++    size_t size;
++    Decoder *d;
++
++    if (!dsp_copy(s, value, &c, sizeof(c), false, &fault)) {
++        return; /* the structure was just written: cannot happen */
++    }
++    c.ret = 0;
++    switch (c.op) {
++    case DECODER_PROBE:
++        c.ret = 1;
++        break;
++    case DECODER_OPEN:
++        d = decoder_new(s, &c);
++        if (d) {
++            if (g_queue_get_length(s->decoders) == MAX_DECODERS) {
++                decoder_free(g_queue_pop_head(s->decoders));
++            }
++            g_queue_push_tail(s->decoders, d);
++            c.ret = d->id;
++        }
++        break;
++    case DECODER_DECODE:
++        d = decoder_find(s, c.decoder);
++        if (!d || !c.size || c.size > MAX_DATA_SIZE) {
++            break;
++        }
++        data = dsp_read_data(s, &c, &fault);
++        if (!data) {
++            break;
++        }
++        size = data->len;
++        g_byte_array_set_size(data, size + AV_INPUT_BUFFER_PADDING_SIZE);
++        memset(data->data + size, 0, AV_INPUT_BUFFER_PADDING_SIZE);
++        c.ret = decoder_decode(d, data->data, size, &c.number,
++                               c.picture_size);
++        c.picture_size = MIN(d->picture_size, c.picture_size);
++        /*
++         * The guest has just touched the pages of the picture. Should one be
++         * missing nevertheless, do not decode the same data again.
++         */
++        dsp_copy(s, c.picture, d->picture, c.picture_size, true, &fault);
++        fault = 0;
++        break;
++    case DECODER_CLOSE:
++        d = decoder_find(s, c.decoder);
++        if (d) {
++            g_queue_remove(s->decoders, d);
++            decoder_free(d);
++        }
++        break;
++    }
++    c.status = fault;
++    dsp_copy(s, value, &c, sizeof(c), true, &fault);
++}
++
++static void dsp_reset(void *opaque)
++{
++    N900DspState *s = opaque;
++
++    g_queue_clear_full(s->decoders, (GDestroyNotify)decoder_free);
++}
++
++void n900_dsp_init(ARMCPU *cpu)
++{
++    N900DspState *s = g_new0(N900DspState, 1);
++    ARMCPRegInfo reg = {
++        .name = "N900_DSP", .cp = 7, .crn = 0, .crm = 0, .opc1 = 0,
++        .opc2 = 2, .access = PL0_W, .type = ARM_CP_IO | ARM_CP_NO_RAW,
++        .writefn = dsp_call,
++    };
++
++    dsp_state = s;
++    s->cpu = cpu;
++    s->decoders = g_queue_new();
++    s->next_id = 1;
++    av_log_set_level(AV_LOG_FATAL);
++    define_one_arm_cp_reg(cpu, &reg);
++    qemu_register_reset(dsp_reset, s);
++}
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index 29c3205..442192e 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -8,6 +8,7 @@
+ #include "hw/arm/boot.h"
+ #include "hw/arm/machines-qom.h"
+ #include "hw/arm/n900_camera.h"
++#include "hw/arm/n900_dsp.h"
+ #include "hw/arm/n900_gles.h"
+ #include "hw/arm/n900_keyboard.h"
+ #include "hw/arm/omap3.h"
+@@ -528,6 +529,7 @@ static void n900_init(MachineState *machine)
+ 
+     n900_gles_init(soc->cpu);
+     n900_camera_init(soc->cpu, OBJECT(machine));
++    n900_dsp_init(soc->cpu);
+     n900_create_onenand(soc);
+     n900_create_storage(soc);
+     n900_create_ethernet(soc);
+diff --git a/include/hw/arm/n900_dsp.h b/include/hw/arm/n900_dsp.h
+new file mode 100644
+index 0000000..477ec83
+--- /dev/null
++++ b/include/hw/arm/n900_dsp.h
+@@ -0,0 +1,15 @@
++/*
++ * Video decoder of the Nokia N900
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_N900_DSP_H
++#define HW_ARM_N900_DSP_H
++
++#include "target/arm/cpu-qom.h"
++
++/* Add the call register to @cpu */
++void n900_dsp_init(ARMCPU *cpu);
++
++#endif

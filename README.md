@@ -14,7 +14,8 @@ On Ubuntu 24.04:
 
     sudo apt install git build-essential ninja-build python3-venv pkg-config \
         libglib2.0-dev libpixman-1-dev libegl-dev libgles-dev libsdl2-dev \
-        libpulse-dev gcc-arm-linux-gnueabi e2fsprogs mtools openssl
+        libpulse-dev libavcodec-dev libswscale-dev gcc-arm-linux-gnueabi \
+        e2fsprogs mtools openssl
 
     ./setup.sh
 
@@ -182,7 +183,7 @@ the other. Otherwise, programs see a test picture.
 | Directory | Contents |
 |---|---|
 | `patches/qemu/` | OMAP3430 and N900 models, and three general fixes |
-| `guest/` | Overlay for Maemo: OpenGL ES, camera, keyboard, Ethernet, "no SIM card" |
+| `guest/` | Overlay for Maemo: OpenGL ES, camera, video, keyboard, Ethernet, "no SIM card" |
 | `https/` | Proxy that lets Maemo's browser open today's HTTPS sites |
 | `share/` | Server for the shared directory |
 | `webrtc/` | Access from a web browser |
@@ -194,9 +195,15 @@ driver. That renders off-screen and needs no display server. Both ends are
 generated from `guest/gles_api.py`.
 
 **Camera.** The image processor is not emulated either. A small library
-(`guest/camera.c`), loaded into every program, answers for `/dev/video0` and
-`/dev/video1` and gets its pictures from QEMU. Flash, focus and exposure settings
-are accepted and ignored. Recording video needs the DSP and does not work.
+(`guest/devices.c`, `guest/camera.c`), loaded into every program, answers for
+`/dev/video0` and `/dev/video1` and gets its pictures from QEMU. Flash, focus and
+exposure settings are accepted and ignored.
+
+**Video.** Maemo decodes video with TI's programs on the DSP. Neither is
+emulated: the same library (`guest/dsp.c`) answers for the DSP's driver, and QEMU
+decodes with libavcodec. The limits are those of the N900: MPEG-4, Xvid, H.263,
+H.264 (Baseline profile only), WMV 9 and VC-1, up to 864x480 or 720x576, and not
+faster than 30 pictures of 848x480 per second. Recording video does not work.
 
 **HTTPS.** Maemo's SSL stops at TLS 1.0. QEMU starts `https/https_proxy.py` for
 each HTTPS connection, which talks modern TLS to the server and checks its
@@ -204,8 +211,8 @@ certificate. Its certificate authority is created on the first build and is
 different on every computer. Keep `https/ca.key` private. Only programs that
 follow Maemo's proxy setting use it.
 
-**Not emulated:** modem (reported as "no SIM card"), Wi-Fi, Bluetooth and the
-DSP that records and plays video.
+**Not emulated:** modem (reported as "no SIM card"), Wi-Fi, Bluetooth and
+recording video.
 
 ## Changing QEMU
 

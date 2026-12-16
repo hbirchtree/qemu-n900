@@ -66,15 +66,16 @@ libicd_network_ethernet.so: icd_ethernet.c libc.h
 	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $< -lgcc
 
 # Loaded into every program, so it must not need anything but libc
-libn900-camera.so: camera.c libc.h
-	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $< -lgcc
+DEVICES := devices.c camera.c dsp.c
+libn900-devices.so: $(DEVICES) devices.h libc.h
+	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $(DEVICES) -lgcc
 
 # The authority is made once and is different on every computer
 ../https/ca.pem:
 	../https/https_proxy.py --make-ca
 
 LIBS := libpvr2d.so libIMGegl.so libEGL.so libGLESv2.so \
-        libGLES_CM.so libicd_network_ethernet.so libn900-camera.so
+        libGLES_CM.so libicd_network_ethernet.so libn900-devices.so
 
 # Always made anew: sources.list is optional and may come or go
 initramfs.cpio: init true nomodem keyboard-layout https-ca-job ../https/ca.pem gconf-tree.xml gconf-path \

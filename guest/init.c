@@ -251,7 +251,7 @@ static void preload_list(void)
     }
     SYS(close, fd, 0, 0, 0, 0);
     if (found != 1 || len == sizeof(copy)) {
-        print("overlay: unknown dynamic linker, no camera\n");
+        print("overlay: unknown dynamic linker, no camera or video\n");
         return;
     }
     fd = SYS(open, staged, O_WRONLY | O_CREAT, 0755, 0, 0);

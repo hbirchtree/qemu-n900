@@ -2,9 +2,8 @@
  * A camera for Maemo's programs, without its hardware
  *
  * The N900's cameras belong to an image processor that QEMU does not have, so
- * /dev/video0 exists but cannot be used. This library is loaded into every
- * program (see preload_list in init.c) and answers for that device instead of
- * the driver. The pictures come from QEMU (hw/arm/n900_camera.c), which gets
+ * /dev/video0 exists but cannot be used. This answers for that device instead
+ * of the driver. The pictures come from QEMU (hw/arm/n900_camera.c), which gets
  * them from the web page or makes up a test picture.
  *
  * What programs want to know is modelled on the N900's driver: a range of
@@ -13,55 +12,9 @@
  * on to a daemon; they all succeed without doing anything.
  */
 
-#include "libc.h"
-
-/* From the libc below us, for everything that is not the camera */
-int __open(const char *path, int flags, ...);
-int __open64(const char *path, int flags, ...);
-int __close(int fd);
-int __fxstatat(int version, int dir, const char *path, void *buf, int flags);
-int __fxstatat64(int version, int dir, const char *path, void *buf, int flags);
-int *__errno_location(void);
-int sched_yield(void);
-int gettimeofday(void *tv, void *tz);
-
-enum { EAGAIN = 11, ENOMEM = 12, EINVAL = 22 };
-enum { SYS_read = 3, SYS_dup = 41, SYS_ioctl = 54, SYS_mmap2 = 192,
-       SYS_timerfd_create = 350, SYS_timerfd_settime = 353 };
-#define O_NONBLOCK      04000
-#define O_CLOEXEC       02000000
-#define MAP_ANONYMOUS   0x20
-#define AT_FDCWD        -100
-
-static long raw_call(long n, long a, long b, long c, long d, long e, long f)
-{
-    register long r7 asm("r7") = n;
-    register long r0 asm("r0") = a;
-    register long r1 asm("r1") = b;
-    register long r2 asm("r2") = c;
-    register long r3 asm("r3") = d;
-    register long r4 asm("r4") = e;
-    register long r5 asm("r5") = f;
-
-    asm volatile("svc #0" : "+r"(r0)
-                 : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5)
-                 : "memory", "cc");
-    return r0;
-}
-
-/* The convention of libc */
-static long result(long r)
-{
-    if (r < 0 && r > -4096) {
-        *__errno_location() = -r;
-        return -1;
-    }
-    return r;
-}
+#include "devices.h"
 
 /* Video4Linux, as in Linux 2.6.28 */
-
-typedef uint32_t u32;
 
 enum {
     QUERYCAP = 0, ENUM_FMT = 2, G_FMT = 4, S_FMT = 5, REQBUFS = 8,
@@ -137,11 +90,10 @@ typedef struct {
 /* The main camera has 5 megapixels, the one in front is for video calls */
 static const Rect sensors[2] = { { 0, 0, 2592, 1968 }, { 0, 0, 640, 480 } };
 
-enum { MIN_WIDTH = 160, MIN_HEIGHT = 120, MAX_BUFFERS = 16, MAX_FDS = 8 };
+enum { MIN_WIDTH = 160, MIN_HEIGHT = 120, MAX_BUFFERS = 16 };
 
 static struct {
     int lock;
-    int fd[MAX_FDS];            /* plus one, programs duplicate it */
     int nonblocking;
     int streaming;
     u32 input;
@@ -158,39 +110,6 @@ static struct {
 static Rect limits(void)
 {
     return sensors[cam.input];
-}
-
-static void lock(void)
-{
-    while (__sync_lock_test_and_set(&cam.lock, 1)) {
-        sched_yield();
-    }
-}
-
-static void unlock(void)
-{
-    __sync_lock_release(&cam.lock);
-}
-
-static int is_camera(int fd)
-{
-    for (int i = 0; i < MAX_FDS; i++) {
-        if (cam.fd[i] && cam.fd[i] == fd + 1) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int add_fd(int fd)
-{
-    for (int i = 0; fd >= 0 && i < MAX_FDS; i++) {
-        if (!cam.fd[i]) {
-            cam.fd[i] = fd + 1;
-            break;
-        }
-    }
-    return fd;
 }
 
 /*
@@ -214,12 +133,7 @@ static void get_frame(u32 address)
         .input = cam.input,
     };
 
-    /* QEMU writes past Linux's back, so first make the pages really ours */
-    for (u32 i = 0; i < cam.format.size; i += 4096) {
-        volatile char *page = (char *)(unsigned long)address + i;
-
-        *page = *page;
-    }
+    own_pages(address, cam.format.size);
     for (;;) {
         asm volatile("mcr p7, 0, %0, c0, c0, 1" : : "r"(&call) : "memory");
         if (!call.status) {
@@ -249,39 +163,23 @@ static void set_timer(int fd, int on)
     raw_call(SYS_timerfd_settime, fd, 0, (long)t, 0, 0, 0);
 }
 
-static int open_camera(u32 input, int flags)
+int camera_open(int number, int flags)
 {
-    int fd = result(raw_call(SYS_timerfd_create, 1 /* CLOCK_MONOTONIC */,
-                             flags & (O_NONBLOCK | O_CLOEXEC), 0, 0, 0, 0));
+    int fd = raw_call(SYS_timerfd_create, 1 /* CLOCK_MONOTONIC */,
+                      flags & (O_NONBLOCK | O_CLOEXEC), 0, 0, 0, 0);
 
-    lock();
-    if (add_fd(fd) >= 0 && !cam.streaming) {
+    lock(&cam.lock);
+    if (fd >= 0 && !cam.streaming) {
         cam.nonblocking = !!(flags & O_NONBLOCK);
-        cam.input = input;
+        cam.input = number;
         cam.crop = limits();
         cam.interval = (Fraction){ 1, 25 };
         cam.format = (Format){ CAPTURE, 640, 480, UYVY, FIELD_NONE, 1280,
                                640 * 480 * 2, COLORS_SRGB, 0 };
         cam.count = cam.queued = 0;
     }
-    unlock();
+    unlock(&cam.lock);
     return fd;
-}
-
-/* Number of the camera that @path stands for, or -1 */
-static int camera_number(const char *path)
-{
-    static const char device[] = "/dev/video";
-    int i = 0;
-
-    while (device[i]) {
-        if (path[i] != device[i]) {
-            return -1;
-        }
-        i++;
-    }
-    return (path[i] == '0' || path[i] == '1') && !path[i + 1] ? path[i] - '0'
-                                                             : -1;
 }
 
 static u32 fit(u32 value, u32 min, u32 max, u32 step)
@@ -331,7 +229,7 @@ static void describe_buffer(Buffer *b, u32 i)
     b->memory = cam.memory;
     b->field = FIELD_NONE;
     b->flags = cam.flags[i];
-    /* Ours are told apart by their position in the device, see map() */
+    /* Ours are told apart by their position in the device, see camera_map() */
     b->where = cam.memory == MEMORY_MMAP ? i << 24 : cam.where[i];
 }
 
@@ -369,15 +267,15 @@ static int dequeue_buffer(int fd, Buffer *b)
         if (r < 0) {
             return r;
         }
-        lock();
+        lock(&cam.lock);
         if (!cam.streaming) {
-            unlock();
+            unlock(&cam.lock);
             return -EINVAL;
         }
         if (cam.queued) {
             break;
         }
-        unlock();
+        unlock(&cam.lock);
         if (cam.nonblocking) {
             return -EAGAIN;
         }
@@ -389,7 +287,7 @@ static int dequeue_buffer(int fd, Buffer *b)
     describe_buffer(b, i);
     b->used = cam.format.size;
     b->sequence = cam.sequence++;
-    unlock();
+    unlock(&cam.lock);
 
     get_frame(cam.where[i]);
     gettimeofday(b->time, NULL);
@@ -529,154 +427,41 @@ static int control(int fd, unsigned int request, void *arg)
     return -EINVAL;
 }
 
-/* The second half of mmap, for buffers of ours */
-static void *map(size_t len, uint64_t offset)
+/* mmap, for buffers of ours */
+long camera_map(size_t len, uint64_t offset)
 {
     u32 i = offset >> 24;
     long p;
 
     if (cam.memory != MEMORY_MMAP || i >= cam.count || (u32)offset << 8) {
-        *__errno_location() = EINVAL;
-        return MAP_FAILED;
+        return -EINVAL;
     }
     p = raw_call(SYS_mmap2, 0, len, PROT_READ | PROT_WRITE,
                  MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (p < 0 && p > -4096) {
-        return (void *)result(p);
+    if (p >= 0 || p < -4095) {
+        cam.where[i] = p;
+        cam.flags[i] |= FLAG_MAPPED;
     }
-    cam.where[i] = p;
-    cam.flags[i] |= FLAG_MAPPED;
-    return (void *)p;
+    return p;
 }
 
-/* In the place of libc's functions */
-
-int open(const char *path, int flags, ...)
+int camera_ioctl(int fd, u32 request, void *arg)
 {
-    va_list args;
-    int mode, n = path ? camera_number(path) : -1;
-
-    if (n >= 0) {
-        return open_camera(n, flags);
-    }
-    va_start(args, flags);
-    mode = va_arg(args, int);
-    va_end(args);
-    return __open(path, flags, mode);
-}
-
-int open64(const char *path, int flags, ...)
-{
-    va_list args;
-    int mode, n = path ? camera_number(path) : -1;
-
-    if (n >= 0) {
-        return open_camera(n, flags);
-    }
-    va_start(args, flags);
-    mode = va_arg(args, int);
-    va_end(args);
-    return __open64(path, flags, mode);
-}
-
-/*
- * The driver makes no device for the front camera without its sensor. Look at
- * the other one instead, for programs that check before they open it.
- */
-
-int __xstat(int version, const char *path, void *buf)
-{
-    if (path && camera_number(path) == 1) {
-        path = "/dev/video0";
-    }
-    return __fxstatat(version, AT_FDCWD, path, buf, 0);
-}
-
-int __xstat64(int version, const char *path, void *buf)
-{
-    if (path && camera_number(path) == 1) {
-        path = "/dev/video0";
-    }
-    return __fxstatat64(version, AT_FDCWD, path, buf, 0);
-}
-
-int close(int fd)
-{
-    if (is_camera(fd)) {
-        int left = 0;
-
-        lock();
-        for (int i = 0; i < MAX_FDS; i++) {
-            if (cam.fd[i] == fd + 1) {
-                cam.fd[i] = 0;
-            }
-            left |= cam.fd[i];
-        }
-        if (!left) {
-            cam.streaming = 0;
-        }
-        unlock();
-    }
-    return __close(fd);
-}
-
-int dup(int fd)
-{
-    int new = result(raw_call(SYS_dup, fd, 0, 0, 0, 0, 0));
-
-    if (new >= 0 && is_camera(fd)) {
-        lock();
-        add_fd(new);
-        unlock();
-    }
-    return new;
-}
-
-int ioctl(int fd, unsigned long request, ...)
-{
-    va_list args;
-    void *arg;
     int r;
 
-    va_start(args, request);
-    arg = va_arg(args, void *);
-    va_end(args);
-    if (!is_camera(fd)) {
-        return result(raw_call(SYS_ioctl, fd, request, (long)arg, 0, 0, 0));
-    }
     if ((request >> 8 & 0xff) != 'V') {
-        return result(-EINVAL);
+        return -EINVAL;
     }
     if ((request & 0xff) == DQBUF) {
-        return result(dequeue_buffer(fd, arg));
+        return dequeue_buffer(fd, arg);
     }
-    lock();
+    lock(&cam.lock);
     r = control(fd, request & 0xff, arg);
-    unlock();
-    return result(r);
+    unlock(&cam.lock);
+    return r;
 }
 
-void *mmap(void *addr, size_t len, int prot, int flags, int fd, long offset)
+void camera_close(void)
 {
-    if (fd >= 0 && is_camera(fd)) {
-        return map(len, (unsigned long)offset);
-    }
-    if (offset & 4095) {
-        return (void *)result(-EINVAL);
-    }
-    return (void *)result(raw_call(SYS_mmap2, (long)addr, len, prot, flags, fd,
-                                   (unsigned long)offset >> 12));
-}
-
-void *mmap64(void *addr, size_t len, int prot, int flags, int fd,
-             long long offset)
-{
-    if (fd >= 0 && is_camera(fd)) {
-        return map(len, offset);
-    }
-    if (offset & 4095) {
-        return (void *)result(-EINVAL);
-    }
-    return (void *)result(raw_call(SYS_mmap2, (long)addr, len, prot, flags, fd,
-                                   offset >> 12));
+    cam.streaming = 0;
 }
