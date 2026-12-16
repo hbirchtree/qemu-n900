@@ -31,6 +31,35 @@ def take(settings, defaults, where=""):
             for name, default in defaults.items()}
 
 
+def read_keys(files):
+    """Contents of files with public keys, for the phone's authorized_keys"""
+    if isinstance(files, str):
+        files = [files]
+    if not isinstance(files, list) or \
+            not all(isinstance(f, str) for f in files):
+        fail("ssh.keys must be a file or a list like [~/.ssh/id_ed25519.pub]")
+    keys = []
+    for name in files:
+        try:
+            with open(beside_config(name), encoding="utf-8") as f:
+                lines = [line.strip() for line in f]
+        except (OSError, UnicodeDecodeError) as e:
+            fail(f"ssh.keys: {name}: {e}")
+        if any("PRIVATE KEY" in line for line in lines):
+            fail(f"ssh.keys: {name} is a private key, use {name}.pub")
+        found = [line for line in lines if line and line[0] != "#"]
+        if not found:
+            fail(f"ssh.keys: no key in {name}")
+        keys += found
+    return "\n".join(keys)
+
+
+def beside_config(path):
+    """Relative to the file, wherever run.sh is started from"""
+    return os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])),
+                        os.path.expanduser(path))
+
+
 def main():
     try:
         import yaml
@@ -44,25 +73,24 @@ def main():
 
     s = take(settings or {}, {
         "memory": 256, "cpu_speed": "full", "share": {}, "root_shell": False,
-        "ssh_port": "", "qemu_options": []})
+        "ssh": {}, "qemu_options": []})
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
+    ssh = take(s["ssh"], {"port": "", "keys": []}, "ssh.")
 
     if type(s["memory"]) is not int or not 256 <= s["memory"] <= 352:
         fail("memory must be a number from 256 to 352")
     if s["cpu_speed"] not in SPEEDS:
         fail(f"cpu_speed must be one of: {', '.join(map(str, SPEEDS))}")
-    port = s["ssh_port"]
+    port = ssh["port"]
     if port != "" and (type(port) is not int or not 1024 <= port <= 65535):
-        fail("ssh_port must be a number from 1024 to 65535")
+        fail("ssh.port must be a number from 1024 to 65535")
     options = s["qemu_options"]
     if not isinstance(options, list) or \
             not all(isinstance(o, (str, int)) for o in options):
         fail('qemu_options must be a list like ["-display", "none"]')
-    directory = os.path.expanduser(str(share["directory"]))
+    directory = str(share["directory"])
     if directory:
-        # Relative to the file, wherever run.sh is started from
-        directory = os.path.join(
-            os.path.dirname(os.path.abspath(sys.argv[1])), directory)
+        directory = beside_config(directory)
 
     for name, value in {
         "memory": s["memory"],
@@ -71,6 +99,7 @@ def main():
         "share_read_only": flag(share["read_only"], "share.read_only"),
         "root_shell": flag(s["root_shell"], "root_shell"),
         "ssh_port": port,
+        "ssh_keys": read_keys(ssh["keys"]),
         "options": shlex.join(str(o) for o in options),
     }.items():
         print(f"config_{name}={shlex.quote(str(value))}")

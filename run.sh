@@ -63,8 +63,18 @@ fi
 ssh=
 ssh_option=
 if [ -n "$SSH_PORT" ]; then
-    if [ ! -e guest/opt/ssh/authorized_keys ]; then
-        echo "SSH needs guest/opt/ssh/authorized_keys, see README.md" >&2
+    if [ ! -e guest/opt/ssh/sshd ]; then
+        echo "SSH needs a server, build it with guest/openssh.sh" >&2
+        exit 1
+    fi
+    keys=guest/opt/ssh/authorized_keys
+    if [ -n "$config_ssh_keys" ] &&
+            ! printf '%s\n' "$config_ssh_keys" | cmp -s - $keys; then
+        printf '%s\n' "$config_ssh_keys" > $keys
+        python3 guest/mkinitramfs.py guest/initramfs.cpio
+    fi
+    if [ ! -e $keys ]; then
+        echo "SSH needs to know your key, see ssh in config.example.yml" >&2
         exit 1
     fi
     ssh_option=" N900_SSH=1"

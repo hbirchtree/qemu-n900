@@ -97,19 +97,18 @@ To connect from another terminal instead, as often as you like:
     ./run.sh -serial stdio
 
 **SSH and file copies.** Build a current OpenSSH server for the phone, which
-takes about two minutes, and tell it which keys may log in:
+takes about two minutes:
 
     guest/openssh.sh
-    cp ~/.ssh/id_ed25519.pub guest/opt/ssh/authorized_keys
-    make -C guest
 
-Then start the emulator with a port for it, or set `ssh_port` in `config.yml`:
+Then choose a port and the keys that may log in, in `config.yml`:
 
-    SSH_PORT=2222 ./run.sh
-    SSH_PORT=2222 webrtc/n900_webrtc.py
+    ssh:
+      port: 2222
+      keys: [~/.ssh/id_ed25519.pub]
 
-It answers once the phone's network is connected, for `root` and for `user`,
-the account that Maemo's programs run as:
+From the next start on, it answers once the phone's network is connected, for
+`root` and for `user`, the account that Maemo's programs run as:
 
     ssh -p 2222 root@127.0.0.1
     scp -P 2222 FILE user@127.0.0.1:MyDocs/
@@ -118,8 +117,8 @@ The port is only open on 127.0.0.1, also when the web page is open to your
 network. Passwords are not accepted, because Maemo's are widely known.
 
 The emulator copies everything in `guest/opt/` to `/opt` on the phone's large
-storage at each start, so other programs can be added there, too. Files that
-you remove from `guest/opt/` stay on the phone.
+storage at each start, so other programs can be added there, too, followed by
+`make -C guest`. Files that you remove from `guest/opt/` stay on the phone.
 
 ## Sharing a directory
 

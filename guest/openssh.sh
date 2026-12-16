@@ -86,5 +86,6 @@ END
 [ -e "$here/opt/ssh/ssh_host_ed25519_key" ] ||
     ssh-keygen -q -t ed25519 -N "" -C n900 \
         -f "$here/opt/ssh/ssh_host_ed25519_key"
-echo "Built. Next: put your public key into guest/opt/ssh/authorized_keys" \
-    "and run make -C guest"
+cd "$here"
+[ ! -e initramfs.cpio ] || python3 mkinitramfs.py initramfs.cpio
+echo "Built. Next: set ssh in config.yml, see config.example.yml"
