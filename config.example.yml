@@ -21,8 +21,15 @@ cpu_speed: full
 images:
   flash:                # for example ~/n900/flash.img, made by tools/mkflash.py
   emmc:                 # for example ~/n900/emmc.img, made by tools/mkemmc.py
-  kernel:               # for example ~/n900/zImage
   changes:              # for example ~/n900/changes
+
+# Another kernel than Nokia's. The initramfs in guest/ starts Maemo. With an
+# initrd of your own for another system, the command line has only your options
+# and what "memory" needs, and share, root_shell and ssh are not available.
+kernel:
+  image:                # for example ~/n900/zImage
+  initrd:               # for example ~/n900/initramfs.cpio
+  options: []           # for example [ignore_loglevel, printk.time=1]
 
 # A directory of this computer, as the folder "host" in the phone's documents
 share:

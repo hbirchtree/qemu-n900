@@ -40,6 +40,13 @@ if [ "$config_memory" -gt 256 ]; then
     vmalloc=" vmalloc=$((384 - config_memory))M"
 fi
 
+# The initramfs for another system than Maemo has none of our extras
+if [ -n "$config_initrd" ] && [ -n "$SHARE$SSH_PORT$N900_SHELL" ]; then
+    echo "share, ssh and root_shell need the initramfs for Maemo," \
+        "without kernel.initrd in the settings" >&2
+    exit 1
+fi
+
 if [ -n "$SHARE" ]; then
     shared_directory=$(cd "$SHARE" && pwd)      # before changing directory
 fi
@@ -124,9 +131,16 @@ if [ -n "$share$ssh" ]; then
     exit 1
 fi
 
+if [ -n "$config_initrd" ]; then
+    command_line=
+else
+    command_line=" ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option"
+fi
+command_line="console=ttyS2,115200n8$command_line$vmalloc"
+
 exec qemu/build/qemu-system-arm -M n900 -m "$config_memory" \
     -kernel "${config_kernel:-images/pr13/00-kernel-2.6.28-20103103+0m5.bin}" \
-    -initrd guest/initramfs.cpio \
-    -append "console=ttyS2,115200n8 ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option$vmalloc" \
+    -initrd "${config_initrd:-guest/initramfs.cpio}" \
+    -append "$command_line${config_kernel_options:+ $config_kernel_options}" \
     -drive "if=mtd,file=$changes/flash.qcow2,format=qcow2" \
     -drive "if=sd,file=$changes/emmc.qcow2,format=qcow2" "$@"

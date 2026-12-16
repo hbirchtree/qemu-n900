@@ -54,6 +54,26 @@ def read_keys(files):
     return "\n".join(keys)
 
 
+def kernel_options(options):
+    if not isinstance(options, list) or \
+            not all(isinstance(o, str) for o in options):
+        fail("kernel.options must be a list like [quiet, printk.time=1]")
+    for option in options:
+        if len(option.split()) != 1:
+            fail(f'kernel.options: "{option}" must be one option, without '
+                 "spaces")
+        if option.startswith(("mem=", "vmalloc=")):
+            fail(f"kernel.options: {option}: use the setting memory instead")
+    return " ".join(options)
+
+
+def find_file(path, name):
+    path = path and beside_config(str(path))
+    if path and not os.path.isfile(path):
+        fail(f"{name}: there is no file {path}")
+    return path
+
+
 def beside_config(path):
     """Relative to the file, wherever run.sh is started from"""
     return os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])),
@@ -72,10 +92,12 @@ def main():
         fail(e)
 
     s = take(settings or {}, {
-        "memory": 256, "cpu_speed": "full", "images": {}, "share": {},
-        "root_shell": False, "ssh": {}, "qemu_options": []})
-    images = take(s["images"], {"flash": "", "emmc": "", "kernel": "",
-                                "changes": ""}, "images.")
+        "memory": 256, "cpu_speed": "full", "images": {}, "kernel": {},
+        "share": {}, "root_shell": False, "ssh": {}, "qemu_options": []})
+    images = take(s["images"], {"flash": "", "emmc": "", "changes": ""},
+                  "images.")
+    kernel = take(s["kernel"], {"image": "", "initrd": "", "options": []},
+                  "kernel.")
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
     ssh = take(s["ssh"], {"port": "", "keys": []}, "ssh.")
 
@@ -94,15 +116,21 @@ def main():
     if directory:
         directory = beside_config(directory)
 
-    for name, path in images.items():
-        images[name] = path = path and beside_config(str(path))
-        if path and name != "changes" and not os.path.isfile(path):
-            fail(f"images.{name}: there is no file {path}")
+    for section, where, files in (images, "images", ("flash", "emmc")), \
+            (kernel, "kernel", ("image", "initrd")):
+        for name in files:
+            section[name] = find_file(section[name], f"{where}.{name}")
+    changes = images["changes"] and beside_config(str(images["changes"]))
 
     for name, value in {
         "memory": s["memory"],
         "icount_shift": SPEEDS[s["cpu_speed"]],
-        **images,
+        "flash": images["flash"],
+        "emmc": images["emmc"],
+        "changes": changes,
+        "kernel": kernel["image"],
+        "initrd": kernel["initrd"],
+        "kernel_options": kernel_options(kernel["options"]),
         "share": directory,
         "share_read_only": flag(share["read_only"], "share.read_only"),
         "root_shell": flag(s["root_shell"], "root_shell"),
