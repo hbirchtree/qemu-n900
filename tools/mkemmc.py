@@ -47,6 +47,8 @@ def main():
     ap.add_argument("--mydocs", metavar="IMAGE",
                     help="FAT image from Nokia's eMMC firmware; default: empty")
     ap.add_argument("--copy", metavar="FILE", action="append", default=[])
+    ap.add_argument("--home", metavar="DIRECTORY",
+                    help="contents of /home, with their owners; default: none")
     ap.add_argument("--size", type=int, default=4096, metavar="MIB",
                     help="total size, a power of two (default: %(default)s)")
     ap.add_argument("output")
@@ -74,7 +76,8 @@ def main():
             run(tool("mcopy"), "-o", "-i", fat_img, path, "::/")
         home_img = make_partition(
             tmp, "home", home, tool("mke2fs"), "-q", "-F", "-t", "ext3",
-            "-I", "128", "-O", "^ext_attr", "-m", "1")
+            "-I", "128", "-O", "^ext_attr", "-m", "1",
+            *(["-d", args.home] if args.home else []))
         swap_img = make_partition(tmp, "swap", swap, tool("mkswap"))
 
         start = MIB

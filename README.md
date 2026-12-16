@@ -47,8 +47,9 @@ Lasting settings go into a file, which `run.sh` and the web page both use:
 It holds the amount of memory, the speed of the processor, the disk images,
 the kernel and its options, a shared directory, the root shell, SSH and more
 options for QEMU; the comments in it explain each.
-`CONFIG=FILE ./run.sh` uses another file, for example one for another phone.
-Reading it needs PyYAML (`python3-yaml`).
+`CONFIG=FILE ./run.sh` uses another file, for example one for another phone, or
+`config.android.example.yml` for Android (see below). Reading it needs PyYAML
+(`python3-yaml`).
 
 With `cpu_speed: 500` the phone is about as slow as a real N900. That counts
 instructions and knows nothing of caches or of how slow the N900's processor is
@@ -140,6 +141,24 @@ phone's own files there.
 
 The phone uses the NFS client of its own kernel. QEMU starts the server,
 `share/nfs_server.py`, by itself; no other computer can reach it.
+
+## Android
+
+NITDroid, Android 2.3.7 for the N900, runs as well. It needs three files from
+its archives in one directory: `N12_UMay.tar.bz2`, `N12_update_2.3.7.tar.bz2` and
+`nitdroid-kernel-2.6.28-07_7-rc7_armel.deb`.
+
+    sudo apt install fakeroot
+    tools/mknitdroid.py DIRECTORY
+    CONFIG=config.android.example.yml ./run.sh
+
+The first start takes about a minute. To go on without a Google account, scroll
+down to "Skip" on that screen. Maemo's flash image is needed too, but Maemo and
+its changes stay as they are. Android draws without the GPU, and there is no
+network.
+
+Android turns its screen off after a minute. F2, "Lock" on the web page, turns it
+on again; touching it does not. The time is in Android's display settings.
 
 ## Package sources
 

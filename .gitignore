@@ -15,6 +15,7 @@
 /guest/init
 /guest/true
 /guest/nomodem
+/guest/nitdroid
 /guest/stubs/
 /guest/*.so
 /guest/initramfs.cpio

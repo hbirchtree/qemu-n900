@@ -22,6 +22,10 @@ init: init.c keyboard.c opt.c share.c sys.h
 true: %: %.c
 	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
 
+# For tools/mknitdroid.py
+nitdroid: nitdroid.c sys.h
+	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
+
 libpvr2d.so: pvr2d.c libc.h
 	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $< -lgcc
 
@@ -83,6 +87,6 @@ initramfs.cpio: init true nomodem keyboard-layout https-ca-job ../https/ca.pem g
 	$(PYTHON) mkinitramfs.py $@
 
 clean:
-	rm -rf init true nomodem *.so initramfs.cpio gpu_ops.h gles_stubs.c stubs
+	rm -rf init true nomodem nitdroid *.so initramfs.cpio gpu_ops.h gles_stubs.c stubs
 
 .PHONY: all clean FORCE

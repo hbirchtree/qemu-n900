@@ -15,7 +15,7 @@ enum {
     SYS_exit = 1, SYS_fork = 2, SYS_read = 3, SYS_write = 4, SYS_open = 5,
     SYS_close = 6, SYS_unlink = 10, SYS_execve = 11, SYS_chdir = 12,
     SYS_chmod = 15, SYS_mount = 21, SYS_access = 33, SYS_rename = 38,
-    SYS_mkdir = 39, SYS_statfs = 99, SYS_wait4 = 114,
+    SYS_mkdir = 39, SYS_statfs = 99, SYS_wait4 = 114, SYS_init_module = 128,
     SYS_socket = 281, SYS_connect = 283, SYS_dup2 = 63, SYS_setsid = 66, SYS_chroot = 61,
     SYS_ioctl = 54, SYS_nanosleep = 162, SYS_getdents64 = 217,
     SYS_inotify_init = 316, SYS_inotify_add_watch = 317, SYS_openat = 322,

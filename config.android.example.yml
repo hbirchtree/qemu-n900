@@ -1,0 +1,29 @@
+# Settings for NITDroid, Android 2.3.7 for the N900. Make its files once, from
+# a directory with the NITDroid archives:
+#
+#   tools/mknitdroid.py DIRECTORY
+#   CONFIG=config.android.example.yml ./run.sh
+#
+# To start without a Google account, scroll down to "Skip" on that screen.
+#
+# config.example.yml explains all settings. Maemo and its changes stay as they
+# are. Not available here: share, ssh and root_shell.
+
+memory: 256
+cpu_speed: full
+
+images:
+  emmc: images/nitdroid/emmc.img
+  changes: images/nitdroid/changes      # delete it for a fresh Android
+
+kernel:
+  image: images/nitdroid/vmlinuz
+  initrd: images/nitdroid/initramfs.cpio
+  options:
+    - ubi.mtd=rootfs                    # Maemo, for its battery service
+    - androidboot.hardware=nokia
+    - androidboot.console=ttyS0
+    # Root shell on the phone's first serial port, see README.md
+    # - N900_SHELL=1
+
+qemu_options: []
