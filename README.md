@@ -162,8 +162,8 @@ failed"), like on a real N900: download those packages and install them with
 ## In a web browser
 
 `webrtc/n900_webrtc.py` starts the emulator and shows it on a web page, with
-sound, microphone, keyboard, touch, the notification light, vibration and a
-phone's motion sensor:
+sound, microphone, camera, keyboard, touch, the notification light, vibration
+and a phone's motion sensor:
 
     sudo apt install gstreamer1.0-nice gir1.2-gst-plugins-base-1.0 \
         gir1.2-gst-plugins-bad-1.0
@@ -172,12 +172,17 @@ phone's motion sensor:
 
 Anyone who has the printed address controls the device.
 
+"Webcam" lets the N900's cameras see through yours, for the viewfinder and for
+photos. Your camera runs only while a program on the N900 uses one of its own.
+On a phone, the N900's main camera gets the one on the back and its front camera
+the other. Otherwise, programs see a test picture.
+
 ## How it works
 
 | Directory | Contents |
 |---|---|
 | `patches/qemu/` | OMAP3430 and N900 models, and three general fixes |
-| `guest/` | Overlay for Maemo: OpenGL ES, keyboard, Ethernet, "no SIM card" |
+| `guest/` | Overlay for Maemo: OpenGL ES, camera, keyboard, Ethernet, "no SIM card" |
 | `https/` | Proxy that lets Maemo's browser open today's HTTPS sites |
 | `share/` | Server for the shared directory |
 | `webrtc/` | Access from a web browser |
@@ -188,14 +193,19 @@ libraries are replaced by ones that pass each call to the host's OpenGL ES
 driver. That renders off-screen and needs no display server. Both ends are
 generated from `guest/gles_api.py`.
 
+**Camera.** The image processor is not emulated either. A small library
+(`guest/camera.c`), loaded into every program, answers for `/dev/video0` and
+`/dev/video1` and gets its pictures from QEMU. Flash, focus and exposure settings
+are accepted and ignored. Recording video needs the DSP and does not work.
+
 **HTTPS.** Maemo's SSL stops at TLS 1.0. QEMU starts `https/https_proxy.py` for
 each HTTPS connection, which talks modern TLS to the server and checks its
 certificate. Its certificate authority is created on the first build and is
 different on every computer. Keep `https/ca.key` private. Only programs that
 follow Maemo's proxy setting use it.
 
-**Not emulated:** modem (reported as "no SIM card"), Wi-Fi, Bluetooth, camera
-and video DSP.
+**Not emulated:** modem (reported as "no SIM card"), Wi-Fi, Bluetooth and the
+DSP that records and plays video.
 
 ## Changing QEMU
 

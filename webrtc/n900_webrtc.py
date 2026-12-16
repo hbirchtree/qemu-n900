@@ -28,6 +28,7 @@ import shutil
 import signal
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -37,8 +38,10 @@ import time
 import gi
 gi.require_version("Gst", "1.0")
 gi.require_version("GstSdp", "1.0")
+gi.require_version("GstVideo", "1.0")
 gi.require_version("GstWebRTC", "1.0")
-from gi.repository import Gio, GLib, Gst, GstSdp, GstWebRTC  # noqa: E402
+from gi.repository import (Gio, GLib, Gst, GstSdp, GstVideo,  # noqa: E402
+                           GstWebRTC)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MAX_SESSIONS = 4
@@ -434,6 +437,64 @@ class Display:
                 del self.microphone[:excess]
 
 
+class Camera:
+    """Pictures for the N900's cameras, in a file that QEMU reads. Its format
+    is described in qemu/hw/arm/n900_camera.c."""
+
+    MAGIC, HEADER, SLOTS, SLOT_SIZE = b"NCAM", 4096, 3, 4 << 20
+
+    def __init__(self, qmp):
+        shm = "/dev/shm"
+        self.file = tempfile.NamedTemporaryFile(
+            prefix="n900-camera-", dir=shm if os.path.isdir(shm) else None)
+        self.file.truncate(self.HEADER + self.SLOTS * self.SLOT_SIZE)
+        self.map = mmap.mmap(self.file.fileno(), 0)
+        self.lock = threading.Lock()
+        self.latest = 0
+        self.owner = None           # the session that the pictures are from
+        self.seen = 0
+        self.qmp = qmp
+        self._announce(0, 0)
+        qmp.send("qom-set", path="/machine", property="camera-feed",
+                 value=self.file.name)
+
+    def _announce(self, width, height):
+        self.map[:16] = self.MAGIC + struct.pack("=III", width, height,
+                                                 self.latest)
+
+    def show(self, owner, width, height, stride, data):
+        """Takes a UYVY picture"""
+        row = (width & ~1) * 2
+        with self.lock:
+            if self.owner not in (None, owner) or \
+                    row * height > self.SLOT_SIZE:
+                return
+            self.owner, self.seen = owner, time.monotonic()
+            self.latest = (self.latest + 1) % self.SLOTS
+            start = self.HEADER + self.latest * self.SLOT_SIZE
+            if stride == row:
+                self.map[start:start + row * height] = data[:row * height]
+            else:
+                for y in range(height):
+                    self.map[start + y * row:start + (y + 1) * row] = \
+                        data[y * stride:y * stride + row]
+            self._announce(width & ~1, height)
+
+    def expire(self):
+        """Back to the test picture when no more pictures come"""
+        with self.lock:
+            if self.owner and time.monotonic() - self.seen > 1.5:
+                self.owner = None
+                self._announce(0, 0)
+
+    def close(self):
+        try:
+            self.qmp.call("qom-set", path="/machine", property="camera-feed",
+                          value="")
+        except (RuntimeError, queue.Empty):
+            pass                    # QEMU is gone, too
+
+
 def video_encoder(codec, kbps):
     if codec == "VP8":
         return (f"vp8enc deadline=1 cpu-used=8 target-bitrate={kbps * 1000} "
@@ -455,11 +516,23 @@ def video_encoder(codec, kbps):
             "packetization-mode=(string)1")
 
 
+def video_decoder(codec):
+    if codec == "VP8":
+        return ("rtpvp8depay request-keyframe=true wait-for-keyframe=true "
+                "! vp8dec")
+    # Cheap enough to leave the GPU alone
+    decoder = "avdec_h264" if Gst.ElementFactory.find("avdec_h264") else \
+              "openh264dec"
+    return ("rtph264depay request-keyframe=true wait-for-keyframe=true "
+            f"! h264parse ! {decoder}")
+
+
 class Session:
     """One browser"""
 
     def __init__(self, server, codec):
         self.server = server
+        self.codec = codec
         self.id = secrets.token_urlsafe(12)
         self.heard_from = time.monotonic()
         self.held = set()           # keys
@@ -491,11 +564,11 @@ class Session:
         bus.add_signal_watch()
         bus.connect("message::error", self._error)
 
-        directions = GstWebRTC.WebRTCRTPTransceiverDirection
-        self.peer.emit("get-transceiver", 0).set_property(
-            "direction", directions.SENDONLY)
-        self.peer.emit("get-transceiver", 1).set_property(
-            "direction", directions.SENDRECV)
+        # Both ways: the browser may add its camera and its microphone
+        for i in range(2):
+            self.peer.emit("get-transceiver", i).set_property(
+                "direction",
+                GstWebRTC.WebRTCRTPTransceiverDirection.SENDRECV)
 
         self.push_frame(server.display.frame)
         self.pipeline.set_state(Gst.State.PLAYING)
@@ -543,7 +616,8 @@ class Session:
     def _opened(self, _):
         self.open = True
         GLib.idle_add(self.refresh)
-        GLib.idle_add(self.tell, {"light": self.server.light})
+        GLib.idle_add(self.tell, {"light": self.server.light,
+                                  "camera": self.server.camera_in_use})
 
     def tell(self, message):
         if self.open:
@@ -581,14 +655,23 @@ class Session:
         self.sound.emit("push-buffer", buffer)
 
     def _incoming(self, peer, pad):
-        """A browser's microphone"""
+        """A browser's microphone or camera"""
         if pad.get_direction() != Gst.PadDirection.SRC:
             return
-        sink = Gst.parse_bin_from_description(
-            "rtpopusdepay ! opusdec ! audioconvert ! audioresample "
-            f"! {AUDIO_CAPS} ! appsink name=out emit-signals=true sync=false "
-            "max-buffers=20 drop=true", True)
-        sink.get_by_name("out").connect("new-sample", self._heard)
+        caps = pad.get_current_caps() or pad.query_caps(None)
+        if caps.get_structure(0).get_string("media") == "video":
+            description, handler = (
+                f"{video_decoder(self.codec)} ! videoconvert "
+                "! video/x-raw,format=UYVY ! appsink name=out "
+                "emit-signals=true sync=false max-buffers=1 drop=true",
+                self._seen)
+        else:
+            description, handler = (
+                "rtpopusdepay ! opusdec ! audioconvert ! audioresample "
+                f"! {AUDIO_CAPS} ! appsink name=out emit-signals=true "
+                "sync=false max-buffers=20 drop=true", self._heard)
+        sink = Gst.parse_bin_from_description(description, True)
+        sink.get_by_name("out").connect("new-sample", handler)
         self.pipeline.add(sink)
         sink.sync_state_with_parent()
         pad.link(sink.get_static_pad("sink"))
@@ -596,6 +679,15 @@ class Session:
     def _heard(self, appsink):
         buffer = appsink.emit("pull-sample").get_buffer()
         self.server.display.hear(buffer.extract_dup(0, buffer.get_size()))
+        return Gst.FlowReturn.OK
+
+    def _seen(self, appsink):
+        sample = appsink.emit("pull-sample")
+        buffer = sample.get_buffer()
+        info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+        self.server.camera.show(self.id, info.width, info.height,
+                                info.stride[0],
+                                buffer.extract_dup(0, buffer.get_size()))
         return Gst.FlowReturn.OK
 
     def _message(self, channel, text):
@@ -747,6 +839,8 @@ class Bridge:
         self.sessions = {}
         self.device = Device(qmp)
         self.display = Display(qmp)
+        self.camera = Camera(qmp)
+        self.camera_in_use = 0      # 1: the main one, 2: the one in front
         self.display.on_frame = self._frame
         self.display.on_sound = self._sound
         self.last_frame = 0
@@ -786,6 +880,7 @@ class Bridge:
     def close(self):
         for thread in [s.close() for s in self.sessions.values()]:
             thread.join(3)
+        self.camera.close()
 
     def _frame(self, frame):
         self.last_frame = time.monotonic()
@@ -798,8 +893,8 @@ class Bridge:
             session.push_sound(data)
 
     def _watch_outputs(self, qmp):
-        """The notification light and the vibrator do not announce changes, and
-        the light fades and blinks by itself. So ask often."""
+        """The notification light, the vibrator and the cameras do not announce
+        changes, and the light fades and blinks by itself. So ask often."""
         started, renew, buzzed = None, 0, None
         while True:
             time.sleep(0.05)
@@ -811,6 +906,8 @@ class Bridge:
                 strength, total = (
                     qmp.call("qom-get", path="/machine/twl4030", property=name)
                     for name in ("vibration", "vibration-time"))
+                camera = qmp.call("qom-get", path="/machine",
+                                  property="camera-in-use")
             except RuntimeError:
                 return              # QEMU is older than this
             except queue.Empty:
@@ -819,6 +916,9 @@ class Bridge:
             if levels != self.light:
                 self.light = levels
                 GLib.idle_add(self._tell, {"light": levels})
+            if camera != self.camera_in_use:
+                self.camera_in_use = camera
+                GLib.idle_add(self._tell, {"camera": camera})
             # A short pulse is told afterwards, with its exact length in ms. A
             # long one starts after a moment, in pieces that end by themselves
             # in case that the news of its end is delayed.
@@ -852,6 +952,7 @@ class Bridge:
             self.repeats += 1
             for session in list(self.sessions.values()):
                 session.refresh()
+        self.camera.expire()
         for session in list(self.sessions.values()):
             if now - session.heard_from > SILENCE:
                 self.end(session.id)

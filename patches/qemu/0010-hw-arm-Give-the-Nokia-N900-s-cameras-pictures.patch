@@ -1,0 +1,357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 03:26:05 +0100
+Subject: [PATCH] hw/arm: Give the Nokia N900's cameras pictures
+
+The image signal processor is not modelled. A library in the guest takes
+the place of the driver and asks for finished pictures through a register
+of coprocessor 7, like the OpenGL ES forwarding.
+
+The pictures come from the file that the machine's property "camera-feed"
+names, or are a test picture. "camera-in-use" tells whether the guest
+takes any, so that a real camera need not run all the time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/meson.build           |   2 +-
+ hw/arm/n900_camera.c         | 273 +++++++++++++++++++++++++++++++++++
+ hw/arm/nokia_n900.c          |   2 +
+ include/hw/arm/n900_camera.h |  15 ++
+ 4 files changed, 291 insertions(+), 1 deletion(-)
+ create mode 100644 hw/arm/n900_camera.c
+ create mode 100644 include/hw/arm/n900_camera.h
+
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 5f413cc..23efab3 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -23,7 +23,7 @@ arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP', if_true: files('omap1.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3.c'))
+-arm_common_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('nokia_n900.c', 'n900_keyboard.c'))
++arm_common_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('nokia_n900.c', 'n900_camera.c', 'n900_keyboard.c'))
+ egl = dependency('egl', required: false)
+ glesv2 = dependency('glesv2', required: false)
+ if egl.found() and glesv2.found()
+diff --git a/hw/arm/n900_camera.c b/hw/arm/n900_camera.c
+new file mode 100644
+index 0000000..a882904
+--- /dev/null
++++ b/hw/arm/n900_camera.c
+@@ -0,0 +1,273 @@
++/*
++ * Pictures for the cameras of the Nokia N900
++ *
++ * The image signal processor of the OMAP3 is not modelled. Instead, a library
++ * in the guest answers for the video device and asks for finished pictures, by
++ * writing the address of a CameraCall to a register of coprocessor 7.
++ *
++ * The pictures come from a file that another program keeps writing to, named
++ * by the machine's property "camera-feed". It has a CameraFeed at the start
++ * and then FEED_SLOTS places for pictures in UYVY format, FEED_SLOT_SIZE apart.
++ * The writer fills a place that is not the latest and then makes it the latest.
++ * Without a file, or with a width of zero, there is a test picture.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "exec/cpu-common.h"
++#include "hw/arm/n900_camera.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "qemu/bswap.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "target/arm/cpregs.h"
++#include "target/arm/cpu.h"
++
++#define FEED_MAGIC      0x4d41434e      /* "NCAM" */
++#define FEED_HEADER     4096
++#define FEED_SLOTS      3
++#define FEED_SLOT_SIZE  (4 * MiB)
++
++#define MAX_WIDTH       2592
++#define MAX_HEIGHT      1968
++#define FOURCC_YUYV     0x56595559
++
++/* Programs pause between the viewfinder and a photo */
++#define IDLE_MS         3000
++
++typedef struct CameraFeed {
++    uint32_t magic;
++    uint32_t width;
++    uint32_t height;
++    uint32_t latest;
++} CameraFeed;
++
++/* Shared with the guest library */
++typedef struct CameraCall {
++    uint32_t status;            /* set to 0, or an address that is not mapped */
++    uint32_t address;
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;
++    uint32_t format;
++    uint32_t zoom;              /* visible part of the width, 65536 for all */
++    uint32_t input;             /* 0: main camera, 1: front camera */
++} CameraCall;
++
++typedef struct N900CameraState {
++    ARMCPU *cpu;
++    char *feed_path;
++    int feed;
++    uint8_t *picture;           /* UYVY */
++    int width;
++    int height;
++    unsigned frames;
++    int64_t last_call;          /* in ms, 0 for never */
++    uint8_t last_input;
++} N900CameraState;
++
++/* Register callbacks have no argument for this; there is only one machine */
++static N900CameraState *camera_state;
++
++static bool camera_copy(N900CameraState *s, uint32_t addr, void *buf,
++                        size_t len, bool write, uint32_t *fault)
++{
++    uint8_t *p = buf;
++
++    while (len) {
++        size_t n = MIN(len, 4096 - (addr & 4095));
++
++        if (cpu_memory_rw_debug(CPU(s->cpu), addr, p, n, write) < 0) {
++            *fault = addr;
++            return false;
++        }
++        addr += n;
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++static bool camera_read(int fd, off_t offset, void *buf, size_t len)
++{
++    return lseek(fd, offset, SEEK_SET) == offset && read(fd, buf, len) == len;
++}
++
++static bool camera_get_feed(N900CameraState *s)
++{
++    CameraFeed feed;
++    uint64_t size;
++
++    if (s->feed < 0 || !camera_read(s->feed, 0, &feed, sizeof(feed)) ||
++        feed.magic != FEED_MAGIC || feed.latest >= FEED_SLOTS ||
++        feed.width < 16 || feed.height < 16 || feed.width % 2) {
++        return false;
++    }
++    size = (uint64_t)feed.width * feed.height * 2;
++    if (size > FEED_SLOT_SIZE ||
++        !camera_read(s->feed, FEED_HEADER + feed.latest * FEED_SLOT_SIZE,
++                     s->picture, size)) {
++        return false;
++    }
++    s->width = feed.width;
++    s->height = feed.height;
++    return true;
++}
++
++/* Color bars that move */
++static void camera_test_picture(N900CameraState *s)
++{
++    static const uint8_t bars[8][3] = {     /* Y, U, V */
++        { 235, 128, 128 }, { 210, 16, 146 }, { 170, 166, 16 }, { 145, 54, 34 },
++        { 106, 202, 222 }, { 81, 90, 240 }, { 41, 240, 110 }, { 16, 128, 128 },
++    };
++
++    s->width = 640;
++    s->height = 480;
++    for (int x = 0; x < s->width; x += 2) {
++        const uint8_t *c = bars[(x + s->frames * 2) / 80 % 8];
++        uint8_t *p = s->picture + x * 2;
++
++        p[0] = c[1];
++        p[1] = p[3] = c[0];
++        p[2] = c[2];
++    }
++    for (int y = 1; y < s->height; y++) {
++        memcpy(s->picture + y * s->width * 2, s->picture, s->width * 2);
++    }
++}
++
++/*
++ * One line of the result, from the middle of the picture. Positions have 16
++ * fractional bits. Brightness is interpolated, color is not.
++ */
++static void camera_scale_line(N900CameraState *s, uint8_t *dst, int width,
++                              uint32_t left, uint32_t step, uint32_t sy,
++                              bool yuyv)
++{
++    int stride = s->width * 2;
++    int y = MIN(sy >> 16, s->height - 1);
++    int fy = sy >> 8 & 0xff;
++    const uint8_t *a = s->picture + y * stride;
++    const uint8_t *b = y + 1 < s->height ? a + stride : a;
++
++    for (int i = 0; i < width; i++) {
++        uint32_t sx = left + i * step;
++        int x = MIN(sx >> 16, s->width - 1);
++        int next = MIN(x + 1, s->width - 1);
++        int fx = sx >> 8 & 0xff;
++        int above = a[x * 2 + 1] * (256 - fx) + a[next * 2 + 1] * fx;
++        int below = b[x * 2 + 1] * (256 - fx) + b[next * 2 + 1] * fx;
++
++        dst[i * 2 + !yuyv] = (above * (256 - fy) + below * fy) >> 16;
++        dst[i * 2 + yuyv] = a[(x & ~1) * 2 + (i & 1) * 2];
++    }
++}
++
++static void camera_call(CPUARMState *env, const ARMCPRegInfo *ri,
++                        uint64_t value)
++{
++    N900CameraState *s = camera_state;
++    g_autofree uint8_t *line = NULL;
++    uint32_t crop_width, crop_height, left, top, step, fault = 0;
++    CameraCall c;
++
++    if (!camera_copy(s, value, &c, sizeof(c), false, &fault)) {
++        return; /* the structure was just written: cannot happen */
++    }
++    if (c.width < 16 || c.width > MAX_WIDTH || c.width % 2 ||
++        c.height < 16 || c.height > MAX_HEIGHT) {
++        goto out;
++    }
++    s->last_call = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    s->last_input = c.input ? 1 : 0;
++    if (!camera_get_feed(s)) {
++        camera_test_picture(s);
++    }
++    s->frames++;
++
++    /* Fill the whole result, and cut off what has no place */
++    crop_width = MIN(s->width, s->height * c.width / c.height) << 16;
++    c.zoom = MIN(MAX(c.zoom, 4096), 65536);
++    crop_width = (uint64_t)crop_width * c.zoom >> 16;
++    crop_height = MIN((uint64_t)crop_width * c.height / c.width,
++                      (uint64_t)s->height << 16);
++    left = ((s->width << 16) - crop_width) / 2;
++    top = ((s->height << 16) - crop_height) / 2;
++    step = crop_width / c.width;
++
++    line = g_malloc(c.width * 2);
++    for (int y = 0; y < c.height; y++) {
++        camera_scale_line(s, line, c.width, left, step,
++                          top + (uint64_t)crop_height * y / c.height,
++                          c.format == FOURCC_YUYV);
++        if (!camera_copy(s, c.address + y * c.stride, line, c.width * 2, true,
++                         &fault)) {
++            break;
++        }
++    }
++out:
++    c.status = fault;
++    camera_copy(s, value, &c.status, sizeof(c.status), true, &fault);
++}
++
++static char *camera_get_feed_path(Object *obj, Error **errp)
++{
++    return g_strdup(camera_state->feed_path);
++}
++
++static void camera_set_feed_path(Object *obj, const char *value, Error **errp)
++{
++    N900CameraState *s = camera_state;
++    int fd = -1;
++
++    if (*value) {
++        fd = qemu_open(value, O_RDONLY | O_BINARY, errp);
++        if (fd < 0) {
++            return;
++        }
++    }
++    if (s->feed >= 0) {
++        qemu_close(s->feed);
++    }
++    s->feed = fd;
++    g_free(s->feed_path);
++    s->feed_path = g_strdup(value);
++}
++
++/* 0: no camera in use, 1: the main one, 2: the front one */
++static void camera_get_in_use(Object *obj, Visitor *v, const char *name,
++                              void *opaque, Error **errp)
++{
++    N900CameraState *s = camera_state;
++    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
++    uint8_t value = 0;
++
++    if (s->last_call && now - s->last_call < IDLE_MS) {
++        value = 1 + s->last_input;
++    }
++    visit_type_uint8(v, name, &value, errp);
++}
++
++void n900_camera_init(ARMCPU *cpu, Object *machine)
++{
++    N900CameraState *s = g_new0(N900CameraState, 1);
++    ARMCPRegInfo reg = {
++        .name = "N900_CAMERA", .cp = 7, .crn = 0, .crm = 0, .opc1 = 0,
++        .opc2 = 1, .access = PL0_W, .type = ARM_CP_IO | ARM_CP_NO_RAW,
++        .writefn = camera_call,
++    };
++
++    camera_state = s;
++    s->cpu = cpu;
++    s->feed = -1;
++    s->feed_path = g_strdup("");
++    s->picture = g_malloc0(FEED_SLOT_SIZE);
++    define_one_arm_cp_reg(cpu, &reg);
++    object_property_add_str(machine, "camera-feed", camera_get_feed_path,
++                            camera_set_feed_path);
++    object_property_add(machine, "camera-in-use", "uint8", camera_get_in_use,
++                        NULL, NULL, NULL);
++}
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index 5370d78..29c3205 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -7,6 +7,7 @@
+ #include "qemu/osdep.h"
+ #include "hw/arm/boot.h"
+ #include "hw/arm/machines-qom.h"
++#include "hw/arm/n900_camera.h"
+ #include "hw/arm/n900_gles.h"
+ #include "hw/arm/n900_keyboard.h"
+ #include "hw/arm/omap3.h"
+@@ -526,6 +527,7 @@ static void n900_init(MachineState *machine)
+                                 machine->ram);
+ 
+     n900_gles_init(soc->cpu);
++    n900_camera_init(soc->cpu, OBJECT(machine));
+     n900_create_onenand(soc);
+     n900_create_storage(soc);
+     n900_create_ethernet(soc);
+diff --git a/include/hw/arm/n900_camera.h b/include/hw/arm/n900_camera.h
+new file mode 100644
+index 0000000..681c5f4
+--- /dev/null
++++ b/include/hw/arm/n900_camera.h
+@@ -0,0 +1,15 @@
++/*
++ * Pictures for the cameras of the Nokia N900
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_N900_CAMERA_H
++#define HW_ARM_N900_CAMERA_H
++
++#include "target/arm/cpu-qom.h"
++
++/* Add the call register to @cpu and the properties to @machine */
++void n900_camera_init(ARMCPU *cpu, Object *machine);
++
++#endif

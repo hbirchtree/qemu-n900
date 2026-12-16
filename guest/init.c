@@ -223,6 +223,43 @@ static void apply_overlay(void)
     }
 }
 
+/*
+ * Libraries to load into every program are listed in /etc/ld.so.preload. The
+ * firmware has no such file, and making one would change the phone's storage.
+ * So let the dynamic linker look in /srv, which is ours: change the path in a
+ * copy of it.
+ */
+static void preload_list(void)
+{
+    static const char path[] = "/etc/ld.so.preload";
+    static char copy[256 * 1024];
+    const char *staged = stage("/overlay.list"); /* any file, replaced here */
+    long fd = SYS(open, "/root/lib/ld-2.5.so", 0, 0, 0, 0);
+    long len = fd < 0 ? 0 : SYS(read, fd, copy, sizeof(copy), 0, 0);
+    int found = 0;
+
+    for (long i = 0; i + (long)sizeof(path) <= len; i++) {
+        unsigned int n = 0;
+
+        while (n < sizeof(path) && copy[i + n] == path[n]) {
+            n++;
+        }
+        if (n == sizeof(path)) {
+            copy_string(copy + i, "/srv/ld.so.preload");
+            found++;
+        }
+    }
+    SYS(close, fd, 0, 0, 0, 0);
+    if (found != 1 || len == sizeof(copy)) {
+        print("overlay: unknown dynamic linker, no camera\n");
+        return;
+    }
+    fd = SYS(open, staged, O_WRONLY | O_CREAT, 0755, 0, 0);
+    SYS(write, fd, copy, len, 0, 0);
+    SYS(close, fd, 0, 0, 0, 0);
+    SYS(mount, staged, "/root/lib/ld-2.5.so", 0, MS_BIND, 0);
+}
+
 static void debug_shell(char **envp)
 {
     static char *const argv[] = { "/bin/sh", "-i", 0 };
@@ -275,6 +312,7 @@ __attribute__((used)) void start(long *sp)
         sleep_ms(100);
     }
     apply_overlay();
+    preload_list();
     SYS(chdir, "/root", 0, 0, 0, 0);
     if (late_source[0]) {
         wait_for_file(late_source, late_path);

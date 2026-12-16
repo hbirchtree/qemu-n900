@@ -78,6 +78,7 @@
   <button id="keyboard">Keyboard</button>
   <button id="tilt" hidden>Tilt</button>
   <button id="mic">Microphone</button>
+  <button id="webcam" title="Lets the N900's cameras see what yours sees">Webcam</button>
   <button id="full">Full screen</button>
 </div>
 <script>
@@ -86,6 +87,7 @@ const $ = id => document.getElementById(id);
 const screenEl = $("screen"), typing = $("typing"), keys = $("keys");
 const key = location.hash.slice(1);
 let peer = null, channel = null, session = null, micSender = null;
+let camSender = null;
 
 const send = message => {
   if (channel && channel.readyState === "open") {
@@ -171,6 +173,7 @@ async function connect() {
         const message = JSON.parse(m.data);
         if (message.light) showLight(message.light);
         if ("vibrate" in message) vibrate(message.vibrate);
+        if ("camera" in message) cameraUsed(message.camera);
       };
     };
     pc.onconnectionstatechange = () => {
@@ -184,12 +187,17 @@ async function connect() {
         showStart("Connection lost");
       }
     };
-    await pc.setRemoteDescription({ type: "offer", sdp: offer.sdp });
+    // Chromium sends our camera blurred for a long time unless told to start
+    // with more, in kbit/s. It still adapts to what the network takes.
+    const start = "x-google-start-bitrate=2500";
+    const sdp = /a=fmtp:96 /.test(offer.sdp) ?
+      offer.sdp.replace(/a=fmtp:96 [^\r\n]*/, "$&;" + start) :
+      offer.sdp.replace(/a=rtpmap:96 [^\r\n]*/, "$&\r\na=fmtp:96 " + start);
+    await pc.setRemoteDescription({ type: "offer", sdp });
     for (const t of pc.getTransceivers()) {
-      if (t.receiver.track.kind === "audio") {
-        t.direction = "sendrecv"; // so that the microphone can join later
-        micSender = t.sender;
-      }
+      t.direction = "sendrecv"; // so that microphone and camera can join later
+      if (t.receiver.track.kind === "audio") micSender = t.sender;
+      else camSender = t.sender;
     }
     const answer = await pc.createAnswer();
     // Opus is mono by default
@@ -220,7 +228,8 @@ function disconnect() {
   $("mic").classList.remove("on");
   showLight([0, 0, 0]);
   vibrate(0);
-  peer = channel = session = micSender = null;
+  cameraUsed(0);
+  peer = channel = session = micSender = camSender = null;
 }
 
 /* Touch screen: a single finger, as on the resistive original */
@@ -435,6 +444,60 @@ $("mic").addEventListener("click", async () => {
     }
   }
   $("mic").classList.toggle("on", !!micSender.track);
+});
+
+/* Our camera only runs while a program on the N900 uses one of its own: the
+   button is a permission. The main camera gets the one on the back of a phone,
+   the front camera the other. */
+let webcam = false, cameraWanted = 0, cameraShown = 0, cameraTrack = null;
+let cameraWork = Promise.resolve();
+
+const openCamera = async which =>
+  (await navigator.mediaDevices.getUserMedia({ video: {
+    facingMode: which === 2 ? "user" : "environment",
+    width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { max: 30 },
+  } })).getVideoTracks()[0];
+
+async function updateCamera() {
+  const wanted = webcam && camSender ? cameraWanted : 0;
+  if (wanted === cameraShown) return;
+  if (cameraTrack) cameraTrack.stop(); // first: phones open only one at a time
+  cameraTrack = null;
+  cameraShown = 0;
+  if (wanted) {
+    try {
+      cameraTrack = await openCamera(wanted);
+      cameraShown = wanted;
+    } catch (e) {
+      webcam = false;
+      hint("Webcam: " + e.message);
+    }
+  }
+  $("webcam").classList.toggle("on", webcam);
+  if (camSender) await camSender.replaceTrack(cameraTrack).catch(() => {});
+}
+const queueCamera = () => { cameraWork = cameraWork.then(updateCamera); };
+
+function cameraUsed(which) {
+  if (which && !cameraWanted && !webcam) {
+    hint("The N900 uses its camera: Webcam lets it see through yours");
+  }
+  cameraWanted = which;
+  queueCamera();
+}
+
+$("webcam").addEventListener("click", async () => {
+  if (!webcam && !cameraWanted) {
+    try { // ask for permission now, while the user expects it
+      (await openCamera(1)).stop();
+      hint("The N900 sees through your camera when a program uses its own");
+    } catch (e) {
+      return hint("Webcam: " + e.message);
+    }
+  }
+  webcam = !webcam;
+  $("webcam").classList.toggle("on", webcam);
+  queueCamera();
 });
 
 async function toggleFullScreen() {

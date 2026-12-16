@@ -19,6 +19,8 @@ OVERLAY = {
     # Ethernet as a network for Maemo's connectivity daemon
     "libicd_network_ethernet.so": "+/usr/lib/icd2/libicd_network_ethernet.so",
     "gconf-tree.xml": "+/srv/%gconf-tree.xml",
+    # Answers for /dev/video0 in every program, see preload_list in init.c
+    "libn900-camera.so": "+/srv/libn900-camera.so",
     # Today's HTTPS sites, see https/https_proxy.py
     "../https/ca.pem": "+/srv/n900-https-ca.pem",
     "gconf-path": "/etc/gconf/2/path",
@@ -110,6 +112,9 @@ def main():
             with open(os.path.join(here, path), "rb") as f:
                 cpio.add(f"overlay/{name}", 0o100755, f.read())
             listing += f"/overlay/{name} {dest}\n"
+        cpio.add("overlay/ld.so.preload", 0o100644,
+                 b"/srv/libn900-camera.so\n")
+        listing += "/overlay/ld.so.preload +/srv/ld.so.preload\n"
         sources = os.path.join(here, "sources.list")
         if os.path.exists(sources):
             for dest, text in package_sources(sources).items():
