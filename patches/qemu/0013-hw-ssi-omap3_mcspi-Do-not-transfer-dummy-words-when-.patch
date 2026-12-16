@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 22:51:58 +0100
+Subject: [PATCH] hw/ssi/omap3_mcspi: Do not transfer dummy words when only
+ receiving
+
+Current Linux kernels start a receive-only transfer with a write to the
+transmit register. It was taken for a word of its own, so that the device
+saw one transfer too many.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/ssi/omap3_mcspi.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/hw/ssi/omap3_mcspi.c b/hw/ssi/omap3_mcspi.c
+index 72c2ea5..cf86941 100644
+--- a/hw/ssi/omap3_mcspi.c
++++ b/hw/ssi/omap3_mcspi.c
+@@ -193,7 +193,10 @@ static void mcspi_write(void *opaque, hwaddr addr, uint64_t value,
+             break;
+         case 0x0c: /* TX */
+             c->tx = value;
+-            if (c->ctrl & 1) {
++            if (mcspi_mode(c) == CHCONF_TRM_RX_ONLY) {
++                /* Some drivers start with a dummy word, which is not sent */
++                mcspi_receive(s, n);
++            } else if (c->ctrl & 1) {
+                 mcspi_transfer(s, n);
+             }
+             break;

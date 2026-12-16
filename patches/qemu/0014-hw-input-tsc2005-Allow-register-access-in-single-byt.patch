@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 22:51:58 +0100
+Subject: [PATCH] hw/input/tsc2005: Allow register access in single bytes
+
+Nokia's kernel uses words of 24 bits. Current Linux kernels send the
+address and the two bytes of data one by one while the chip is selected,
+and did not find the touchscreen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/input/tsc2005.c | 81 ++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 68 insertions(+), 13 deletions(-)
+
+diff --git a/hw/input/tsc2005.c b/hw/input/tsc2005.c
+index aa69162..a4b2378 100644
+--- a/hw/input/tsc2005.c
++++ b/hw/input/tsc2005.c
+@@ -24,6 +24,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Tsc2005State, TSC2005)
+ #define CMD                 0x80
+ #define CMD_RESET           0x02
+ #define CMD_STOP            0x01
++#define ADDRESS_READ        0x01
+ 
+ enum {
+     REG_X = 0, REG_Y = 1, REG_Z1 = 2, REG_Z2 = 3, REG_STATUS = 7,
+@@ -46,6 +47,11 @@ struct Tsc2005State {
+     bool pressed;
+     bool down;
+     uint8_t jitter;
++
++    /* Register access in single bytes */
++    uint8_t address;
++    uint8_t num_bytes;      /* since the chip was selected */
++    uint8_t high_byte;
+ };
+ 
+ static void tsc2005_sample(void *opaque)
+@@ -128,32 +134,76 @@ static void tsc2005_reset_regs(Tsc2005State *s)
+     s->regs[REG_CFR0] = 0x4000;
+ }
+ 
++static uint16_t tsc2005_read(Tsc2005State *s, int reg)
++{
++    if (reg == REG_CFR0) {
++        /* Pen state, and conversion finished */
++        return (s->regs[reg] & 0x3fff) | (s->down ? 0x8000 : 0) | 0x4000;
++    }
++    return s->regs[reg];
++}
++
++static void tsc2005_write(Tsc2005State *s, int reg, uint16_t value)
++{
++    switch (reg) {
++    case REG_TEMP_HIGH - 2 ... REG_CFR2:
++        s->regs[reg] = value;
++        break;
++    }
++}
++
++/* Data after an address byte, high byte first */
++static uint8_t tsc2005_data_byte(Tsc2005State *s, uint8_t byte)
++{
++    int reg = extract32(s->address, 3, 4);
++    bool low = !(s->num_bytes++ & 1);
++
++    if (s->address & ADDRESS_READ) {
++        return tsc2005_read(s, reg) >> (low ? 0 : 8);
++    }
++    if (low) {
++        tsc2005_write(s, reg, s->high_byte << 8 | byte);
++    } else {
++        s->high_byte = byte;
++    }
++    return 0;
++}
++
+ static uint32_t tsc2005_transfer(SSIPeripheral *dev, uint32_t word)
+ {
+     Tsc2005State *s = TSC2005(dev);
+     int reg;
+ 
++    /*
++     * Register access is an address byte followed by 16 bits of data, either
++     * in one word of 24 bits or in single bytes. The bus does not tell us the
++     * word length, but no driver writes to register 0, so that longer words
++     * never look like a byte.
++     */
++    if (s->num_bytes) {
++        return tsc2005_data_byte(s, word);
++    }
+     if (word <= 0xff) {
+-        /* A lone byte is a command */
+-        if ((word & CMD) && (word & CMD_RESET)) {
++        if (!(word & CMD)) {
++            s->address = word;
++            s->num_bytes = 1;
++        } else if (word & CMD_RESET) {
+             tsc2005_reset_regs(s);
+         }
+         return 0;
+     }
+-
+-    /* Register access: an address byte followed by 16 bits of data */
+     reg = extract32(word, 19, 4);
+     if (extract32(word, 16, 1)) {
+-        if (reg == REG_CFR0) {
+-            /* Pen state, and conversion finished */
+-            return (s->regs[reg] & 0x3fff) | (s->down ? 0x8000 : 0) | 0x4000;
+-        }
+-        return s->regs[reg];
++        return tsc2005_read(s, reg);
+     }
+-    switch (reg) {
+-    case REG_TEMP_HIGH - 2 ... REG_CFR2:
+-        s->regs[reg] = word;
+-        break;
++    tsc2005_write(s, reg, word);
++    return 0;
++}
++
++static int tsc2005_set_cs(SSIPeripheral *dev, bool deselected)
++{
++    if (deselected) {
++        TSC2005(dev)->num_bytes = 0;
+     }
+     return 0;
+ }
+@@ -166,6 +216,7 @@ static void tsc2005_reset(DeviceState *dev)
+     tsc2005_reset_regs(s);
+     s->pressed = false;
+     s->down = false;
++    s->num_bytes = 0;
+     qemu_irq_lower(s->irq);
+ }
+ 
+@@ -182,6 +233,9 @@ static const VMStateDescription vmstate_tsc2005 = {
+         VMSTATE_BOOL(pressed, Tsc2005State),
+         VMSTATE_BOOL(down, Tsc2005State),
+         VMSTATE_UINT8(jitter, Tsc2005State),
++        VMSTATE_UINT8(address, Tsc2005State),
++        VMSTATE_UINT8(num_bytes, Tsc2005State),
++        VMSTATE_UINT8(high_byte, Tsc2005State),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -211,6 +265,7 @@ static void tsc2005_class_init(ObjectClass *klass, const void *data)
+ 
+     k->realize = tsc2005_realize;
+     k->transfer = tsc2005_transfer;
++    k->set_cs = tsc2005_set_cs;
+     k->cs_polarity = SSI_CS_LOW;
+     device_class_set_legacy_reset(dc, tsc2005_reset);
+     device_class_set_props(dc, tsc2005_properties);

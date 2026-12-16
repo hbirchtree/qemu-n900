@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Wed, 16 Dec 2026 22:51:58 +0100
+Subject: [PATCH] hw/i2c/omap3: Report a transmit underflow while waiting for
+ data
+
+Current Linux kernels wait for XUDF before they write the bytes of a
+message, and time out without it. Data leaves at once in this model, so
+the bus is always waiting as long as bytes remain.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/i2c/omap3_i2c.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/hw/i2c/omap3_i2c.c b/hw/i2c/omap3_i2c.c
+index b8372b2..bd64466 100644
+--- a/hw/i2c/omap3_i2c.c
++++ b/hw/i2c/omap3_i2c.c
+@@ -23,6 +23,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap3I2CState, OMAP3_I2C)
+ #define STAT_RRDY       (1 << 3)
+ #define STAT_XRDY       (1 << 4)
+ #define STAT_BF         (1 << 8)
++#define STAT_XUDF       (1 << 10)
+ #define STAT_BB         (1 << 12)
+ #define STAT_RDR        (1 << 13)
+ #define STAT_XDR        (1 << 14)
+@@ -75,6 +76,8 @@ static uint16_t omap3_i2c_stat(Omap3I2CState *s)
+ 
+         if (s->remaining) {
+             stat |= s->remaining >= threshold ? STAT_XRDY : STAT_XDR;
++            /* Data leaves at once, so the bus always waits for more */
++            stat |= STAT_XUDF;
+         }
+     } else {
+         unsigned threshold = extract32(s->buf, 8, 6) + 1;
