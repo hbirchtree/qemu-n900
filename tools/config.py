@@ -93,9 +93,10 @@ def main():
 
     s = take(settings or {}, {
         "memory": 256, "cpu_speed": "full", "images": {}, "kernel": {},
-        "real_drivers": {}, "share": {}, "root_shell": False, "ssh": {}, "qemu_options": []})
-    images = take(s["images"], {"flash": "", "emmc": "", "changes": ""},
-                  "images.")
+        "real_drivers": {}, "share": {}, "root_shell": False, "ssh": {},
+        "qemu_options": []})
+    images = take(s["images"], {"flash": "", "emmc": "", "sd": "",
+                                "changes": ""}, "images.")
     kernel = take(s["kernel"], {"image": "", "initrd": "", "options": []},
                   "kernel.")
     real = take(s["real_drivers"], {"gpu": False, "wifi": False},
@@ -103,8 +104,9 @@ def main():
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
     ssh = take(s["ssh"], {"port": "", "keys": []}, "ssh.")
 
-    if type(s["memory"]) is not int or not 256 <= s["memory"] <= 352:
-        fail("memory must be a number from 256 to 352")
+    most = 1024 if kernel["image"] else 352
+    if type(s["memory"]) is not int or not 256 <= s["memory"] <= most:
+        fail(f"memory must be a number from 256 to {most}")
     if s["cpu_speed"] not in SPEEDS:
         fail(f"cpu_speed must be one of: {', '.join(map(str, SPEEDS))}")
     port = ssh["port"]
@@ -118,7 +120,8 @@ def main():
     if directory:
         directory = beside_config(directory)
 
-    for section, where, files in (images, "images", ("flash", "emmc")), \
+    no_initrd = kernel["initrd"] is False
+    for section, where, files in (images, "images", ("flash", "emmc", "sd")), \
             (kernel, "kernel", ("image", "initrd")):
         for name in files:
             section[name] = find_file(section[name], f"{where}.{name}")
@@ -129,9 +132,10 @@ def main():
         "icount_shift": SPEEDS[s["cpu_speed"]],
         "flash": images["flash"],
         "emmc": images["emmc"],
+        "sd": images["sd"],
         "changes": changes,
         "kernel": kernel["image"],
-        "initrd": kernel["initrd"],
+        "initrd": "none" if no_initrd else kernel["initrd"],
         "kernel_options": kernel_options(kernel["options"]),
         "real_gpu": flag(real["gpu"], "real_drivers.gpu"),
         "real_wifi": flag(real["wifi"], "real_drivers.wifi"),

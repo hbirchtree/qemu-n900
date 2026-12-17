@@ -1,0 +1,30 @@
+# Settings for Maemo Leste, current Linux for the N900. Download its image for
+# the N900, unpack it, and make the files for it once:
+#
+#   tools/mkleste.py maemo-leste-...-n900-....img
+#   CONFIG=config.leste.example.yml ./run.sh
+#
+# config.example.yml explains all settings. Maemo and its changes stay as they
+# are. Not available here: share, ssh and root_shell.
+
+memory: 1024                            # it swaps with less than 512
+cpu_speed: full
+
+images:
+  sd: images/leste/sd.img
+  changes: images/leste/changes         # delete it for a fresh system
+
+kernel:
+  image: images/leste/zImage
+  initrd: false
+  options:
+    - root=/dev/mmcblk0p2
+    - rootwait
+    - module_blacklist=omap3_rom_rng    # the ROM's secure part is not there
+
+# It has no replacements for these, so the screen would stay black
+real_drivers:
+  gpu: true
+  wifi: true
+
+qemu_options: []

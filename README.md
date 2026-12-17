@@ -183,6 +183,19 @@ Android's own GPU driver (`real_drivers` in the settings) with an image that an
 older version of this project made, delete `images/nitdroid/emmc.img` and
 `images/nitdroid/changes` before that. This resets Android.
 
+## Maemo Leste
+
+[Maemo Leste](https://leste.maemo.org/) is a current Linux system with Maemo's
+desktop. Download and unpack its image for the N900 (`maemo-leste-*-n900-*.img`),
+then:
+
+    tools/mkleste.py maemo-leste-...-n900-....img
+    CONFIG=config.leste.example.yml ./run.sh
+
+The desktop appears after two to three minutes, and the first start takes longer.
+It uses its own drivers for the GPU and Wi-Fi, which sees the network "QEMU".
+Touching a dark screen only turns it on.
+
 ## Package sources
 
 The servers that Maemo knows are Nokia's and no longer useful. To use others,

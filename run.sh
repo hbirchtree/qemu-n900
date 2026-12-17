@@ -37,9 +37,10 @@ if [ -n "$CONFIG" ]; then
     esac
 fi
 # The kernel has 384 MB of addresses for RAM and drivers together, and by
-# default keeps 128 for the drivers
+# default keeps 128 for the drivers. Current ones reach more RAM in another way.
 vmalloc=
-if [ "$config_memory" -gt 256 ]; then
+if [ "$config_memory" -gt 256 ] && [ "$config_memory" -le 352 ] &&
+        [ "$config_initrd" != none ]; then
     vmalloc=" vmalloc=$((384 - config_memory))M"
 fi
 
@@ -63,17 +64,26 @@ image_info() {          # FILE NAME
     qemu-img info -U "$1" | sed -n "s/^$2: //p" |
         sed 's/.* (actual path: \(.*\))$/\1/'
 }
-for disk in flash emmc; do
+for disk in flash emmc ${config_sd:+sd}; do
     eval "image=\${config_$disk:-\$PWD/images/$disk.img}"
     case $disk$(image_info "$image" 'virtual size') in
-    emmc*|*"(276824064 bytes)"*) ;;
+    emmc*|sd*|*"(276824064 bytes)"*) ;;
     *)  echo "$image is not a flash image made by tools/mkflash.py" >&2
         exit 1 ;;
     esac
     changed=$changes/$disk.qcow2
     if [ ! -e "$changed" ]; then
+        size=
+        if [ $disk = sd ]; then         # cards have a power of two
+            bytes=$(image_info "$image" 'virtual size' |
+                sed 's/.*(\([0-9]*\) bytes).*/\1/')
+            size=1073741824
+            while [ $size -lt "$bytes" ]; do
+                size=$((size * 2))
+            done
+        fi
         qemu-img create -q -f qcow2 -b "$image" \
-            -F "$(image_info "$image" 'file format')" "$changed"
+            -F "$(image_info "$image" 'file format')" "$changed" $size
         continue
     fi
     original=$(image_info "$changed" 'backing file')
@@ -152,9 +162,15 @@ fi
 command_line="$command_line${REAL_GPU:+ N900_REAL_GPU=1}${REAL_WIFI:+ N900_REAL_WIFI=1}"
 command_line="console=ttyS2,115200n8$command_line$vmalloc"
 
+if [ -n "$config_sd" ]; then
+    set -- -drive "if=sd,file=$changes/sd.qcow2,format=qcow2" "$@"
+fi
+if [ "$config_initrd" != none ]; then
+    set -- -initrd "${config_initrd:-guest/initramfs.cpio}" "$@"
+fi
+
 exec qemu/build/qemu-system-arm -M n900 -m "$config_memory" \
     -kernel "${config_kernel:-images/pr13/00-kernel-2.6.28-20103103+0m5.bin}" \
-    -initrd "${config_initrd:-guest/initramfs.cpio}" \
     -append "$command_line${config_kernel_options:+ $config_kernel_options}" \
     -drive "if=mtd,file=$changes/flash.qcow2,format=qcow2" \
     -drive "if=sd,file=$changes/emmc.qcow2,format=qcow2" "$@"

@@ -3,7 +3,8 @@
 # Environment variables and options on the command line take precedence.
 
 # RAM in MB, 256 to 352. The phone has 256. Maemo's kernel takes the space for
-# more away from its drivers, so stay at 320 unless you need every bit.
+# more away from its drivers, so stay at 320 unless you need every bit. With
+# another kernel, up to 1024.
 memory: 256
 
 # Speed of the processor, in million instructions per second:
@@ -16,24 +17,26 @@ memory: 256
 cpu_speed: full
 
 # Disk images, for another phone than the one in images/. They are only read:
-# what the phone writes goes to flash.qcow2 and emmc.qcow2 in the directory
-# "changes". Every phone needs a directory of its own there.
+# what the phone writes goes to flash.qcow2, emmc.qcow2 and sd.qcow2 in the
+# directory "changes". Every phone needs a directory of its own there.
 images:
   flash:                # for example ~/n900/flash.img, made by tools/mkflash.py
   emmc:                 # for example ~/n900/emmc.img, made by tools/mkemmc.py
+  sd:                   # a microSD card, for example ~/n900/card.img
   changes:              # for example ~/n900/changes
 
 # Another kernel than Nokia's. The initramfs in guest/ starts Maemo. With an
-# initrd of your own for another system, the command line has only your options
-# and what "memory" needs, and share, root_shell and ssh are not available.
+# initrd of your own for another system, or false for none, the command line has
+# only your options and what "memory" needs, and share, root_shell and ssh are
+# not available.
 kernel:
   image:                # for example ~/n900/zImage
   initrd:               # for example ~/n900/initramfs.cpio
   options: []           # for example [ignore_loglevel, printk.time=1]
 
 # Use Nokia's own drivers and libraries with an emulated chip, instead of our
-# replacements. Takes effect at the next start. NITDroid can use wifi, but not
-# gpu.
+# replacements. Takes effect at the next start. NITDroid can use them, too, and
+# Maemo Leste has to.
 #   gpu    OpenGL ES is drawn by this computer's processor, not its GPU
 #   wifi   a Wi-Fi chip that sees one open network, "QEMU", instead of Ethernet
 real_drivers:
