@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 21:58:55 +0100
+Subject: [PATCH] hw/arm/sgx530: Fix texture reads in programs that run once
+
+Their two banks of attributes are the same registers. Current compilers read
+textures there when the coordinates are constant. Also scale coordinates of
+ten bits again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/sgx530_render.c | 4 ++++
+ hw/arm/sgx530_usse.c   | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/sgx530_render.c b/hw/arm/sgx530_render.c
+index fab244b..8b1617e 100644
+--- a/hw/arm/sgx530_render.c
++++ b/hw/arm/sgx530_render.c
+@@ -1012,6 +1012,10 @@ static bool run_once(SgxRenderer *r, SgxScene *scene, UsseState *s,
+             usse_decode(&p, base, entry, phase2, fetch_insn, r);
+             usse_start(s);
+             connect_shader(s, &context, r, &scene->arena);
++            /* Here, these are two names of the same registers */
++            for (int k = 0; k < 128; k++) {
++                s->sa[k] = s->pa[k][0];
++            }
+             usse_run(s, &p);
+             r->counts.unknown += s->unknown;
+             emitted |= s->emits > 0;
+diff --git a/hw/arm/sgx530_usse.c b/hw/arm/sgx530_usse.c
+index cfd84f4..ae7239d 100644
+--- a/hw/arm/sgx530_usse.c
++++ b/hw/arm/sgx530_usse.c
+@@ -1465,7 +1465,7 @@ static void do_sample(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             unpack(v, F_F16, (k & 1) * 2, 1, coords[k]);
+         } else if (extract32(in->hi, 4, 1)) {
+             v = fetch(s, &in->s[0], in->s[0].num, tmp);
+-            unpack(v, F_C10, k, 1 / 255.0f, coords[k]);
++            unpack(v, F_C10, k, format_scale[F_C10], coords[k]);
+         } else {
+             v = fetch(s, &in->s[0], in->s[0].num + k, tmp);
+             memcpy(coords[k], v, sizeof(coords[k]));
