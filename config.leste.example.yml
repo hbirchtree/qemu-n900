@@ -25,6 +25,7 @@ kernel:
 # It has no replacements for these, so the screen would stay black
 real_drivers:
   gpu: true
+  gpu_speed: full       # or beaglebone, see config.example.yml
   wifi: true
 
 qemu_options: []

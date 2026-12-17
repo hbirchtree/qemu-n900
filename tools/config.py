@@ -7,6 +7,7 @@ import sys
 
 # Nanoseconds per instruction, as powers of two, for QEMU's -icount
 SPEEDS = {"full": "", 1000: "0", 500: "1", 250: "2"}
+GPU_SPEEDS = ("full", "beaglebone")
 
 
 def fail(message):
@@ -99,7 +100,8 @@ def main():
                                 "changes": ""}, "images.")
     kernel = take(s["kernel"], {"image": "", "initrd": "", "options": []},
                   "kernel.")
-    real = take(s["real_drivers"], {"gpu": False, "wifi": False},
+    real = take(s["real_drivers"],
+                {"gpu": False, "gpu_speed": "full", "wifi": False},
                 "real_drivers.")
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
     ssh = take(s["ssh"], {"port": "", "keys": []}, "ssh.")
@@ -109,6 +111,8 @@ def main():
         fail(f"memory must be a number from 256 to {most}")
     if s["cpu_speed"] not in SPEEDS:
         fail(f"cpu_speed must be one of: {', '.join(map(str, SPEEDS))}")
+    if real["gpu_speed"] not in GPU_SPEEDS:
+        fail("real_drivers.gpu_speed must be one of: " + ", ".join(GPU_SPEEDS))
     port = ssh["port"]
     if port != "" and (type(port) is not int or not 1024 <= port <= 65535):
         fail("ssh.port must be a number from 1024 to 65535")
@@ -139,6 +143,7 @@ def main():
         "kernel_options": kernel_options(kernel["options"]),
         "real_gpu": flag(real["gpu"], "real_drivers.gpu"),
         "real_wifi": flag(real["wifi"], "real_drivers.wifi"),
+        "gpu_speed": "" if real["gpu_speed"] == "full" else real["gpu_speed"],
         "share": directory,
         "share_read_only": flag(share["read_only"], "share.read_only"),
         "root_shell": flag(s["root_shell"], "root_shell"),

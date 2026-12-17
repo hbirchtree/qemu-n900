@@ -1,0 +1,677 @@
+From 7fc0f18782fc211cc5a331619345087f8a8c55e2 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 22:49:17 +0100
+Subject: [PATCH] hw/arm/sgx530: Optionally take as long as a real chip
+
+With the property profile=beaglebone, the renderer counts what an SGX530
+would do: shader instructions that ran (one clock each, two pipes),
+values for the shaders, texture reads and the 32-byte lines that would
+miss the cache, pixels of each object, vertices and triangles. The work
+then completes when that time has passed on the virtual clock, by a
+timer, so that it also works with -icount. Geometry overlaps the
+drawing of the previous picture. If the host needs longer, work
+completes when it is done.
+
+The numbers were measured on a BeagleBone Black (AM335x, SGX530 at
+200 MHz). Its own timing program, run in Maemo Leste with -icount
+shift=1, is within 16 % for half of 34 cases.
+
+Texture reads in pixel shaders now only take the 2x2 pixel groups that
+are covered. That is faster for small triangles and gives dependent
+reads at triangle edges the right level of detail.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/sgx530.c        |  90 +++++++++++++++++++++
+ hw/arm/sgx530_render.c | 174 +++++++++++++++++++++++++++++++++++++++--
+ hw/arm/sgx530_render.h |  21 +++++
+ hw/arm/sgx530_usse.c   |  25 +++++-
+ hw/arm/sgx530_usse.h   |   2 +
+ hw/arm/trace-events    |   1 +
+ 6 files changed, 306 insertions(+), 7 deletions(-)
+
+diff --git a/hw/arm/sgx530.c b/hw/arm/sgx530.c
+index 7e9eaed..ed67729 100644
+--- a/hw/arm/sgx530.c
++++ b/hw/arm/sgx530.c
+@@ -19,8 +19,10 @@
+ #include "qemu/osdep.h"
+ #include "hw/arm/omap3.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
+ #include "hw/core/sysbus.h"
+ #include "migration/vmstate.h"
++#include "qapi/error.h"
+ #include "qemu/lockable.h"
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
+@@ -114,8 +116,20 @@ struct Sgx530State {
+     QemuMutex lock;
+     QemuCond changed;
+     bool kicked, busy, quit;
++    bool hurry;             /* somebody waits for the thread */
++    int64_t kicked_at;
+     QEMUBH *done;
+ 
++    /*
++     * With a profile, work takes as long as on a real chip, by the virtual
++     * clock. Geometry goes on while an earlier picture is being drawn.
++     */
++    char *profile_name;
++    const SgxProfile *profile;
++    int64_t started, geometry_until, pixels_until;
++    QEMUTimer *release;
++    bool released;
++
+     /* Found when the firmware starts */
+     uint32_t kernel_pd;
+     uint32_t ccb;           /* kernel's command queue */
+@@ -141,6 +155,16 @@ struct Sgx530State {
+     int num_rams;
+ };
+ 
++/* Measured with tools/sgx530 of the maemo-qemu project */
++static const SgxProfile profiles[] = {
++    {
++        /* AM335x at 200 MHz with DDR3. The last one is a guess. */
++        .name = "beaglebone", .clock = 5, .pipes = 2, .interpolate = 3.1,
++        .line = 32, .hidden = 1, .late = 15, .vertex = 15, .triangle = 240,
++        .store = 0.8, .picture = 200000,
++    },
++};
++
+ static void sgx_update(Sgx530State *s)
+ {
+     uint32_t on = s->regs[R_EVENT_STATUS / 4] &
+@@ -623,6 +647,43 @@ static void sgx_transferred(Sgx530State *s, uint32_t pd, uint32_t ctx,
+     }
+ }
+ 
++static void sgx_release(void *opaque)
++{
++    Sgx530State *s = opaque;
++
++    QEMU_LOCK_GUARD(&s->lock);
++    s->released = true;
++    qemu_cond_broadcast(&s->changed);
++}
++
++/*
++ * Waits until what was just done would be ready, after "after" and what came
++ * before it in that part of the chip
++ */
++static void sgx_take_time(Sgx530State *s, int64_t *until, int64_t after)
++{
++    int64_t time;
++
++    if (!s->profile) {
++        return;
++    }
++    time = sgx_time(s->renderer);
++    trace_sgx530_time(time / SCALE_US,
++                      (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - after) /
++                      SCALE_US);
++    *until = MAX(*until, after) + time;
++    if (*until <= qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
++        return;                         /* this computer is too slow */
++    }
++    qemu_mutex_lock(&s->lock);
++    s->released = false;
++    timer_mod_ns(s->release, *until);
++    while (!s->released && !s->hurry && !s->quit) {
++        qemu_cond_wait(&s->changed, &s->lock);
++    }
++    qemu_mutex_unlock(&s->lock);
++}
++
+ /*
+  * Programs have queues of their own, and the kernel sends one command for each
+  * command in those. Others there may lack the values that the kernel fills in.
+@@ -663,6 +724,7 @@ static bool sgx_transfer(Sgx530State *s, uint32_t ctx)
+         event = v[9] + (s->version->talks ? v[15] : v[10]);
+         target.end_of_tile = sgx_ldl(pd, event + 0x28);
+         sgx_render(s->renderer, NULL, &target);
++        sgx_take_time(s, &s->pixels_until, s->started);
+         sgx_mark_written(s, pd);
+     }
+ 
+@@ -800,6 +862,7 @@ static bool sgx_raster(Sgx530State *s, uint32_t ctx)
+     stream = s->version->talks ? v[l->stream] :
+              sgx_setting(v + l->stream, v[0] / 4 - l->stream, 0x238);
+     sgx_geometry(s->renderer, job->scene, stream);
++    sgx_take_time(s, &s->geometry_until, s->started);
+ 
+     for (int i = 0; i < MIN(v[l->num_ta_status], 32); i++) {
+         sgx_stl(pd, v[l->ta_status + i * 2], v[l->ta_status + i * 2 + 1]);
+@@ -828,6 +891,7 @@ static bool sgx_raster(Sgx530State *s, uint32_t ctx)
+ 
+         sgx_target(s, pd, v, &target, &busy);
+         sgx_render(s->renderer, job->scene, &target);
++        sgx_take_time(s, &s->pixels_until, s->geometry_until);
+         sgx_mark_written(s, pd);
+         counts = sgx_counts(s->renderer);
+         trace_sgx530_counts(counts->draws, counts->vertices,
+@@ -977,6 +1041,7 @@ static void *sgx_thread(void *opaque)
+         }
+         s->kicked = false;
+         s->busy = true;
++        s->started = s->kicked_at;
+         qemu_mutex_unlock(&s->lock);
+         WITH_RCU_READ_LOCK_GUARD() {
+             if (sgx_run_queue(s)) {
+@@ -999,6 +1064,9 @@ static bool sgx_busy(Sgx530State *s)
+ static void sgx_kick(Sgx530State *s)
+ {
+     QEMU_LOCK_GUARD(&s->lock);
++    if (!s->kicked) {
++        s->kicked_at = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    }
+     s->kicked = true;
+     qemu_cond_broadcast(&s->changed);
+ }
+@@ -1007,9 +1075,12 @@ static void sgx_kick(Sgx530State *s)
+ static void sgx_wait(Sgx530State *s)
+ {
+     QEMU_LOCK_GUARD(&s->lock);
++    s->hurry = true;
++    qemu_cond_broadcast(&s->changed);
+     while (s->busy || s->kicked) {
+         qemu_cond_wait(&s->changed, &s->lock);
+     }
++    s->hurry = false;
+ }
+ 
+ static void sgx_done(void *opaque)
+@@ -1128,9 +1199,22 @@ static void sgx_realize(DeviceState *dev, Error **errp)
+ {
+     Sgx530State *s = SGX530(dev);
+ 
++    if (s->profile_name) {
++        for (int i = 0; i < ARRAY_SIZE(profiles); i++) {
++            if (!strcmp(s->profile_name, profiles[i].name)) {
++                s->profile = &profiles[i];
++            }
++        }
++        if (!s->profile) {
++            error_setg(errp, "sgx530: no profile \"%s\"", s->profile_name);
++            return;
++        }
++        sgx_renderer_set_profile(s->renderer, s->profile);
++    }
+     qemu_mutex_init(&s->lock);
+     qemu_cond_init(&s->changed);
+     s->done = qemu_bh_new(sgx_done, s);
++    s->release = timer_new_ns(QEMU_CLOCK_VIRTUAL, sgx_release, s);
+     qemu_thread_create(&s->thread, "sgx-queue", sgx_thread, s,
+                        QEMU_THREAD_JOINABLE);
+     qemu_add_vm_change_state_handler(sgx_stopped, s);
+@@ -1146,6 +1230,7 @@ static int sgx_post_load(void *opaque, int version_id)
+         return -EINVAL;
+     }
+     sgx_set_version(s, s->version_number);
++    s->geometry_until = s->pixels_until = 0;    /* by another clock */
+     return 0;
+ }
+ 
+@@ -1169,12 +1254,17 @@ static const VMStateDescription vmstate_sgx = {
+     },
+ };
+ 
++static const Property sgx_properties[] = {
++    DEFINE_PROP_STRING("profile", Sgx530State, profile_name),
++};
++
+ static void sgx_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
+     dc->realize = sgx_realize;
+     dc->vmsd = &vmstate_sgx;
++    device_class_set_props(dc, sgx_properties);
+     dc->user_creatable = false;
+ }
+ 
+diff --git a/hw/arm/sgx530_render.c b/hw/arm/sgx530_render.c
+index 8b1617e..09df3f1 100644
+--- a/hw/arm/sgx530_render.c
++++ b/hw/arm/sgx530_render.c
+@@ -171,8 +171,18 @@ struct SgxScene {
+     bool changed;
+ };
+ 
++/* What matters for the time that a chip takes */
++typedef struct Meter {
++    uint32_t lines[64];                 /* of textures, the last ones */
++    unsigned misses, samples, values;
++} Meter;
++
+ typedef struct Worker {
+     UsseState usse;
++    Meter meter;
++    double time;
++    /* For pixels that something opaque may still hide */
++    float pending[TILE * TILE];
+     struct SgxRenderer *renderer;
+     uint32_t colour[TILE * TILE];
+     float depth[TILE * TILE];
+@@ -219,6 +229,8 @@ struct SgxRenderer {
+     GMutex compressed_lock;
+     uint32_t written[2];
+     SgxCounts counts;
++    const SgxProfile *profile;
++    double time;                        /* nanoseconds by that */
+ };
+ 
+ /* Memory */
+@@ -823,11 +835,59 @@ static int cube_face(float x, float y, float z, float *s, float *t)
+     return face;
+ }
+ 
+-/* "lod_mode": 1 to add "lod", 2 to take it */
++/*
++ * Counts the lines of 32 bytes that were not among the last ones. Texels are in
++ * the order of a Z, so lines are rectangles.
++ */
++static void count_lines(Meter *meter, const Texture *t, const float *level,
++                        const bool *minified, const uint32_t *face,
++                        const float *s, const float *v, const uint32_t *mask)
++{
++    /* In texels, as powers of two */
++    int wide = t->decoded ? 3 : t->size == 1 ? 3 : 2;
++    int high = t->decoded ? 3 : t->size == 4 ? 1 : 2;
++
++    meter->samples++;
++    FOR(i) {
++        int l = minified[i] && t->levels > 1 ?
++                MIN((int)(level[i] + 0.5f), t->levels - 1) : 0;
++        int w = t->level[l].width, h = t->level[l].height;
++        bool linear = t->decoded ||
++                      (minified[i] ? t->min_linear : t->mag_linear);
++        float side = linear ? 0.5f : 0;
++        uint32_t key = t->base + face[i] + t->level[l].offset;
++        int x[2], y[2];
++
++        if (mask && !mask[i]) {
++            continue;
++        }
++        for (int k = 0; k < 2; k++) {
++            float by = k ? side : -side;
++
++            x[k] = wrap(to_int(s[i] * w + by), w, t->wrap_s) >> wide;
++            y[k] = wrap(to_int(v[i] * h + by), h, t->wrap_t) >> high;
++        }
++        for (int k = 0; k < 4; k++) {
++            int at_x = x[k & 1], at_y = y[k >> 1];
++            uint32_t line = (key ^ at_y << 12 ^ at_x) | 1u << 31;
++            uint32_t *last = &meter->lines[(at_x & 7) | (at_y & 7) << 3];
++
++            if ((k & 1 && x[0] == x[1]) || (k & 2 && y[0] == y[1])) {
++                continue;
++            }
++            if (*last != line) {
++                *last = line;
++                meter->misses++;
++            }
++        }
++    }
++}
++
++/* "lod_mode": 1 to add "lod", 2 to take it. "meter" may be NULL. */
+ static void sample_texture(const SgxRenderer *r, const Texture *t, int dim,
+                            const float (*coords)[N], int lod_mode,
+                            const float *lod, const uint32_t *mask,
+-                           uint32_t *texels)
++                           uint32_t *texels, Meter *meter)
+ {
+     float s[N], v[N];
+     uint32_t face[N];
+@@ -874,6 +934,9 @@ static void sample_texture(const SgxRenderer *r, const Texture *t, int dim,
+             minified[i] = false;
+         }
+     }
++    if (meter) {
++        count_lines(meter, t, level, minified, face, s, v, mask);
++    }
+     FOR(i) {
+         bool linear = minified[i] ? t->min_linear : t->mag_linear;
+ 
+@@ -910,6 +973,8 @@ typedef struct ShaderContext {
+     SgxRenderer *r;
+     Arena *arena;                       /* of the thread */
+     Texture *textures[4];
++    Meter *meter;                       /* or NULL */
++    const uint32_t *mask;               /* the pixels that matter, or NULL */
+ } ShaderContext;
+ 
+ static void shader_sample(void *opaque, UsseState *s, int dim, int lod_mode,
+@@ -931,7 +996,8 @@ static void shader_sample(void *opaque, UsseState *s, int dim, int lod_mode,
+         g_mutex_unlock(&c->r->compressed_lock);
+         c->textures[0] = t;
+     }
+-    sample_texture(c->r, t, dim, coords, lod_mode, lod, NULL, texels);
++    sample_texture(c->r, t, dim, coords, lod_mode, lod, c->mask, texels,
++                   c->meter);
+ }
+ 
+ static uint32_t shader_load(void *opaque, uint32_t addr)
+@@ -1281,6 +1347,7 @@ static void add_primitive(SgxRenderer *r, SgxScene *c, Primitive *p)
+     }
+     p->material = m;
+     r->counts.primitives++;
++    r->time += r->profile ? r->profile->triangle : 0;
+     g_array_append_val(c->primitives, *p);
+ }
+ 
+@@ -1520,8 +1587,13 @@ static void run_vertices(SgxRenderer *r, SgxScene *c, UsseState *s,
+         }
+     }
+     usse_start(s);
++    s->clocks = 0;
+     usse_run(s, program);
+     r->counts.unknown += s->unknown;
++    if (r->profile) {
++        r->time += count * (r->profile->vertex + (float)s->clocks / N *
++                            r->profile->clock / r->profile->pipes);
++    }
+     for (int l = 0; l < count; l++) {
+         float *v = varyings + l * words;
+ 
+@@ -1869,6 +1941,9 @@ static void iterate(Worker *w, const Primitive *p, int x, int y,
+         } else if (it->set < FROM_POSITION) {
+             int offset = m->set_offset[it->set], size = m->set_size[it->set];
+ 
++            w->meter.values += is_colour(it) && !it->format ? 1 :
++                               it->components;
++
+             for (int c = 0; c < it->components; c++) {
+                 if (p->point && it->set == 0 && c < 2) {
+                     FOR(i) {
+@@ -1932,7 +2007,8 @@ static void iterate(Worker *w, const Primitive *p, int x, int y,
+             }
+             sample_texture(w->renderer, it->texture, it->dim == 3 ? 3 : 2,
+                            (const float (*)[N])values, 0, NULL, mask,
+-                           s->pa[it->sample_to]);
++                           s->pa[it->sample_to],
++                           w->renderer->profile ? &w->meter : NULL);
+         }
+     }
+ }
+@@ -2008,15 +2084,60 @@ static bool test_pixels(Worker *w, const Primitive *p, int at,
+     return any;
+ }
+ 
++/*
++ * Adds the time for shading the pixels in "mask". The parts of the chip work at
++ * the same time, so the slowest counts. What is opaque hides what is below
++ * before any shading.
++ */
++static void add_time(Worker *w, const Material *m, int at,
++                     const uint32_t *mask)
++{
++    const SgxProfile *f = w->renderer->profile;
++    bool opaque = !m->late && !extract32(m->isp[0], 25, 3);
++    float shader = (float)w->usse.clocks / N / f->pipes * f->clock;
++    float time, all;
++    int count = 0;
++
++    FOR(i) {
++        count += mask[i] & 1;
++    }
++    if (!count) {
++        return;
++    }
++    time = MAX(shader, w->meter.samples * f->clock);
++    time = MAX(time, w->meter.values * f->interpolate);
++    all = MAX(time * count, w->meter.misses * f->line);
++    time = all / count + (m->late ? f->late : 0);
++    FOR(i) {
++        float *pending = &w->pending[at + (i >> 3) * TILE + lane_x[i]];
++
++        if (mask[i]) {
++            if (opaque) {
++                *pending = time;
++            } else {
++                w->time += *pending + time;
++                *pending = 0;
++            }
++        }
++    }
++}
++
+ static void shade_block(Worker *w, const Primitive *p, int x, int y, int at,
+                         uint32_t *mask)
+ {
+     const Material *m = p->material;
+     UsseState *s = &w->usse;
+     float u[N], v[N], z[N];
++    uint32_t quads[N];
+     int pass = extract32(m->isp[0], 25, 3);
+ 
+     weights(p, x, y, u, v, z);
++    /* Finding what is visible overlaps the longer shading of what blends */
++    if (w->renderer->profile && pass != 1) {
++        FOR(i) {
++            w->time += mask[i] ? w->renderer->profile->hidden : 0;
++        }
++    }
+     if (pass == 3) {                    /* chooses visible pixels */
+         uint8_t set = !(m->isp[0] & 0x100) || extract32(m->isp[2], 25, 3);
+ 
+@@ -2052,16 +2173,34 @@ static void shade_block(Worker *w, const Primitive *p, int x, int y, int at,
+     if (!m->late && !test_pixels(w, p, at, z, mask)) {
+         return;
+     }
++    if (w->renderer->profile) {
++        w->meter.misses = w->meter.samples = w->meter.values = 0;
++        s->clocks = 0;
++    }
+     if (m->has_program) {
+         FOR(i) {
+             s->o[0][i] = w->colour[at + (i >> 3) * TILE + lane_x[i]];
+             s->facing[i] = !p->clockwise;
+         }
+-        iterate(w, p, x, y, m->late ? NULL : mask, z, u, v);
++        /* The neighbours of visible pixels give the level of detail */
++        for (int j = 0; j < N; j += 2 * BLOCK) {
++            for (int i = j; i < j + BLOCK; i += 2) {
++                quads[i] = mask[i] | mask[i + 1] | mask[i + BLOCK] |
++                           mask[i + BLOCK + 1];
++                quads[i + 1] = quads[i + BLOCK] = quads[i + BLOCK + 1] =
++                    quads[i];
++            }
++        }
++        iterate(w, p, x, y, quads, z, u, v);
+         usse_start(s);
++        ((ShaderContext *)s->opaque)->mask = quads;
+         usse_run(s, &m->program);
++        ((ShaderContext *)s->opaque)->mask = NULL;
+         w->unknown += s->unknown;
+     }
++    if (w->renderer->profile && m->has_program) {
++        add_time(w, m, at, mask);
++    }
+     if (m->late) {
+         FOR(i) {
+             mask[i] &= s->live[i];
+@@ -2235,6 +2374,7 @@ static void draw_tile(Worker *w, int index)
+         memset(w->stencil, 0, sizeof(w->stencil));
+     }
+     memset(w->visible, 1, sizeof(w->visible));
++    memset(w->pending, 0, r->profile ? sizeof(w->pending) : 0);
+     if (!count || !fills(&all[g_array_index(bin, uint32_t, 0)], tx, ty)) {
+         if (r->has_background) {
+             draw_in_tile(w, &r->background, tx, ty);
+@@ -2245,6 +2385,9 @@ static void draw_tile(Worker *w, int index)
+     for (int i = first; i < count; i++) {
+         draw_in_tile(w, &all[g_array_index(bin, uint32_t, i)], tx, ty);
+     }
++    for (int i = 0; r->profile && i < TILE * TILE; i++) {
++        w->time += w->pending[i];
++    }
+     store_tile(w, tx, ty);
+     if (t->store_depth) {
+         move_depth(w, tx, ty, true);
+@@ -2258,6 +2401,7 @@ static void draw_tiles(Worker *w)
+     ShaderContext context;
+ 
+     connect_shader(&w->usse, &context, r, &arena);
++    context.meter = r->profile ? &w->meter : NULL;
+     for (;;) {
+         int tile = g_atomic_int_add(&r->next_tile, 1);
+ 
+@@ -2513,6 +2657,13 @@ void sgx_render(SgxRenderer *r, SgxScene *scene, const SgxTarget *t)
+         r->counts.pixels += r->workers[i]->pixels;
+         r->counts.unknown += r->workers[i]->unknown;
+         r->workers[i]->pixels = r->workers[i]->unknown = 0;
++        r->time += r->workers[i]->time;
++        r->workers[i]->time = 0;
++    }
++    if (r->profile) {
++        r->time += r->profile->picture + r->profile->store * r->output.size *
++                   (r->output.x1 + 1 - r->output.x0) *
++                   (r->output.y1 + 1 - r->output.y0);
+     }
+ out:
+     r->scene = NULL;
+@@ -2531,6 +2682,19 @@ void sgx_written(SgxRenderer *r, uint32_t *start, uint32_t *end)
+     *end = r->written[1];
+ }
+ 
++void sgx_renderer_set_profile(SgxRenderer *r, const SgxProfile *profile)
++{
++    r->profile = profile;
++}
++
++int64_t sgx_time(SgxRenderer *r)
++{
++    int64_t time = r->time;
++
++    r->time = 0;
++    return time;
++}
++
+ const SgxCounts *sgx_counts(SgxRenderer *r)
+ {
+     return &r->counts;
+diff --git a/hw/arm/sgx530_render.h b/hw/arm/sgx530_render.h
+index f511f4d..9f865c6 100644
+--- a/hw/arm/sgx530_render.h
++++ b/hw/arm/sgx530_render.h
+@@ -13,6 +13,21 @@
+ typedef struct SgxRenderer SgxRenderer;
+ typedef struct SgxScene SgxScene;
+ 
++/* How fast a chip is. Times are in nanoseconds. */
++typedef struct SgxProfile {
++    const char *name;
++    float clock;                /* also for each texture read of a pixel */
++    int pipes;                  /* run one instruction each in that time */
++    float interpolate;          /* for each value for the shader, a pixel */
++    float line;                 /* 32 bytes of a texture from memory */
++    float hidden;               /* for a pixel of each object */
++    float late;                 /* and when its shader may discard it */
++    float vertex;               /* without its shader */
++    float triangle;             /* one that can be seen */
++    float store;                /* for each byte of the picture */
++    float picture;              /* for each one */
++} SgxProfile;
++
+ /* What ends up in memory */
+ typedef struct SgxTarget {
+     uint32_t end_of_tile;       /* word for the program that has the format */
+@@ -28,6 +43,12 @@ typedef struct SgxTarget {
+ 
+ SgxRenderer *sgx_renderer_new(int threads);
+ 
++/* The profile for sgx_time(), or NULL */
++void sgx_renderer_set_profile(SgxRenderer *r, const SgxProfile *profile);
++
++/* How long the chip would have needed since this was called before */
++int64_t sgx_time(SgxRenderer *r);
++
+ /*
+  * Before each job: the pages that the GPU sees, with NULL for those that are
+  * not there, and the bases of shader programs (USE_CODE_BASE)
+diff --git a/hw/arm/sgx530_usse.c b/hw/arm/sgx530_usse.c
+index ae7239d..7cced78 100644
+--- a/hw/arm/sgx530_usse.c
++++ b/hw/arm/sgx530_usse.c
+@@ -1628,8 +1628,8 @@ static UsseOperand decode_dest(uint32_t lo, uint32_t hi, bool ext, bool f16,
+     return o;
+ }
+ 
+-static void decode(UsseInsn *in, uint32_t lo, uint32_t hi, bool colours,
+-                   bool efo_f16)
++static void decode_fields(UsseInsn *in, uint32_t lo, uint32_t hi,
++                          bool colours, bool efo_f16)
+ {
+     int op = hi >> 27;
+     bool f16 = false, c10 = false, ext0 = false;
+@@ -1975,6 +1975,20 @@ void usse_start(UsseState *s)
+ 
+ #define MAX_INSNS 4096
+ 
++/*
++ * Each instruction takes one clock for each repeat. Other control instructions
++ * than limm take next to nothing.
++ */
++static void decode(UsseInsn *in, uint32_t lo, uint32_t hi, bool colours,
++                   bool efo_f16)
++{
++    decode_fields(in, lo, hi, colours, efo_f16);
++    in->clocks = in->repeat || !in->mask ? in->count : ctpop8(in->mask);
++    if (in->op == 31 && hi >> 20 != 0xfca) {
++        in->clocks = 0;
++    }
++}
++
+ static bool is_branch(uint32_t hi)
+ {
+     return hi >> 27 == 31 && !extract32(hi, 20, 3) && extract32(hi, 6, 3) == 1;
+@@ -2073,6 +2087,13 @@ void usse_run(UsseState *s, const UsseProgram *p)
+             return;
+         }
+         in = &p->insns[pc];
++        if (together) {
++            s->clocks += in->clocks * N;
++        } else {
++            FOR(i) {
++                s->clocks += active[i] & in->clocks;
++            }
++        }
+         if (in->pred) {
+             static const int8_t which[8] = { 0, 1, 2, 3, 4, -1, -2, 1 };
+             int k = which[in->pred];
+diff --git a/hw/arm/sgx530_usse.h b/hw/arm/sgx530_usse.h
+index f2c98af..bf5ecdd 100644
+--- a/hw/arm/sgx530_usse.h
++++ b/hw/arm/sgx530_usse.h
+@@ -31,6 +31,7 @@ typedef struct UsseInsn {
+     uint8_t pred;               /* 0, 1 + p, 5 + (not p), 7 per instance */
+     uint8_t count;              /* repeats, or the last one in "mask" */
+     uint8_t mask;
++    uint8_t clocks;             /* that the chip takes */
+     bool repeat;                /* a count, not a mask */
+     bool end;
+     UsseOperand d, s[3];
+@@ -78,6 +79,7 @@ typedef struct UsseState {
+     void (*store)(void *opaque, uint32_t addr, uint32_t value);
+     const uint32_t *active;     /* lanes at this instruction, NULL: all */
+     unsigned unknown;           /* instructions that were not understood */
++    uint64_t clocks;            /* for all lanes together */
+ } UsseState;
+ 
+ void usse_init(UsseState *s);
+diff --git a/hw/arm/trace-events b/hw/arm/trace-events
+index 2a6de1c..b62f8e4 100644
+--- a/hw/arm/trace-events
++++ b/hw/arm/trace-events
+@@ -107,3 +107,4 @@ sgx530_command(uint32_t code, uint32_t cache, uint32_t data0, uint32_t data1) "0
+ sgx530_transfer(uint32_t ctx, uint32_t cmd) "context 0x%08x command 0x%08x"
+ sgx530_raster(uint32_t ctx, uint32_t cmd, uint32_t flags, uint32_t target) "context 0x%08x command 0x%08x flags 0x%x target 0x%08x"
+ sgx530_counts(uint32_t draws, uint32_t vertices, uint32_t primitives, uint64_t pixels, uint32_t unknown) "so far %u draws, %u vertices, %u primitives, %" PRIu64 " pixels, %u unknown instructions or formats"
++sgx530_time(int64_t chip, int64_t here) "would take %" PRId64 " us, %" PRId64 " us after the start"
+-- 
+2.43.0
+

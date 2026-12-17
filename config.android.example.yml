@@ -29,6 +29,7 @@ kernel:
 # Android's own drivers for these instead of our replacements
 real_drivers:
   gpu: false
+  gpu_speed: full       # or beaglebone, see config.example.yml
   wifi: false
 
 qemu_options: []

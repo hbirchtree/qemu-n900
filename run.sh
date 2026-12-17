@@ -7,6 +7,7 @@
 #   N900_SHELL=1 ./run.sh -serial null -serial mon:stdio    # root shell
 #   SSH_PORT=2222 ./run.sh              # SSH, for this computer only
 #   REAL_GPU=1 REAL_WIFI=1 ./run.sh     # Nokia's own drivers for these
+#   GPU_SPEED=beaglebone REAL_GPU=1 ./run.sh    # with the speed of that GPU
 #   CONFIG=FILE ./run.sh                # instead of config.yml
 # Lasting settings belong in config.yml, see config.example.yml.
 # Changes are kept in images/{flash,emmc}.qcow2, unless config.yml has another
@@ -28,6 +29,7 @@ if [ -n "$CONFIG" ]; then
     SSH_PORT=${SSH_PORT-$config_ssh_port}
     REAL_GPU=${REAL_GPU-$config_real_gpu}
     REAL_WIFI=${REAL_WIFI-$config_real_wifi}
+    GPU_SPEED=${GPU_SPEED-$config_gpu_speed}
     eval "set -- $config_options \"\$@\""
     case " $* " in
     *" -icount "*) ;;
@@ -162,6 +164,10 @@ fi
 command_line="$command_line${REAL_GPU:+ N900_REAL_GPU=1}${REAL_WIFI:+ N900_REAL_WIFI=1}"
 command_line="console=ttyS2,115200n8$command_line$vmalloc"
 
+# The emulated GPU takes as long as a real one, by the phone's clock
+if [ -n "$REAL_GPU" ] && [ -n "$GPU_SPEED" ]; then
+    set -- -global "sgx530.profile=$GPU_SPEED" "$@"
+fi
 if [ -n "$config_sd" ]; then
     set -- -drive "if=sd,file=$changes/sd.qcow2,format=qcow2" "$@"
 fi

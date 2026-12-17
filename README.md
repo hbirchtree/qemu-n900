@@ -66,7 +66,10 @@ options for QEMU; the comments in it explain each.
 With `cpu_speed: 500` the phone is about as slow as a real N900. That counts
 instructions and knows nothing of caches or of how slow the N900's processor is
 at some of them, so take it as the best case. The graphics chip keeps the speed
-of your computer.
+of your computer, unless the system's own GPU driver is used with
+`real_drivers.gpu_speed: beaglebone`: then each picture takes as long as on the
+same kind of chip in a BeagleBone Black, which is still faster than the N900's
+(see [docs/sgx530.md](docs/sgx530.md)).
 
 ## Keyboard and buttons
 

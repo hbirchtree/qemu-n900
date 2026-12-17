@@ -6,6 +6,10 @@
  * the last of which writes o0 and has the "end" bit. The output is the 32 bits
  * that came out of o0, or "failed".
  *
+ * With a size as another argument, the output is instead how many microseconds
+ * it takes at best to draw that many pixels squared and to read the picture.
+ * Only the differences between such times mean something.
+ *
  * It lets the driver compile a long shader, finds its code in the memory that
  * the driver shares with this process, and puts the program in its place.
  *
@@ -17,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 /* Boards often lack the headers */
 typedef void *Handle;
@@ -64,7 +69,8 @@ void glBindFramebuffer(Enum target, Enum name);
 void glFramebufferTexture2D(Enum target, Enum attachment, Enum texture_target,
                             Enum texture, int level);
 
-#define SIZE            64
+#define SIZE            64      /* when not measuring time */
+#define ROUNDS          7
 #define MAX_WORDS       50
 #define MAX_REGIONS     1000
 #define MAX_REGION      (4 << 20)
@@ -105,7 +111,7 @@ static void start_egl(const char *device)
 }
 
 /* All 32 bits survive only in a texture; windows may have no alpha */
-static void set_target(void)
+static void set_target(int size)
 {
     static const float corners[] = {
         -1, -1, 0, 1,   3, -1, 0, 1,   -1, 3, 0, 1
@@ -114,12 +120,12 @@ static void set_target(void)
 
     glGenTextures(1, &texture);
     glBindTexture(0xde1, texture);
-    glTexImage2D(0xde1, 0, 0x1908, SIZE, SIZE, 0, 0x1908, 0x1401, NULL);
+    glTexImage2D(0xde1, 0, 0x1908, size, size, 0, 0x1908, 0x1401, NULL);
     glTexParameteri(0xde1, 0x2801, 0x2600);
     glGenFramebuffers(1, &framebuffer);
     glBindFramebuffer(0x8d40, framebuffer);
     glFramebufferTexture2D(0x8d40, 0x8ce0, 0xde1, texture, 0);
-    glViewport(0, 0, SIZE, SIZE);
+    glViewport(0, 0, size, size);
     glVertexAttribPointer(0, 4, 0x1406, 0, 0, corners);
     glEnableVertexAttribArray(0);
 }
@@ -241,14 +247,38 @@ static uint64_t *find_code(int serial)
     return longest >= MAX_WORDS ? code : NULL;
 }
 
+/* Pictures are drawn when somebody reads them; glFinish() is not enough */
+static double draw_time(void)
+{
+    double best = 1e9;
+    uint32_t pixel;
+
+    for (int i = 0; i < ROUNDS; i++) {
+        struct timespec start, end;
+        double t;
+
+        glFinish();
+        glClear(0x4000);
+        glDrawArrays(4, 0, 3);
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        glReadPixels(0, 0, 1, 1, 0x1908, 0x1401, &pixel);
+        clock_gettime(CLOCK_MONOTONIC, &end);
+        t = (end.tv_sec - start.tv_sec) * 1e6 +
+            (end.tv_nsec - start.tv_nsec) / 1e3;
+        best = t < best ? t : best;
+    }
+    return best;
+}
+
 int main(int argc, char **argv)
 {
+    int size = argc > 2 ? atoi(argv[2]) : 0;
     static char line[MAX_WORDS * 20];
     static uint32_t pixels[SIZE * SIZE];
     uint64_t *code;
 
     start_egl(argc > 1 ? argv[1] : "/dev/dri/card1");
-    set_target();
+    set_target(size ? size : SIZE);
     /* The first time, code of the driver's own appears as well */
     find_code(1);
     code = find_code(2);
@@ -266,6 +296,11 @@ int main(int argc, char **argv)
         }
         if (!count || !ends_program(code[count - 1])) {
             printf("failed\n");
+            continue;
+        }
+        if (size) {
+            printf("%.1f\n", draw_time());
+            fflush(stdout);
             continue;
         }
         glClear(0x4000);

@@ -38,9 +38,15 @@ kernel:
 # replacements. Takes effect at the next start. NITDroid can use them, too, and
 # Maemo Leste has to.
 #   gpu    OpenGL ES is drawn by this computer's processor, not its GPU
+#   gpu_speed  full: as fast as this computer can draw. beaglebone: each
+#          picture takes as long as on the GPU of a BeagleBone Black (the same
+#          kind of chip, faster than the N900's), by the phone's clock. Goes
+#          well with cpu_speed. A picture that this computer needs longer for
+#          is still late.
 #   wifi   a Wi-Fi chip that sees one open network, "QEMU", instead of Ethernet
 real_drivers:
   gpu: false
+  gpu_speed: full
   wifi: false
 
 # A directory of this computer, as the folder "host" in the phone's documents
