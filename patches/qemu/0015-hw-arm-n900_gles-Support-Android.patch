@@ -1,0 +1,1037 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 01:10:56 +0100
+Subject: [PATCH] hw/arm/n900_gles: Support Android
+
+Android's compositor needs EGLImages of its graphics buffers. Load their
+contents into textures, and write finished frames with red first.
+
+Some programs rely on surfaces without a depth buffer, where every depth
+test passes, so make such surfaces, too.
+
+Free what processes leave behind that were killed, as Android does all the
+time: the next process that starts to use OpenGL ES tells which are gone.
+
+Read zeros from vertex arrays that are shorter than what is drawn. Programs
+leave some enabled that no shader uses.
+
+Refuse guest libraries made from another description of the calls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/n900_gles.c         | 283 +++++++++++++++++---
+ hw/arm/n900_gles_api.c.inc | 515 +++++++++++++++++++------------------
+ 2 files changed, 515 insertions(+), 283 deletions(-)
+
+diff --git a/hw/arm/n900_gles.c b/hw/arm/n900_gles.c
+index fdb8622..ebe1944 100644
+--- a/hw/arm/n900_gles.c
++++ b/hw/arm/n900_gles.c
+@@ -84,12 +84,15 @@ typedef struct VertexArray {
+ 
+ typedef struct GlesSurface {
+     EGLSurface egl;
++    uint32_t owner;             /* process in the guest */
+     int width;
+     int height;
++    bool depth;                 /* has a depth buffer */
+ } GlesSurface;
+ 
+ typedef struct GlesContext {
+     EGLContext egl;
++    uint32_t owner;             /* process in the guest */
+     int version;
+     uint32_t draw;              /* surface handles */
+     uint32_t read;
+@@ -109,6 +112,7 @@ struct N900GlesState {
+     bool reset_pending;
+     EGLDisplay display;
+     EGLConfig config;
++    EGLConfig config_no_depth;
+ 
+     GHashTable *contexts;
+     GHashTable *surfaces;
+@@ -121,6 +125,8 @@ struct N900GlesState {
+ 
+     /* Buffers of the current call */
+     GPtrArray *temp;
++    uint32_t missing[8];        /* from these addresses on, read zeros */
++    unsigned num_missing;
+     bool fault;
+     uint32_t fault_address;
+ };
+@@ -130,6 +136,16 @@ static N900GlesState *gles_state;
+ 
+ /* Guest memory */
+ 
++static bool gles_is_missing(N900GlesState *s, uint32_t addr)
++{
++    for (unsigned i = 0; i < s->num_missing; i++) {
++        if (s->missing[i] == addr) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static bool gles_copy(N900GlesState *s, uint32_t addr, void *buf, size_t len,
+                       bool write)
+ {
+@@ -139,6 +155,10 @@ static bool gles_copy(N900GlesState *s, uint32_t addr, void *buf, size_t len,
+         size_t n = MIN(len, 4096 - (addr & 4095));
+ 
+         if (cpu_memory_rw_debug(CPU(s->cpu), addr, p, n, write) < 0) {
++            if (!write && gles_is_missing(s, addr)) {
++                memset(p, 0, len);
++                return true;
++            }
+             s->fault = true;
+             s->fault_address = addr;
+             return false;
+@@ -215,6 +235,23 @@ static float gles_float(uint32_t bits)
+ 
+ /* Host EGL */
+ 
++static void gles_find_config_no_depth(N900GlesState *s, EGLint renderable)
++{
++    const EGLint attribs[] = {
++        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, renderable,
++        EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
++        EGL_ALPHA_SIZE, 8, EGL_DEPTH_SIZE, 0, EGL_STENCIL_SIZE, 0,
++        EGL_NONE
++    };
++    EGLint n = 0, depth = 0;
++
++    if (!eglChooseConfig(s->display, attribs, &s->config_no_depth, 1, &n) ||
++        !n || !eglGetConfigAttrib(s->display, s->config_no_depth,
++                                  EGL_DEPTH_SIZE, &depth) || depth) {
++        s->config_no_depth = s->config;
++    }
++}
++
+ static bool gles_open_display(N900GlesState *s)
+ {
+     static EGLint config_attribs[] = {
+@@ -254,6 +291,7 @@ static bool gles_open_display(N900GlesState *s)
+         warn_report("n900-gles: the host EGL has no suitable configuration");
+         return false;
+     }
++    gles_find_config_no_depth(s, config_attribs[3]);
+     return true;
+ }
+ 
+@@ -282,6 +320,34 @@ static void gles_unbind(N900GlesState *s)
+     s->current_read = 0;
+ }
+ 
++static EGLSurface gles_pbuffer(N900GlesState *s, int width, int height,
++                               bool depth)
++{
++    const EGLint attribs[] = {
++        EGL_WIDTH, width, EGL_HEIGHT, height, EGL_NONE
++    };
++
++    return eglCreatePbufferSurface(
++        s->display, depth ? s->config : s->config_no_depth, attribs);
++}
++
++static bool gles_make_current(N900GlesState *s, GlesSurface *draw,
++                              GlesSurface *read, EGLContext egl)
++{
++    return eglMakeCurrent(s->display, draw ? draw->egl : EGL_NO_SURFACE,
++                          read ? read->egl : EGL_NO_SURFACE, egl);
++}
++
++/* The host may refuse to use a surface without depth buffer: add one */
++static void gles_add_depth(N900GlesState *s, GlesSurface *surface)
++{
++    if (surface && !surface->depth) {
++        eglDestroySurface(s->display, surface->egl);
++        surface->depth = true;
++        surface->egl = gles_pbuffer(s, surface->width, surface->height, true);
++    }
++}
++
+ /* Bind the context of a call, which may differ from that of the last one */
+ static bool gles_select(N900GlesState *s, uint32_t handle)
+ {
+@@ -297,10 +363,14 @@ static bool gles_select(N900GlesState *s, uint32_t handle)
+     }
+     draw = gles_surface(s, s->ctx->draw);
+     read = gles_surface(s, s->ctx->read);
+-    if (!eglMakeCurrent(s->display, draw ? draw->egl : EGL_NO_SURFACE,
+-                        read ? read->egl : EGL_NO_SURFACE, s->ctx->egl)) {
++    if (!gles_make_current(s, draw, read, s->ctx->egl)) {
+         gles_unbind(s);
+-        return false;
++        gles_add_depth(s, draw);
++        gles_add_depth(s, read);
++        if (!gles_make_current(s, draw, read, s->ctx->egl)) {
++            gles_unbind(s);
++            return false;
++        }
+     }
+     s->current_ctx = handle;
+     s->current_draw = s->ctx->draw;
+@@ -309,7 +379,7 @@ static bool gles_select(N900GlesState *s, uint32_t handle)
+ }
+ 
+ static uint32_t gles_create_context(N900GlesState *s, int version,
+-                                    uint32_t share)
++                                    uint32_t share, uint32_t owner)
+ {
+     EGLint attribs[] = { EGL_CONTEXT_CLIENT_VERSION, version, EGL_NONE };
+     GlesContext *other = g_hash_table_lookup(s->contexts,
+@@ -317,8 +387,16 @@ static uint32_t gles_create_context(N900GlesState *s, int version,
+     GlesContext *ctx;
+     EGLContext egl;
+ 
+-    egl = eglCreateContext(s->display, s->config,
++    /*
++     * A context without a configuration can use surfaces with and without a
++     * depth buffer, but not every driver has them, or only for some versions.
++     */
++    egl = eglCreateContext(s->display, EGL_NO_CONFIG_KHR,
+                            other ? other->egl : EGL_NO_CONTEXT, attribs);
++    if (egl == EGL_NO_CONTEXT) {
++        egl = eglCreateContext(s->display, s->config,
++                               other ? other->egl : EGL_NO_CONTEXT, attribs);
++    }
+     if (egl == EGL_NO_CONTEXT) {
+         warn_report_once("n900-gles: the host has no OpenGL ES %d", version);
+         return 0;
+@@ -328,6 +406,7 @@ static uint32_t gles_create_context(N900GlesState *s, int version,
+     }
+     ctx = g_new0(GlesContext, 1);
+     ctx->egl = egl;
++    ctx->owner = owner;
+     ctx->version = version;
+     ctx->has_etc1 = -1;
+     ctx->unpack_alignment = 4;
+@@ -336,27 +415,113 @@ static uint32_t gles_create_context(N900GlesState *s, int version,
+     return s->next_handle;
+ }
+ 
+-static uint32_t gles_create_surface(N900GlesState *s, int width, int height)
++static uint32_t gles_create_surface(N900GlesState *s, int width, int height,
++                                    uint32_t owner, bool depth)
+ {
+-    EGLint attribs[] = {
+-        EGL_WIDTH, MAX(1, MIN(width, 2048)),
+-        EGL_HEIGHT, MAX(1, MIN(height, 2048)), EGL_NONE
+-    };
+-    EGLSurface egl = eglCreatePbufferSurface(s->display, s->config, attribs);
+     GlesSurface *surface;
++    EGLSurface egl;
+ 
++    width = MAX(1, MIN(width, 2048));
++    height = MAX(1, MIN(height, 2048));
++    egl = gles_pbuffer(s, width, height, depth);
+     if (egl == EGL_NO_SURFACE) {
+         return 0;
+     }
+     surface = g_new0(GlesSurface, 1);
+     surface->egl = egl;
+-    surface->width = attribs[1];
+-    surface->height = attribs[3];
++    surface->owner = owner;
++    surface->width = width;
++    surface->height = height;
++    surface->depth = depth;
+     g_hash_table_insert(s->surfaces, GUINT_TO_POINTER(++s->next_handle),
+                         surface);
+     return s->next_handle;
+ }
+ 
++static void gles_destroy_context(N900GlesState *s, uint32_t handle)
++{
++    GlesContext *ctx = g_hash_table_lookup(s->contexts,
++                                           GUINT_TO_POINTER(handle));
++
++    if (ctx) {
++        if (s->current_ctx == handle) {
++            gles_unbind(s);
++        }
++        if (s->ctx == ctx) {
++            s->ctx = NULL;
++        }
++        eglDestroyContext(s->display, ctx->egl);
++        g_hash_table_remove(s->contexts, GUINT_TO_POINTER(handle));
++    }
++}
++
++static void gles_destroy_surface(N900GlesState *s, uint32_t handle)
++{
++    GlesSurface *surface = gles_surface(s, handle);
++
++    if (surface) {
++        if (s->current_draw == handle || s->current_read == handle) {
++            gles_unbind(s);
++        }
++        eglDestroySurface(s->display, surface->egl);
++        g_hash_table_remove(s->surfaces, GUINT_TO_POINTER(handle));
++    }
++}
++
++/*
++ * Processes of the guest may end without freeing anything. The next one that
++ * uses OpenGL ES asks for the owners of contexts, and tells which are gone.
++ */
++static uint32_t gles_get_owners(N900GlesState *s, uint32_t addr, uint32_t max)
++{
++    g_autoptr(GHashTable) owners = g_hash_table_new(NULL, NULL);
++    GHashTableIter iter;
++    gpointer key, value;
++    uint32_t n = 0;
++
++    g_hash_table_iter_init(&iter, s->contexts);
++    while (g_hash_table_iter_next(&iter, NULL, &value)) {
++        g_hash_table_add(owners,
++                         GUINT_TO_POINTER(((GlesContext *)value)->owner));
++    }
++    g_hash_table_iter_init(&iter, s->surfaces);
++    while (g_hash_table_iter_next(&iter, NULL, &value)) {
++        g_hash_table_add(owners,
++                         GUINT_TO_POINTER(((GlesSurface *)value)->owner));
++    }
++    g_hash_table_iter_init(&iter, owners);
++    while (n < max && g_hash_table_iter_next(&iter, &key, NULL)) {
++        uint32_t owner = GPOINTER_TO_UINT(key);
++
++        if (!gles_copy(s, addr + n * 4, &owner, 4, true)) {
++            return 0;
++        }
++        n++;
++    }
++    return n;
++}
++
++static void gles_free_owner(N900GlesState *s, uint32_t owner)
++{
++    g_autoptr(GList) contexts = g_hash_table_get_keys(s->contexts);
++    g_autoptr(GList) surfaces = g_hash_table_get_keys(s->surfaces);
++
++    for (GList *i = contexts; i; i = i->next) {
++        GlesContext *ctx = g_hash_table_lookup(s->contexts, i->data);
++
++        if (ctx->owner == owner) {
++            gles_destroy_context(s, GPOINTER_TO_UINT(i->data));
++        }
++    }
++    for (GList *i = surfaces; i; i = i->next) {
++        GlesSurface *surface = g_hash_table_lookup(s->surfaces, i->data);
++
++        if (surface->owner == owner) {
++            gles_destroy_surface(s, GPOINTER_TO_UINT(i->data));
++        }
++    }
++}
++
+ static void gles_bind_framebuffer(N900GlesState *s, GLuint framebuffer)
+ {
+     if (s->ctx->version != 1) {
+@@ -372,6 +537,9 @@ static void gles_read_surface(N900GlesState *s, const uint32_t *a)
+     GlesSurface *surface = gles_surface(s, a[0]);
+     uint32_t addr = a[1];
+     int stride = a[2], cpp = a[3];
++    /* With four bytes per pixel */
++    bool red_first = a[4];
++    uint32_t opaque = a[5] ? 0xff000000 : 0;
+     g_autofree uint32_t *rgba = NULL;
+     g_autofree uint8_t *line = NULL;
+     GLint framebuffer = 0;
+@@ -406,6 +574,12 @@ static void gles_read_surface(N900GlesState *s, const uint32_t *a)
+ 
+                 d[x] = (c & 0xf8) << 8 | (c >> 5 & 0x7e0) | (c >> 19 & 0x1f);
+             }
++        } else if (red_first) {
++            uint32_t *d = (uint32_t *)line;
++
++            for (int x = 0; x < surface->width; x++) {
++                d[x] = src[x] | opaque;
++            }
+         } else {
+             uint32_t *d = (uint32_t *)line;
+ 
+@@ -461,6 +635,48 @@ static void gles_bind_tex_image(N900GlesState *s, const uint32_t *a)
+     glPixelStorei(GL_UNPACK_ALIGNMENT, s->ctx->unpack_alignment);
+ }
+ 
++/* Load a buffer of Android into the bound texture; @define: its size is new */
++static void gles_load_image(N900GlesState *s, const uint32_t *a)
++{
++    uint32_t addr = a[0];
++    int width = a[1], height = a[2], stride = a[3];
++    GLenum format = a[4], type = a[5];
++    bool opaque = a[6], define = a[7];
++    int line = width * (type == GL_UNSIGNED_BYTE ? 4 : 2);
++    uint8_t *pixels;
++
++    if (width < 1 || width > 2048 || height < 1 || height > 2048) {
++        return;
++    }
++    pixels = gles_temp(s, (size_t)line * height);
++    if (stride == line) {
++        if (!gles_copy(s, addr, pixels, (size_t)line * height, false)) {
++            return;
++        }
++    } else {
++        for (int y = 0; y < height; y++) {
++            if (!gles_copy(s, addr + y * stride, pixels + y * line, line,
++                           false)) {
++                return;
++            }
++        }
++    }
++    if (opaque && type == GL_UNSIGNED_BYTE) {
++        for (size_t i = 3; i < (size_t)line * height; i += 4) {
++            pixels[i] = 0xff;
++        }
++    }
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
++    if (define) {
++        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, type,
++                     pixels);
++    } else {
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, format, type,
++                        pixels);
++    }
++    glPixelStorei(GL_UNPACK_ALIGNMENT, s->ctx->unpack_alignment);
++}
++
+ /* GLES functions with client-side state */
+ 
+ static int gles_type_size(GLenum type)
+@@ -1094,9 +1310,13 @@ static void gles_run(N900GlesState *s, GpuCall *c)
+ {
+     const uint32_t *a = c->arg;
+     GlesContext *ctx;
+-    GlesSurface *surface;
+ 
+     if (c->op == OP_EglInit) {
++        if (a[0] != GPU_API) {
++            warn_report_once("n900-gles: the guest's OpenGL ES libraries are "
++                             "not from the same version as QEMU");
++            return;
++        }
+         c->ret = gles_init(s);
+         return;
+     }
+@@ -1107,30 +1327,22 @@ static void gles_run(N900GlesState *s, GpuCall *c)
+ 
+     switch (c->op) {
+     case OP_EglCreateContext:
+-        c->ret = gles_create_context(s, a[0], a[1]);
++        c->ret = gles_create_context(s, a[0], a[1], a[2]);
+         return;
+     case OP_EglDestroyContext:
+-        ctx = g_hash_table_lookup(s->contexts, GUINT_TO_POINTER(a[0]));
+-        if (ctx) {
+-            if (s->current_ctx == a[0]) {
+-                gles_unbind(s);
+-            }
+-            eglDestroyContext(s->display, ctx->egl);
+-            g_hash_table_remove(s->contexts, GUINT_TO_POINTER(a[0]));
+-        }
++        gles_destroy_context(s, a[0]);
+         return;
+     case OP_EglCreateSurface:
+-        c->ret = gles_create_surface(s, a[0], a[1]);
++        c->ret = gles_create_surface(s, a[0], a[1], a[2], a[3]);
+         return;
+     case OP_EglDestroySurface:
+-        surface = gles_surface(s, a[0]);
+-        if (surface) {
+-            if (s->current_draw == a[0] || s->current_read == a[0]) {
+-                gles_unbind(s);
+-            }
+-            eglDestroySurface(s->display, surface->egl);
+-            g_hash_table_remove(s->surfaces, GUINT_TO_POINTER(a[0]));
+-        }
++        gles_destroy_surface(s, a[0]);
++        return;
++    case OP_EglGetOwners:
++        c->ret = gles_get_owners(s, a[0], a[1]);
++        return;
++    case OP_EglFreeOwner:
++        gles_free_owner(s, a[0]);
+         return;
+     case OP_EglMakeCurrent:
+         ctx = g_hash_table_lookup(s->contexts, GUINT_TO_POINTER(a[0]));
+@@ -1155,6 +1367,8 @@ static void gles_run(N900GlesState *s, GpuCall *c)
+     }
+     if (c->op == OP_EglBindTexImage) {
+         gles_bind_tex_image(s, a);
++    } else if (c->op == OP_EglLoadImage) {
++        gles_load_image(s, a);
+     } else if (!gles_manual(s, c) &&
+                !(s->ctx->version == 1 && gles1_manual(s, c)) &&
+                !gles_dispatch(s, c)) {
+@@ -1233,10 +1447,15 @@ static void gles_call(CPUARMState *env, const ARMCPRegInfo *ri, uint64_t value)
+     }
+ 
+     s->fault = false;
++    s->num_missing = 0;
+     s->ctx = NULL;
+     if (!gles_copy(s, value, &c, sizeof(c), false)) {
+         return; /* the structure was just written: cannot happen */
+     }
++    if (c.status && c.status <= ARRAY_SIZE(s->missing) &&
++        gles_copy(s, c.ret, s->missing, c.status * 4, false)) {
++        s->num_missing = c.status;
++    }
+     c.ret = 0;
+     gles_run(s, &c);
+     if (trace_event_get_state_backends(TRACE_N900_GLES_CALL)) {
+diff --git a/hw/arm/n900_gles_api.c.inc b/hw/arm/n900_gles_api.c.inc
+index e647bf6..4989822 100644
+--- a/hw/arm/n900_gles_api.c.inc
++++ b/hw/arm/n900_gles_api.c.inc
+@@ -1,5 +1,8 @@
+ /* Generated by guest/gles_api.py; do not edit */
+ 
++/* Tells whether both ends come from the same description */
++#define GPU_API 0x2348a1cc
++
+ enum {
+     OP_EglInit = 1,
+     OP_EglCreateContext = 2,
+@@ -9,255 +12,258 @@ enum {
+     OP_EglMakeCurrent = 6,
+     OP_EglReadSurface = 7,
+     OP_EglBindTexImage = 8,
+-    OP_glBindBuffer = 9,
+-    OP_glDeleteBuffers = 10,
+-    OP_glCompressedTexImage2D = 11,
+-    OP_glCompressedTexSubImage2D = 12,
+-    OP_glDisableVertexAttribArray = 13,
+-    OP_glDrawArrays = 14,
+-    OP_glDrawElements = 15,
+-    OP_glEnableVertexAttribArray = 16,
+-    OP_glGetBooleanv = 17,
+-    OP_glGetFloatv = 18,
+-    OP_glGetIntegerv = 19,
+-    OP_glGetUniformfv = 20,
+-    OP_glGetUniformiv = 21,
+-    OP_glGetVertexAttribfv = 22,
+-    OP_glGetVertexAttribiv = 23,
+-    OP_glPixelStorei = 24,
+-    OP_glReadPixels = 25,
+-    OP_glShaderSource = 26,
+-    OP_glTexImage2D = 27,
+-    OP_glTexSubImage2D = 28,
+-    OP_glVertexAttribPointer = 29,
+-    OP_glFinish = 30,
+-    OP_glClientActiveTexture = 31,
+-    OP_glColorPointer = 32,
+-    OP_glDisableClientState = 33,
+-    OP_glEnableClientState = 34,
+-    OP_glGetFixedv = 35,
+-    OP_glGetPointerv = 36,
+-    OP_glNormalPointer = 37,
+-    OP_glPointSizePointerOES = 38,
+-    OP_glTexCoordPointer = 39,
+-    OP_glVertexPointer = 40,
+-    OP_glActiveTexture = 41,
+-    OP_glBindTexture = 42,
+-    OP_glBlendFunc = 43,
+-    OP_glBufferData = 44,
+-    OP_glBufferSubData = 45,
+-    OP_glClear = 46,
+-    OP_glClearColor = 47,
+-    OP_glClearDepthf = 48,
+-    OP_glClearStencil = 49,
+-    OP_glColorMask = 50,
+-    OP_glCopyTexImage2D = 51,
+-    OP_glCopyTexSubImage2D = 52,
+-    OP_glCullFace = 53,
+-    OP_glDeleteTextures = 54,
+-    OP_glDepthFunc = 55,
+-    OP_glDepthMask = 56,
+-    OP_glDepthRangef = 57,
+-    OP_glDisable = 58,
+-    OP_glEnable = 59,
+-    OP_glFlush = 60,
+-    OP_glFrontFace = 61,
+-    OP_glGenBuffers = 62,
+-    OP_glGetBufferParameteriv = 63,
+-    OP_glGetError = 64,
+-    OP_glGetTexParameterfv = 65,
+-    OP_glGetTexParameteriv = 66,
+-    OP_glHint = 67,
+-    OP_glIsBuffer = 68,
+-    OP_glIsEnabled = 69,
+-    OP_glIsTexture = 70,
+-    OP_glLineWidth = 71,
+-    OP_glPolygonOffset = 72,
+-    OP_glSampleCoverage = 73,
+-    OP_glScissor = 74,
+-    OP_glStencilFunc = 75,
+-    OP_glStencilMask = 76,
+-    OP_glStencilOp = 77,
+-    OP_glTexParameterf = 78,
+-    OP_glTexParameterfv = 79,
+-    OP_glTexParameteri = 80,
+-    OP_glTexParameteriv = 81,
+-    OP_glViewport = 82,
+-    OP_glAttachShader = 83,
+-    OP_glBindAttribLocation = 84,
+-    OP_glBindRenderbuffer = 85,
+-    OP_glBlendColor = 86,
+-    OP_glBlendEquation = 87,
+-    OP_glBlendEquationSeparate = 88,
+-    OP_glBlendFuncSeparate = 89,
+-    OP_glBindFramebuffer = 90,
+-    OP_glCheckFramebufferStatus = 91,
+-    OP_glCompileShader = 92,
+-    OP_glCreateProgram = 93,
+-    OP_glCreateShader = 94,
+-    OP_glDeleteFramebuffers = 95,
+-    OP_glDeleteProgram = 96,
+-    OP_glDeleteRenderbuffers = 97,
+-    OP_glDeleteShader = 98,
+-    OP_glDetachShader = 99,
+-    OP_glFramebufferRenderbuffer = 100,
+-    OP_glFramebufferTexture2D = 101,
+-    OP_glGenerateMipmap = 102,
+-    OP_glGenFramebuffers = 103,
+-    OP_glGenRenderbuffers = 104,
+-    OP_glGetActiveAttrib = 105,
+-    OP_glGetActiveUniform = 106,
+-    OP_glGetAttachedShaders = 107,
+-    OP_glGetAttribLocation = 108,
+-    OP_glGetFramebufferAttachmentParameteriv = 109,
+-    OP_glGetProgramiv = 110,
+-    OP_glGetProgramInfoLog = 111,
+-    OP_glGetRenderbufferParameteriv = 112,
+-    OP_glGetShaderiv = 113,
+-    OP_glGetShaderInfoLog = 114,
+-    OP_glGetShaderPrecisionFormat = 115,
+-    OP_glGetShaderSource = 116,
+-    OP_glGetUniformLocation = 117,
+-    OP_glIsFramebuffer = 118,
+-    OP_glIsProgram = 119,
+-    OP_glIsRenderbuffer = 120,
+-    OP_glIsShader = 121,
+-    OP_glLinkProgram = 122,
+-    OP_glReleaseShaderCompiler = 123,
+-    OP_glRenderbufferStorage = 124,
+-    OP_glStencilFuncSeparate = 125,
+-    OP_glStencilMaskSeparate = 126,
+-    OP_glStencilOpSeparate = 127,
+-    OP_glUniform1f = 128,
+-    OP_glUniform2f = 129,
+-    OP_glUniform3f = 130,
+-    OP_glUniform4f = 131,
+-    OP_glUniform1i = 132,
+-    OP_glUniform2i = 133,
+-    OP_glUniform3i = 134,
+-    OP_glUniform4i = 135,
+-    OP_glUniform1fv = 136,
+-    OP_glUniform2fv = 137,
+-    OP_glUniform3fv = 138,
+-    OP_glUniform4fv = 139,
+-    OP_glUniform1iv = 140,
+-    OP_glUniform2iv = 141,
+-    OP_glUniform3iv = 142,
+-    OP_glUniform4iv = 143,
+-    OP_glUniformMatrix2fv = 144,
+-    OP_glUniformMatrix3fv = 145,
+-    OP_glUniformMatrix4fv = 146,
+-    OP_glUseProgram = 147,
+-    OP_glValidateProgram = 148,
+-    OP_glVertexAttrib1f = 149,
+-    OP_glVertexAttrib2f = 150,
+-    OP_glVertexAttrib3f = 151,
+-    OP_glVertexAttrib4f = 152,
+-    OP_glVertexAttrib1fv = 153,
+-    OP_glVertexAttrib2fv = 154,
+-    OP_glVertexAttrib3fv = 155,
+-    OP_glVertexAttrib4fv = 156,
+-    OP_glAlphaFunc = 157,
+-    OP_glAlphaFuncx = 158,
+-    OP_glClearColorx = 159,
+-    OP_glClearDepthx = 160,
+-    OP_glClipPlanef = 161,
+-    OP_glClipPlanex = 162,
+-    OP_glColor4f = 163,
+-    OP_glColor4ub = 164,
+-    OP_glColor4x = 165,
+-    OP_glDepthRangex = 166,
+-    OP_glFogf = 167,
+-    OP_glFogfv = 168,
+-    OP_glFogx = 169,
+-    OP_glFogxv = 170,
+-    OP_glFrustumf = 171,
+-    OP_glFrustumx = 172,
+-    OP_glGetClipPlanef = 173,
+-    OP_glGetClipPlanex = 174,
+-    OP_glGetLightfv = 175,
+-    OP_glGetLightxv = 176,
+-    OP_glGetMaterialfv = 177,
+-    OP_glGetMaterialxv = 178,
+-    OP_glGetTexEnvfv = 179,
+-    OP_glGetTexEnviv = 180,
+-    OP_glGetTexEnvxv = 181,
+-    OP_glGetTexParameterxv = 182,
+-    OP_glLightModelf = 183,
+-    OP_glLightModelfv = 184,
+-    OP_glLightModelx = 185,
+-    OP_glLightModelxv = 186,
+-    OP_glLightf = 187,
+-    OP_glLightfv = 188,
+-    OP_glLightx = 189,
+-    OP_glLightxv = 190,
+-    OP_glLineWidthx = 191,
+-    OP_glLoadIdentity = 192,
+-    OP_glLoadMatrixf = 193,
+-    OP_glLoadMatrixx = 194,
+-    OP_glLogicOp = 195,
+-    OP_glMaterialf = 196,
+-    OP_glMaterialfv = 197,
+-    OP_glMaterialx = 198,
+-    OP_glMaterialxv = 199,
+-    OP_glMatrixMode = 200,
+-    OP_glMultMatrixf = 201,
+-    OP_glMultMatrixx = 202,
+-    OP_glMultiTexCoord4f = 203,
+-    OP_glMultiTexCoord4x = 204,
+-    OP_glNormal3f = 205,
+-    OP_glNormal3x = 206,
+-    OP_glOrthof = 207,
+-    OP_glOrthox = 208,
+-    OP_glPointParameterf = 209,
+-    OP_glPointParameterfv = 210,
+-    OP_glPointParameterx = 211,
+-    OP_glPointParameterxv = 212,
+-    OP_glPointSize = 213,
+-    OP_glPointSizex = 214,
+-    OP_glPolygonOffsetx = 215,
+-    OP_glPopMatrix = 216,
+-    OP_glPushMatrix = 217,
+-    OP_glRotatef = 218,
+-    OP_glRotatex = 219,
+-    OP_glSampleCoveragex = 220,
+-    OP_glScalef = 221,
+-    OP_glScalex = 222,
+-    OP_glShadeModel = 223,
+-    OP_glTexEnvf = 224,
+-    OP_glTexEnvfv = 225,
+-    OP_glTexEnvi = 226,
+-    OP_glTexEnviv = 227,
+-    OP_glTexEnvx = 228,
+-    OP_glTexEnvxv = 229,
+-    OP_glTexParameterx = 230,
+-    OP_glTexParameterxv = 231,
+-    OP_glTranslatef = 232,
+-    OP_glTranslatex = 233,
+-    OP_glBindFramebufferOES = 234,
+-    OP_glBindRenderbufferOES = 235,
+-    OP_glBlendEquationOES = 236,
+-    OP_glBlendEquationSeparateOES = 237,
+-    OP_glBlendFuncSeparateOES = 238,
+-    OP_glCheckFramebufferStatusOES = 239,
+-    OP_glDeleteFramebuffersOES = 240,
+-    OP_glDeleteRenderbuffersOES = 241,
+-    OP_glDrawTexfOES = 242,
+-    OP_glDrawTexfvOES = 243,
+-    OP_glDrawTexiOES = 244,
+-    OP_glDrawTexivOES = 245,
+-    OP_glDrawTexxOES = 246,
+-    OP_glDrawTexxvOES = 247,
+-    OP_glFramebufferRenderbufferOES = 248,
+-    OP_glFramebufferTexture2DOES = 249,
+-    OP_glGenFramebuffersOES = 250,
+-    OP_glGenRenderbuffersOES = 251,
+-    OP_glGenerateMipmapOES = 252,
+-    OP_glGetFramebufferAttachmentParameterivOES = 253,
+-    OP_glGetRenderbufferParameterivOES = 254,
+-    OP_glIsFramebufferOES = 255,
+-    OP_glIsRenderbufferOES = 256,
+-    OP_glRenderbufferStorageOES = 257,
++    OP_EglGetOwners = 9,
++    OP_EglFreeOwner = 10,
++    OP_EglLoadImage = 11,
++    OP_glBindBuffer = 12,
++    OP_glDeleteBuffers = 13,
++    OP_glCompressedTexImage2D = 14,
++    OP_glCompressedTexSubImage2D = 15,
++    OP_glDisableVertexAttribArray = 16,
++    OP_glDrawArrays = 17,
++    OP_glDrawElements = 18,
++    OP_glEnableVertexAttribArray = 19,
++    OP_glGetBooleanv = 20,
++    OP_glGetFloatv = 21,
++    OP_glGetIntegerv = 22,
++    OP_glGetUniformfv = 23,
++    OP_glGetUniformiv = 24,
++    OP_glGetVertexAttribfv = 25,
++    OP_glGetVertexAttribiv = 26,
++    OP_glPixelStorei = 27,
++    OP_glReadPixels = 28,
++    OP_glShaderSource = 29,
++    OP_glTexImage2D = 30,
++    OP_glTexSubImage2D = 31,
++    OP_glVertexAttribPointer = 32,
++    OP_glFinish = 33,
++    OP_glClientActiveTexture = 34,
++    OP_glColorPointer = 35,
++    OP_glDisableClientState = 36,
++    OP_glEnableClientState = 37,
++    OP_glGetFixedv = 38,
++    OP_glGetPointerv = 39,
++    OP_glNormalPointer = 40,
++    OP_glPointSizePointerOES = 41,
++    OP_glTexCoordPointer = 42,
++    OP_glVertexPointer = 43,
++    OP_glActiveTexture = 44,
++    OP_glBindTexture = 45,
++    OP_glBlendFunc = 46,
++    OP_glBufferData = 47,
++    OP_glBufferSubData = 48,
++    OP_glClear = 49,
++    OP_glClearColor = 50,
++    OP_glClearDepthf = 51,
++    OP_glClearStencil = 52,
++    OP_glColorMask = 53,
++    OP_glCopyTexImage2D = 54,
++    OP_glCopyTexSubImage2D = 55,
++    OP_glCullFace = 56,
++    OP_glDeleteTextures = 57,
++    OP_glDepthFunc = 58,
++    OP_glDepthMask = 59,
++    OP_glDepthRangef = 60,
++    OP_glDisable = 61,
++    OP_glEnable = 62,
++    OP_glFlush = 63,
++    OP_glFrontFace = 64,
++    OP_glGenBuffers = 65,
++    OP_glGetBufferParameteriv = 66,
++    OP_glGetError = 67,
++    OP_glGetTexParameterfv = 68,
++    OP_glGetTexParameteriv = 69,
++    OP_glHint = 70,
++    OP_glIsBuffer = 71,
++    OP_glIsEnabled = 72,
++    OP_glIsTexture = 73,
++    OP_glLineWidth = 74,
++    OP_glPolygonOffset = 75,
++    OP_glSampleCoverage = 76,
++    OP_glScissor = 77,
++    OP_glStencilFunc = 78,
++    OP_glStencilMask = 79,
++    OP_glStencilOp = 80,
++    OP_glTexParameterf = 81,
++    OP_glTexParameterfv = 82,
++    OP_glTexParameteri = 83,
++    OP_glTexParameteriv = 84,
++    OP_glViewport = 85,
++    OP_glAttachShader = 86,
++    OP_glBindAttribLocation = 87,
++    OP_glBindRenderbuffer = 88,
++    OP_glBlendColor = 89,
++    OP_glBlendEquation = 90,
++    OP_glBlendEquationSeparate = 91,
++    OP_glBlendFuncSeparate = 92,
++    OP_glBindFramebuffer = 93,
++    OP_glCheckFramebufferStatus = 94,
++    OP_glCompileShader = 95,
++    OP_glCreateProgram = 96,
++    OP_glCreateShader = 97,
++    OP_glDeleteFramebuffers = 98,
++    OP_glDeleteProgram = 99,
++    OP_glDeleteRenderbuffers = 100,
++    OP_glDeleteShader = 101,
++    OP_glDetachShader = 102,
++    OP_glFramebufferRenderbuffer = 103,
++    OP_glFramebufferTexture2D = 104,
++    OP_glGenerateMipmap = 105,
++    OP_glGenFramebuffers = 106,
++    OP_glGenRenderbuffers = 107,
++    OP_glGetActiveAttrib = 108,
++    OP_glGetActiveUniform = 109,
++    OP_glGetAttachedShaders = 110,
++    OP_glGetAttribLocation = 111,
++    OP_glGetFramebufferAttachmentParameteriv = 112,
++    OP_glGetProgramiv = 113,
++    OP_glGetProgramInfoLog = 114,
++    OP_glGetRenderbufferParameteriv = 115,
++    OP_glGetShaderiv = 116,
++    OP_glGetShaderInfoLog = 117,
++    OP_glGetShaderPrecisionFormat = 118,
++    OP_glGetShaderSource = 119,
++    OP_glGetUniformLocation = 120,
++    OP_glIsFramebuffer = 121,
++    OP_glIsProgram = 122,
++    OP_glIsRenderbuffer = 123,
++    OP_glIsShader = 124,
++    OP_glLinkProgram = 125,
++    OP_glReleaseShaderCompiler = 126,
++    OP_glRenderbufferStorage = 127,
++    OP_glStencilFuncSeparate = 128,
++    OP_glStencilMaskSeparate = 129,
++    OP_glStencilOpSeparate = 130,
++    OP_glUniform1f = 131,
++    OP_glUniform2f = 132,
++    OP_glUniform3f = 133,
++    OP_glUniform4f = 134,
++    OP_glUniform1i = 135,
++    OP_glUniform2i = 136,
++    OP_glUniform3i = 137,
++    OP_glUniform4i = 138,
++    OP_glUniform1fv = 139,
++    OP_glUniform2fv = 140,
++    OP_glUniform3fv = 141,
++    OP_glUniform4fv = 142,
++    OP_glUniform1iv = 143,
++    OP_glUniform2iv = 144,
++    OP_glUniform3iv = 145,
++    OP_glUniform4iv = 146,
++    OP_glUniformMatrix2fv = 147,
++    OP_glUniformMatrix3fv = 148,
++    OP_glUniformMatrix4fv = 149,
++    OP_glUseProgram = 150,
++    OP_glValidateProgram = 151,
++    OP_glVertexAttrib1f = 152,
++    OP_glVertexAttrib2f = 153,
++    OP_glVertexAttrib3f = 154,
++    OP_glVertexAttrib4f = 155,
++    OP_glVertexAttrib1fv = 156,
++    OP_glVertexAttrib2fv = 157,
++    OP_glVertexAttrib3fv = 158,
++    OP_glVertexAttrib4fv = 159,
++    OP_glAlphaFunc = 160,
++    OP_glAlphaFuncx = 161,
++    OP_glClearColorx = 162,
++    OP_glClearDepthx = 163,
++    OP_glClipPlanef = 164,
++    OP_glClipPlanex = 165,
++    OP_glColor4f = 166,
++    OP_glColor4ub = 167,
++    OP_glColor4x = 168,
++    OP_glDepthRangex = 169,
++    OP_glFogf = 170,
++    OP_glFogfv = 171,
++    OP_glFogx = 172,
++    OP_glFogxv = 173,
++    OP_glFrustumf = 174,
++    OP_glFrustumx = 175,
++    OP_glGetClipPlanef = 176,
++    OP_glGetClipPlanex = 177,
++    OP_glGetLightfv = 178,
++    OP_glGetLightxv = 179,
++    OP_glGetMaterialfv = 180,
++    OP_glGetMaterialxv = 181,
++    OP_glGetTexEnvfv = 182,
++    OP_glGetTexEnviv = 183,
++    OP_glGetTexEnvxv = 184,
++    OP_glGetTexParameterxv = 185,
++    OP_glLightModelf = 186,
++    OP_glLightModelfv = 187,
++    OP_glLightModelx = 188,
++    OP_glLightModelxv = 189,
++    OP_glLightf = 190,
++    OP_glLightfv = 191,
++    OP_glLightx = 192,
++    OP_glLightxv = 193,
++    OP_glLineWidthx = 194,
++    OP_glLoadIdentity = 195,
++    OP_glLoadMatrixf = 196,
++    OP_glLoadMatrixx = 197,
++    OP_glLogicOp = 198,
++    OP_glMaterialf = 199,
++    OP_glMaterialfv = 200,
++    OP_glMaterialx = 201,
++    OP_glMaterialxv = 202,
++    OP_glMatrixMode = 203,
++    OP_glMultMatrixf = 204,
++    OP_glMultMatrixx = 205,
++    OP_glMultiTexCoord4f = 206,
++    OP_glMultiTexCoord4x = 207,
++    OP_glNormal3f = 208,
++    OP_glNormal3x = 209,
++    OP_glOrthof = 210,
++    OP_glOrthox = 211,
++    OP_glPointParameterf = 212,
++    OP_glPointParameterfv = 213,
++    OP_glPointParameterx = 214,
++    OP_glPointParameterxv = 215,
++    OP_glPointSize = 216,
++    OP_glPointSizex = 217,
++    OP_glPolygonOffsetx = 218,
++    OP_glPopMatrix = 219,
++    OP_glPushMatrix = 220,
++    OP_glRotatef = 221,
++    OP_glRotatex = 222,
++    OP_glSampleCoveragex = 223,
++    OP_glScalef = 224,
++    OP_glScalex = 225,
++    OP_glShadeModel = 226,
++    OP_glTexEnvf = 227,
++    OP_glTexEnvfv = 228,
++    OP_glTexEnvi = 229,
++    OP_glTexEnviv = 230,
++    OP_glTexEnvx = 231,
++    OP_glTexEnvxv = 232,
++    OP_glTexParameterx = 233,
++    OP_glTexParameterxv = 234,
++    OP_glTranslatef = 235,
++    OP_glTranslatex = 236,
++    OP_glBindFramebufferOES = 237,
++    OP_glBindRenderbufferOES = 238,
++    OP_glBlendEquationOES = 239,
++    OP_glBlendEquationSeparateOES = 240,
++    OP_glBlendFuncSeparateOES = 241,
++    OP_glCheckFramebufferStatusOES = 242,
++    OP_glDeleteFramebuffersOES = 243,
++    OP_glDeleteRenderbuffersOES = 244,
++    OP_glDrawTexfOES = 245,
++    OP_glDrawTexfvOES = 246,
++    OP_glDrawTexiOES = 247,
++    OP_glDrawTexivOES = 248,
++    OP_glDrawTexxOES = 249,
++    OP_glDrawTexxvOES = 250,
++    OP_glFramebufferRenderbufferOES = 251,
++    OP_glFramebufferTexture2DOES = 252,
++    OP_glGenFramebuffersOES = 253,
++    OP_glGenRenderbuffersOES = 254,
++    OP_glGenerateMipmapOES = 255,
++    OP_glGetFramebufferAttachmentParameterivOES = 256,
++    OP_glGetRenderbufferParameterivOES = 257,
++    OP_glIsFramebufferOES = 258,
++    OP_glIsRenderbufferOES = 259,
++    OP_glRenderbufferStorageOES = 260,
+ };
+ 
+ static const char *const gles_op_names[] = {
+@@ -269,6 +275,9 @@ static const char *const gles_op_names[] = {
+     [OP_EglMakeCurrent] = "EglMakeCurrent",
+     [OP_EglReadSurface] = "EglReadSurface",
+     [OP_EglBindTexImage] = "EglBindTexImage",
++    [OP_EglGetOwners] = "EglGetOwners",
++    [OP_EglFreeOwner] = "EglFreeOwner",
++    [OP_EglLoadImage] = "EglLoadImage",
+     [OP_glBindBuffer] = "glBindBuffer",
+     [OP_glDeleteBuffers] = "glDeleteBuffers",
+     [OP_glCompressedTexImage2D] = "glCompressedTexImage2D",
+@@ -521,13 +530,17 @@ static const char *const gles_op_names[] = {
+ };
+ 
+ static const char *const gles_op_args[] = {
+-    [OP_EglCreateContext] = "ii",
++    [OP_EglInit] = "i",
++    [OP_EglCreateContext] = "iii",
+     [OP_EglDestroyContext] = "i",
+-    [OP_EglCreateSurface] = "ii",
++    [OP_EglCreateSurface] = "iiii",
+     [OP_EglDestroySurface] = "i",
+     [OP_EglMakeCurrent] = "iii",
+     [OP_EglReadSurface] = "iiiiii",
+     [OP_EglBindTexImage] = "iiiiii",
++    [OP_EglGetOwners] = "pi",
++    [OP_EglFreeOwner] = "i",
++    [OP_EglLoadImage] = "iiiiiiii",
+     [OP_glBindBuffer] = "ii",
+     [OP_glDeleteBuffers] = "ip",
+     [OP_glCompressedTexImage2D] = "iiiiiiip",

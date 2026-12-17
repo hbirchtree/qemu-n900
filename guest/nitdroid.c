@@ -4,7 +4,8 @@
  * Does the work of the boot menu that starts it on a real phone: loads the
  * kernel modules listed in /modules, mounts Android's partition of the eMMC
  * and, within it, Maemo's file system, whose battery and power services
- * NITDroid uses.
+ * NITDroid uses. Our OpenGL ES (egl_android.c) takes the place of the driver
+ * for the real GPU.
  *
  * Kernel command line:
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
@@ -13,6 +14,8 @@
 #include "sys.h"
 
 #define MS_NOATIME 1024
+
+static char buffer[1024 * 1024];
 
 static void print(const char *s)
 {
@@ -65,7 +68,7 @@ static long read_file(const char *path, char *buf, long size)
 /* Lines of "file parameters" */
 static void load_modules(void)
 {
-    static char list[4096], module[1024 * 1024];
+    static char list[4096];
     long len = read_file("/modules", list, sizeof(list) - 1);
 
     for (char *p = list; p < list + len;) {
@@ -81,8 +84,8 @@ static void load_modules(void)
             p++;
         }
         *p++ = 0;
-        size = read_file(path, module, sizeof(module));
-        report(path, SYS(init_module, module, size, parameters, 0, 0));
+        size = read_file(path, buffer, sizeof(buffer));
+        report(path, SYS(init_module, buffer, size, parameters, 0, 0));
     }
 }
 
@@ -100,6 +103,33 @@ static void mount(const char *source, const char *dir, const char *type,
         sleep_ms(100);
     }
     report(source, err);
+}
+
+static void copy(const char *source, const char *dest)
+{
+    long len = read_file(source, buffer, sizeof(buffer));
+    long fd = SYS(open, dest, O_WRONLY | O_CREAT, 0644, 0, 0);
+
+    SYS(write, fd, buffer, len, 0, 0);
+    SYS(close, fd, 0, 0, 0, 0);
+}
+
+/*
+ * Cover Android's directory of OpenGL ES drivers. This goes through a tmpfs
+ * because files of the initramfs itself cannot be mounted elsewhere.
+ */
+static void cover_drivers(void)
+{
+    static const char dir[] = "/root/system/lib/egl";
+
+    SYS(mount, "tmpfs", "/stage", "tmpfs", 0, "mode=755");
+    copy("/egl/egl.cfg", "/stage/egl.cfg");
+    copy("/egl/libGLES_n900.so", "/stage/libGLES_n900.so");
+    /* Keep the software renderer, for when ours does not work */
+    copy("/egl/egl.cfg", "/stage/libGLES_android.so");
+    SYS(mount, "/root/system/lib/egl/libGLES_android.so",
+        "/stage/libGLES_android.so", 0, MS_BIND, 0);
+    report(dir, SYS(mount, "/stage", dir, 0, MS_MOVE, 0));
 }
 
 /*
@@ -147,6 +177,7 @@ __attribute__((used)) void start(long *sp)
     mount("/dev/mmcblk0p2", "/root", "ext3", "");
     mount("ubi0:rootfs", "/root/mnt/initfs", "ubifs",
           "bulk_read,no_chk_data_crc");
+    cover_drivers();
     SYS(chdir, "/root", 0, 0, 0, 0);
     SYS(mount, ".", "/", 0, MS_MOVE, 0);
     SYS(chroot, ".", 0, 0, 0, 0);

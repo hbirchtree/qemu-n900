@@ -16,19 +16,42 @@ enum { GPU_OK = 1, GPU_FAULT = 2 };
 
 typedef struct GpuCall {
     unsigned int op;
-    unsigned int status;        /* set by the host */
-    unsigned int ret;           /* result, or address that was not mapped */
+    /* From the host; before that, the number of addresses without memory */
+    unsigned int status;
+    /* Result, or address that was not mapped; before that, their list */
+    unsigned int ret;
     unsigned int ctx;           /* host context, zero for none */
     unsigned int arg[12];
 } GpuCall;
 
-/* Host context of the calling thread */
-extern __thread unsigned int gpu_context;
+typedef struct GpuThread {
+    unsigned int context;       /* on the host */
+    int version;                /* of OpenGL ES */
+    /* For libEGL */
+    int error;
+    struct Context *egl_context;
+    struct Surface *draw, *read;
+} GpuThread;
+
+#ifdef ANDROID
+/* Its linker has no thread-local variables */
+GpuThread *gpu_get_thread(void);
+#define gpu_thread (*gpu_get_thread())
+#else
+extern __thread GpuThread gpu_thread;
+#endif
 
 void gpu_call(GpuCall *call);
 
 /* Called by glFinish, set by libEGL */
 extern void (*gpu_finish_hook)(void);
+
+/* Protects lists that the threads of a process share */
+void gpu_lock(void);
+void gpu_unlock(void);
+
+int gpu_getpid(void);
+int gpu_process_exists(int pid);
 
 /* Make sure that the host can write to a buffer */
 static inline void gpu_prefault(void *p, size_t len)

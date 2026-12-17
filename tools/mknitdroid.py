@@ -7,6 +7,9 @@ initramfs and an eMMC image. Start them with
 
     CONFIG=config.android.example.yml ./run.sh
 
+If the eMMC image already exists, it stays as it is. Run this again after
+changes to guest/ to get a new initramfs.
+
 Needs fakeroot and dpkg-deb, and what tools/mkemmc.py needs.
 """
 import argparse
@@ -27,8 +30,9 @@ ARCHIVES = ["N12_UMay.tar.bz2", "N12_update_2.3.7.tar.bz2",
 
 # For the partition with Android, before the modules that NITDroid asks for
 STORAGE = ["mmc_core", "mmc_block", "omap_hsmmc", "ext3"]
-# Drivers of the GPU, which is not emulated
+# Drivers of the GPU, which is not emulated, and what we have instead
 NO_MODULES = ["pvrsrvkm", "omaplfb"]
+DRIVER = "libGLES_n900.so"
 
 
 def run(*cmd):
@@ -83,12 +87,16 @@ def module_list(directory):
 def make_initramfs(path, module_directory):
     with open(path, "wb") as out:
         cpio = Cpio(out)
-        for d in ("dev", "root", "sys", "lib"):
+        for d in ("dev", "root", "sys", "lib", "egl", "stage"):
             cpio.add(d, 0o40755)
         cpio.add("dev/console", 0o20600, rdev=(5, 1))
         cpio.add("dev/mmcblk0p2", 0o60600, rdev=(179, 2))
         with open(os.path.join(PROJECT, "guest", "nitdroid"), "rb") as f:
             cpio.add("init", 0o100755, f.read())
+        # Covers Android's directory, see nitdroid.c
+        cpio.add("egl/egl.cfg", 0o100644, b"0 0 android\n0 1 n900\n")
+        with open(os.path.join(PROJECT, "guest", DRIVER), "rb") as f:
+            cpio.add(f"egl/{DRIVER}", 0o100644, f.read())
         listing = ""
         for name, parameters in module_list(module_directory):
             with open(os.path.join(module_directory, name + ".ko"), "rb") as f:
@@ -96,6 +104,29 @@ def make_initramfs(path, module_directory):
             listing += f"/lib/{name}.ko {parameters}\n"
         cpio.add("modules", 0o100644, listing.encode())
         cpio.add("TRAILER!!!", 0)
+
+
+def make_emmc(path, tmp, archives, modules):
+    root = os.path.join(tmp, "root")
+    os.mkdir(root)
+    for archive in archives:
+        run("tar", "-xjf", archive, "-C", root, "--numeric-owner",
+            "--same-owner")
+
+    installed = os.path.join(root, "system/lib/modules",
+                             os.path.basename(modules))
+    shutil.rmtree(installed, ignore_errors=True)
+    shutil.copytree(modules, installed)
+    run("chown", "-R", "0:0", installed)
+
+    # Parts of the real GPU's driver; Android has its own gralloc
+    os.unlink(os.path.join(root, "system/lib/hw/gralloc.omap3.so"))
+    write(os.path.join(root, "system/bin/sgx/rc.pvr"),
+          "#!/system/bin/sh\nexit 0\n")
+
+    run(sys.executable, os.path.join(PROJECT, "tools", "mkemmc.py"),
+        "--home", root, path + ".part")
+    os.rename(path + ".part", path)
 
 
 def main():
@@ -108,41 +139,22 @@ def main():
     args = ap.parse_args()
 
     system, update, kernel = (find(args.archive, a) for a in ARCHIVES)
-    if os.path.exists(args.output):
-        sys.exit(f"{args.output} already exists; move it away first")
-    if os.geteuid():
+    emmc = os.path.join(args.output, "emmc.img")
+    if not os.path.exists(emmc) and os.geteuid():
         # Android's files belong to many users
         os.execvp("fakeroot", ["fakeroot", sys.executable, *sys.argv])
 
-    run("make", "-s", "-C", os.path.join(PROJECT, "guest"), "nitdroid")
-    os.makedirs(args.output)
+    run("make", "-s", "-C", os.path.join(PROJECT, "guest"), "nitdroid", DRIVER)
+    os.makedirs(args.output, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
-        root = os.path.join(tmp, "root")
         package = os.path.join(tmp, "kernel")
-        os.mkdir(root)
-        for archive in (system, update):
-            run("tar", "-xjf", archive, "-C", root, "--numeric-owner",
-                "--same-owner")
         run("dpkg-deb", "-x", kernel, package)
         shutil.copy(find(os.path.join(package, "boot", "multiboot"),
                          "vmlinuz*"), os.path.join(args.output, "vmlinuz"))
-
         modules = find(os.path.join(package, "and/system/lib/modules"), "*")
-        installed = os.path.join(root, "system/lib/modules",
-                                 os.path.basename(modules))
-        shutil.rmtree(installed, ignore_errors=True)
-        shutil.copytree(modules, installed)
-        run("chown", "-R", "0:0", installed)
         make_initramfs(os.path.join(args.output, "initramfs.cpio"), modules)
-
-        # Android's own OpenGL ES, which draws without the GPU
-        write(os.path.join(root, "system/lib/egl/egl.cfg"), "0 0 android\n")
-        os.unlink(os.path.join(root, "system/lib/hw/gralloc.omap3.so"))
-        write(os.path.join(root, "system/bin/sgx/rc.pvr"),
-              "#!/system/bin/sh\nexit 0\n")
-
-        run(sys.executable, os.path.join(PROJECT, "tools", "mkemmc.py"),
-            "--home", root, os.path.join(args.output, "emmc.img"))
+        if not os.path.exists(emmc):
+            make_emmc(emmc, tmp, [system, update], modules)
     print("Ready: CONFIG=config.android.example.yml ./run.sh")
 
 

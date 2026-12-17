@@ -8,8 +8,8 @@
 
 /*
  * Missing from the real list: GL_OES_matrix_palette and
- * GL_OES_extended_matrix_palette, GL_OES_query_matrix, GL_OES_EGL_image,
- * GL_IMG_texture_stream and GL_IMG_vertex_program.
+ * GL_OES_extended_matrix_palette, GL_OES_query_matrix, GL_OES_EGL_image (only
+ * Android has it), GL_IMG_texture_stream and GL_IMG_vertex_program.
  */
 #define GL_EXTENSIONS_STRING \
     "GL_OES_byte_coordinates GL_OES_fixed_point GL_OES_single_precision " \
@@ -22,9 +22,10 @@
     "GL_OES_stencil_wrap GL_OES_framebuffer_object GL_OES_rgb8_rgba8 " \
     "GL_OES_depth24 GL_OES_stencil8 GL_OES_compressed_ETC1_RGB8_texture " \
     "GL_OES_mapbuffer GL_EXT_multi_draw_arrays GL_IMG_read_format " \
-    "GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888"
+    "GL_IMG_texture_compression_pvrtc GL_IMG_texture_format_BGRA8888" \
+    GL_EGL_IMAGE
 
-const unsigned char *glGetString(unsigned int name)
+const unsigned char *gles1_get_string(unsigned int name)
 {
     switch (name) {
     case 0x1f00:

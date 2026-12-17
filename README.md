@@ -166,13 +166,15 @@ its archives in one directory: `N12_UMay.tar.bz2`, `N12_update_2.3.7.tar.bz2` an
 
 The first start takes about a minute. To go on without a Google account, scroll
 down to "Skip" on that screen. Maemo's flash image is needed too, but Maemo and
-its changes stay as they are. Android draws without the GPU, and there is no
-network.
+its changes stay as they are. There is no network.
 
 <img width="480" height="800" alt="nitdroid" src="https://github.com/user-attachments/assets/53a242d6-935a-43be-99dc-a211c77e6c81" />
 
 Android turns its screen off after a minute. F2, "Lock" on the web page, turns it
 on again; touching it does not. The time is in Android's display settings.
+
+After an update of this project, run `tools/mknitdroid.py` again. Android and
+what you have changed in it stay; only its boot files are made anew.
 
 ## Package sources
 
@@ -230,7 +232,9 @@ the other. Otherwise, programs see a test picture.
 **Graphics.** The SGX530 GPU is not emulated. Maemo's EGL and OpenGL ES
 libraries are replaced by ones that pass each call to the host's OpenGL ES
 driver. That renders off-screen and needs no display server. Both ends are
-generated from `guest/gles_api.py`.
+generated from `guest/gles_api.py`. For Android, the same code makes one library
+with EGL and both versions of OpenGL ES; `setprop debug.egl.hw 0`, then `stop`
+and `start` in a root shell switch to Android's software renderer.
 
 **Camera.** The image processor is not emulated either. A small library
 (`guest/devices.c`, `guest/camera.c`), loaded into every program, answers for
@@ -262,5 +266,5 @@ Commit there, then refresh the patches:
         -o ../patches/qemu v11.1.4
 
 After changes to `guest/gles_api.py`, `make -C guest` updates the generated file
-in `qemu/`. Both ends must match, so rebuild QEMU as well:
-`ninja -C qemu/build`.
+in `qemu/`. Both ends must match, so rebuild QEMU as well,
+`ninja -C qemu/build`, and run `tools/mknitdroid.py` for Android.

@@ -44,13 +44,13 @@ stubs/%:
 	@mkdir -p stubs
 	echo | $(CC) -shared -nostdlib -Wl,-soname,$* -o $@ -xc -
 
-libIMGegl.so: gpu.c gpu.h gpu_ops.h libc.h
+libIMGegl.so: gpu.c gpu.h gpu_ops.h libc.h sys.h
 	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $< -lgcc
 
 EGL_DEPS := stubs/libX11.so.6 stubs/libXfixes.so.3 stubs/libdl.so.2
-libEGL.so: egl.c libIMGegl.so $(EGL_DEPS) gpu.h gpu_ops.h libc.h
-	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $< -Wl,--no-as-needed \
-		libIMGegl.so $(EGL_DEPS) -lgcc
+libEGL.so: egl.c egl_x11.c libIMGegl.so $(EGL_DEPS) egl.h gpu.h gpu_ops.h libc.h
+	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ egl.c egl_x11.c \
+		-Wl,--no-as-needed libIMGegl.so $(EGL_DEPS) -lgcc
 
 GLES_DEPS := gles.c gles_stubs.c libIMGegl.so gles.h gpu.h gpu_ops.h libc.h
 libGLES_CM.so: gles1.c $(GLES_DEPS)
@@ -60,6 +60,16 @@ libGLES_CM.so: gles1.c $(GLES_DEPS)
 libGLESv2.so: gles2.c $(GLES_DEPS)
 	$(CC) $(CFLAGS) -DGLES=2 $(LIB) -Wl,-soname,$@ -o $@ gles2.c gles.c \
 		gles_stubs.c libIMGegl.so -lgcc
+
+# Everything in one for Android, with tools/mknitdroid.py
+ANDROID_SOURCES := gpu.c egl.c egl_android.c gles.c gles1.c gles2.c \
+                   gles_stubs.c
+ANDROID_DEPS := stubs/libc.so stubs/libdl.so stubs/liblog.so \
+                stubs/libhardware.so
+libGLES_n900.so: $(ANDROID_SOURCES) $(ANDROID_DEPS) egl.h gles.h gpu.h \
+                 gpu_ops.h libc.h sys.h
+	$(CC) $(CFLAGS) -DANDROID $(LIB) -Wl,-Bsymbolic -Wl,-soname,$@ -o $@ \
+		$(ANDROID_SOURCES) -Wl,--no-as-needed $(ANDROID_DEPS) -lgcc
 
 NOMODEM_DEPS := stubs/libdbus-1.so.3 stubs/libc.so.6
 nomodem: nomodem.c $(NOMODEM_DEPS) libc.h

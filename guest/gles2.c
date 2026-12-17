@@ -10,7 +10,7 @@
 #define GLSL_VERSION_STRING "OpenGL ES GLSL ES 1.00"
 /*
  * Missing from the real list: GL_IMG_shader_binary, GL_IMG_texture_stream2
- * and GL_OES_EGL_image.
+ * and, except on Android, GL_OES_EGL_image.
  */
 #define GL_EXTENSIONS_STRING \
     "GL_OES_rgb8_rgba8 GL_OES_depth24 GL_OES_vertex_half_float " \
@@ -19,9 +19,9 @@
     "GL_OES_compressed_ETC1_RGB8_texture " \
     "GL_IMG_texture_compression_pvrtc " \
     "GL_OES_required_internalformat GL_OES_mapbuffer " \
-    "GL_EXT_multi_draw_arrays GL_IMG_texture_npot"
+    "GL_EXT_multi_draw_arrays GL_IMG_texture_npot" GL_EGL_IMAGE
 
-const unsigned char *glGetString(unsigned int name)
+const unsigned char *gles2_get_string(unsigned int name)
 {
     switch (name) {
     case 0x1f00:

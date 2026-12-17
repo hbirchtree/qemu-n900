@@ -1,7 +1,7 @@
 /*
- * Replacement for the SGX driver's libGLES_CM.so and libGLESv2.so: functions
- * of both versions that need more than passing their parameters on. The
- * simple ones are in gles_stubs.c.
+ * Replacement for the SGX driver's libGLES_CM.so and libGLESv2.so, or of both
+ * in one for Android: functions of both versions that need more than passing
+ * their parameters on. The simple ones are in gles_stubs.c.
  */
 
 #include "gles.h"
@@ -18,7 +18,7 @@ static int sgx_limit(unsigned int pname, int *value)
     case 0x0d3a: /* MAX_VIEWPORT_DIMS */
         value[0] = value[1] = 2048;
         return 2;
-#if GLES == 1
+#if GLES != 2
     case 0x84e2: /* MAX_TEXTURE_UNITS */
         value[0] = 4;
         return 1;
@@ -81,6 +81,18 @@ void glGetBooleanv(unsigned int pname, unsigned char *out)
     CALL(glGetBooleanv, pname, P(out));
 }
 
+const unsigned char *glGetString(unsigned int name)
+{
+#if GLES == 1
+    return gles1_get_string(name);
+#elif GLES == 2
+    return gles2_get_string(name);
+#else
+    return gpu_thread.version == 2 ? gles2_get_string(name) :
+           gles1_get_string(name);
+#endif
+}
+
 unsigned char glIsTexture(unsigned int texture);
 
 /*
@@ -95,10 +107,25 @@ void glGenTextures(int n, unsigned int *textures)
 
     for (int i = 0; i < n; i++) {
         do {
-            last += 70001;
-        } while (!last || glIsTexture(last));
-        textures[i] = last;
+            textures[i] = __sync_add_and_fetch(&last, 70001);
+        } while (!textures[i] || glIsTexture(textures[i]));
     }
+}
+
+void glBindTexture(unsigned int target, unsigned int texture)
+{
+    CALL(glBindTexture, target, texture);
+#ifdef ANDROID
+    image_texture_bound(target, texture);
+#endif
+}
+
+void glDeleteTextures(int n, const unsigned int *textures)
+{
+#ifdef ANDROID
+    image_textures_deleted(n, textures);
+#endif
+    CALL(glDeleteTextures, n, P(textures));
 }
 
 void glFinish(void)
@@ -119,22 +146,40 @@ typedef struct Mapping {
 
 static Mapping *mappings;
 
+/* With the lock held */
 static Mapping **find_mapping(unsigned int buffer)
 {
     Mapping **m = &mappings;
 
-    while (*m && ((*m)->context != gpu_context || (*m)->buffer != buffer)) {
+    while (*m && ((*m)->context != gpu_thread.context ||
+                  (*m)->buffer != buffer)) {
         m = &(*m)->next;
     }
     return m;
 }
 
+static Mapping *get_mapping(unsigned int buffer)
+{
+    Mapping *m;
+
+    gpu_lock();
+    m = *find_mapping(buffer);
+    gpu_unlock();
+    return m;
+}
+
 static void drop_mapping(unsigned int buffer)
 {
-    Mapping **m = find_mapping(buffer), *old = *m;
+    Mapping **m, *old;
 
+    gpu_lock();
+    m = find_mapping(buffer);
+    old = *m;
     if (old) {
         *m = old->next;
+    }
+    gpu_unlock();
+    if (old) {
         free(old->data);
         free(old);
     }
@@ -172,7 +217,7 @@ void *glMapBufferOES(unsigned int target, unsigned int access)
     Mapping *m;
     int size = 0;
 
-    if (!buffer || *find_mapping(buffer)) {
+    if (!buffer || get_mapping(buffer)) {
         return NULL;
     }
     glGetBufferParameteriv(target, 0x8764 /* BUFFER_SIZE */, &size);
@@ -181,18 +226,20 @@ void *glMapBufferOES(unsigned int target, unsigned int access)
         free(m);
         return NULL;
     }
-    m->context = gpu_context;
+    m->context = gpu_thread.context;
     m->buffer = buffer;
     m->size = size;
+    gpu_lock();
     m->next = mappings;
     mappings = m;
+    gpu_unlock();
     return m->data;
 }
 
 unsigned char glUnmapBufferOES(unsigned int target)
 {
     unsigned int buffer = get_bound_buffer(target);
-    Mapping *m = *find_mapping(buffer);
+    Mapping *m = get_mapping(buffer);
 
     if (!m) {
         return 0;
@@ -205,7 +252,7 @@ unsigned char glUnmapBufferOES(unsigned int target)
 void glGetBufferPointervOES(unsigned int target, unsigned int pname,
                             void **params)
 {
-    Mapping *m = *find_mapping(get_bound_buffer(target));
+    Mapping *m = get_mapping(get_bound_buffer(target));
 
     *params = m ? m->data : NULL;
 }
