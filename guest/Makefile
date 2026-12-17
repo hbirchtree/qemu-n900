@@ -23,8 +23,8 @@ true: %: %.c
 	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
 
 # For tools/mknitdroid.py
-nitdroid: nitdroid.c sys.h
-	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
+nitdroid: nitdroid.c android_https.c sys.h
+	$(CC) $(CFLAGS) -static -nostdlib -o $@ nitdroid.c android_https.c -lgcc
 
 wpa_supplicant: wpa_supplicant.c sys.h
 	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc

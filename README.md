@@ -169,7 +169,8 @@ down to "Skip" on that screen. Maemo's flash image is needed too, but Maemo and
 its changes stay as they are.
 
 For the network, turn on Wi-Fi in Android's settings. It connects to "QEMU" by
-itself, also after the next start.
+itself, also after the next start. Today's HTTPS sites work in all programs that
+use Android's own certificates.
 
 <img width="480" height="800" alt="nitdroid" src="https://github.com/user-attachments/assets/53a242d6-935a-43be-99dc-a211c77e6c81" />
 
@@ -254,7 +255,8 @@ faster than 30 pictures of 848x480 per second. Recording video does not work.
 each HTTPS connection, which talks modern TLS to the server and checks its
 certificate. Its certificate authority is created on the first build and is
 different on every computer. Keep `https/ca.key` private. Only programs that
-follow Maemo's proxy setting use it.
+follow Maemo's proxy setting use it. Android has no such setting for Wi-Fi, so
+`guest/android_https.c` sends all connections to port 443 there.
 
 **Android's network.** Android 2.3 knows no Ethernet. `guest/android_net.c`, a
 driver for the same Ethernet chip that Maemo uses, and `guest/wpa_supplicant.c`

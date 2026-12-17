@@ -143,6 +143,8 @@ static void cover(void)
     bind("/stage/wpa_supplicant", "/root/system/bin/wpa_supplicant");
     copy("/cover/wifi", "/stage/wifi");
     bind("/stage/wifi", "/root/system/maemo/bin/wifi");
+    copy("/cover/cacerts.bks", "/stage/cacerts.bks");
+    bind("/stage/cacerts.bks", "/root/system/etc/security/cacerts.bks");
 }
 
 /*
@@ -200,6 +202,7 @@ __attribute__((used)) void start(long *sp)
             debug_shell(envp);
         }
     }
+    android_https();
     SYS(execve, argv[0], argv, envp, 0, 0);
     print("nitdroid: cannot run Android's /init\n");
     for (;;) {

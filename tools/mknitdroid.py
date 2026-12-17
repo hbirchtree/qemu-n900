@@ -14,9 +14,13 @@ Needs fakeroot and dpkg-deb, and what tools/mkemmc.py needs.
 """
 import argparse
 import glob
+import hashlib
+import hmac
 import os
 import re
 import shutil
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -30,6 +34,8 @@ ARCHIVES = ["N12_UMay.tar.bz2", "N12_update_2.3.7.tar.bz2",
 
 # For the partition with Android, before the modules that NITDroid asks for
 STORAGE = ["mmc_core", "mmc_block", "omap_hsmmc", "ext3"]
+# For the rules of iptables in guest/android_https.c
+FIREWALL = ["iptable_nat", "nf_conntrack_ipv4", "ipt_REDIRECT", "xt_tcpudp"]
 # Drivers of the GPU, which is not emulated
 NO_MODULES = ["pvrsrvkm", "omaplfb"]
 
@@ -85,10 +91,53 @@ def module_list(directory):
             name, _, parameters = line.split("#")[0].strip().partition(" ")
             if name and name not in NO_MODULES:
                 add(name, parameters.strip())
+    for name in FIREWALL:
+        add(name)
     return modules
 
 
-def make_initramfs(path, module_directory):
+def store_checksum(store, password="changeit"):
+    """
+    Checksum of a key store of Bouncy Castle without the one at its end. The
+    key for it is made from the password as in PKCS #12, appendix B.
+    """
+    version, salt_length = struct.unpack(">II", store[:8])
+    salt = store[8:8 + salt_length]
+    iterations = struct.unpack(">I", store[8 + salt_length:][:4])[0]
+    text = (password + "\0").encode("utf-16-be")
+
+    def fill(data):
+        size = -(-len(data) // 64) * 64
+        return (data * (size // len(data) + 1))[:size]
+
+    key = b"\3" * 64 + fill(salt) + fill(text)
+    for _ in range(iterations):
+        key = hashlib.sha1(key).digest()
+    if version == 1:
+        key = key[:2]           # a bug of that version
+    entries = store[12 + salt_length:]
+    return hmac.new(key, entries, hashlib.sha1).digest()
+
+
+def add_authority(store, certificate):
+    """
+    Add a certificate to a key store in the format of Bouncy Castle, which is
+    its version, salt, number of iterations, entries, a zero and a checksum.
+    """
+    name, kind = b"n900-emulator", b"X.509"
+    entry = (b"\1" + struct.pack(">H", len(name)) + name +
+             struct.pack(">QI", 0, 0) +         # date, length of a chain
+             struct.pack(">H", len(kind)) + kind +
+             struct.pack(">I", len(certificate)) + certificate)
+    salt_length = struct.unpack(">I", store[4:8])[0]
+    entries = 12 + salt_length
+    if store_checksum(store[:-20]) != store[-20:]:
+        sys.exit("cacerts.bks: the format or password is not as expected")
+    store = store[:entries] + entry + store[entries:-20]
+    return store + store_checksum(store)
+
+
+def make_initramfs(path, module_directory, authorities):
     with open(path, "wb") as out:
         cpio = Cpio(out)
         for d in ("dev", "root", "sys", "lib", "cover", "stage"):
@@ -100,6 +149,9 @@ def make_initramfs(path, module_directory):
         # In place of Android's, see nitdroid.c
         cpio.add("cover/egl.cfg", 0o100644, b"0 0 android\n0 1 n900\n")
         cpio.add("cover/wifi", 0o100755, WIFI_LOADER)
+        with open(os.path.join(PROJECT, "https", "ca.pem")) as f:
+            ca = ssl.PEM_cert_to_DER_cert(f.read())
+        cpio.add("cover/cacerts.bks", 0o100644, add_authority(authorities, ca))
         for name in COVER:
             with open(os.path.join(PROJECT, "guest", name), "rb") as f:
                 cpio.add(f"cover/{name}", 0o100755, f.read())
@@ -151,7 +203,7 @@ def main():
         os.execvp("fakeroot", ["fakeroot", sys.executable, *sys.argv])
 
     run("make", "-s", "-C", os.path.join(PROJECT, "guest"), "nitdroid",
-        *COVER)
+        *COVER, "../https/ca.pem")
     os.makedirs(args.output, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
         package = os.path.join(tmp, "kernel")
@@ -159,7 +211,11 @@ def main():
         shutil.copy(find(os.path.join(package, "boot", "multiboot"),
                          "vmlinuz*"), os.path.join(args.output, "vmlinuz"))
         modules = find(os.path.join(package, "and/system/lib/modules"), "*")
-        make_initramfs(os.path.join(args.output, "initramfs.cpio"), modules)
+        authorities = subprocess.run(
+            ["tar", "-xjOf", update, "system/etc/security/cacerts.bks"],
+            check=True, stdout=subprocess.PIPE).stdout
+        make_initramfs(os.path.join(args.output, "initramfs.cpio"), modules,
+                       authorities)
         if not os.path.exists(emmc):
             make_emmc(emmc, tmp, [system, update], modules)
     print("Ready: CONFIG=config.android.example.yml ./run.sh")

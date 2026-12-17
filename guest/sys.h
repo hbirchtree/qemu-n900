@@ -68,6 +68,9 @@ static inline void sleep_ms(long ms)
     SYS(nanosleep, ts, 0, 0, 0, 0);
 }
 
+/* android_https.c */
+void android_https(void);
+
 /* keyboard.c */
 void keyboard(void);
 
