@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 21:07:20 +0100
+Subject: [PATCH] hw/arm/sgx530: Find functions before a program's entry
+
+Nokia's compiler puts functions such as asin() there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/sgx530_usse.c | 55 +++++++++++++++++++++++++++++++++++++++-----
+ hw/arm/sgx530_usse.h |  1 +
+ 2 files changed, 50 insertions(+), 6 deletions(-)
+
+diff --git a/hw/arm/sgx530_usse.c b/hw/arm/sgx530_usse.c
+index e13750b..cfd84f4 100644
+--- a/hw/arm/sgx530_usse.c
++++ b/hw/arm/sgx530_usse.c
+@@ -1975,16 +1975,52 @@ void usse_start(UsseState *s)
+ 
+ #define MAX_INSNS 4096
+ 
++static bool is_branch(uint32_t hi)
++{
++    return hi >> 27 == 31 && !extract32(hi, 20, 3) && extract32(hi, 6, 3) == 1;
++}
++
++/* Puts those in front that calls need: functions may come before the entry */
++static void decode_before(UsseProgram *p, int count, bool colours,
++                          bool efo_f16,
++                          const uint32_t *(*fetch)(void *opaque, uint32_t addr),
++                          void *opaque)
++{
++    while (count > 0 && p->count + count <= MAX_INSNS &&
++           p->entry >= (p->first + count) * 8) {
++        UsseInsn *insns = g_new(UsseInsn, p->count + count);
++        int more = 0;
++
++        memcpy(insns + count, p->insns, p->count * sizeof(UsseInsn));
++        g_free(p->insns);
++        p->insns = insns;
++        p->first += count;
++        p->count += count;
++        p->phase2 += p->phase2 ? count : 0;
++        for (int i = 0; i < count; i++) {
++            const uint32_t *w = fetch(opaque, p->entry - (p->first - i) * 8);
++
++            decode(&insns[i], w[0], w[1], colours, efo_f16);
++            if (is_branch(w[1])) {
++                more = MAX(more, -(i + sextract32(w[0], 0, 12)));
++            }
++        }
++        count = more;
++    }
++}
++
+ void usse_decode(UsseProgram *p, uint32_t base, uint32_t entry,
+                  uint32_t phase2,
+                  const uint32_t *(*fetch)(void *opaque, uint32_t addr),
+                  void *opaque)
+ {
+     bool colours = true, efo_f16 = false;
+-    int size = 32, needed;
++    bool call_colours = true, call_f16 = false;
++    int size = 32, needed, before = 0;
+ 
+     p->base = base;
+     p->entry = entry;
++    p->first = 0;
+     p->phase2 = phase2 > entry ? (phase2 - entry) / 8 : 0;
+     p->insns = g_new(UsseInsn, size);
+     needed = p->phase2;                 /* at least up to here */
+@@ -2000,14 +2036,21 @@ void usse_decode(UsseProgram *p, uint32_t base, uint32_t entry,
+         if (w[1] >> 20 == 0xfd1) {                      /* setfc */
+             efo_f16 = w[0] & 1;
+             colours = w[0] >> 8 & 1;
+-        } else if (w[1] >> 27 == 31 && !extract32(w[1], 20, 3) &&
+-                   extract32(w[1], 6, 3) == 1) {        /* br */
+-            needed = MAX(needed, at + sextract32(w[0], 0, 12));
++        } else if (is_branch(w[1])) {
++            int target = at + sextract32(w[0], 0, 12);
++
++            needed = MAX(needed, target);
++            if (-target > before) {
++                before = -target;
++                call_colours = colours;
++                call_f16 = efo_f16;
++            }
+         }
+         if (p->insns[at].end && at >= needed) {
+             break;
+         }
+     }
++    decode_before(p, before, call_colours, call_f16, fetch, opaque);
+ }
+ 
+ #define FINISHED INT32_MAX
+@@ -2017,7 +2060,7 @@ void usse_run(UsseState *s, const UsseProgram *p)
+     int32_t where[N], link[N];
+     UsseLanes active, mask;
+     bool together = true;       /* all lanes at the same instruction */
+-    int pc = 0;
++    int pc = p->first;
+ 
+     s->active = NULL;
+     for (int steps = 0; steps < 200000; steps++) {
+@@ -2058,7 +2101,7 @@ void usse_run(UsseState *s, const UsseProgram *p)
+             }
+             target = kind == 1 ? pc + sextract32(in->lo, 0, 12) :
+                      kind == 0 ? ((int)(p->base + extract32(in->lo, 0, 12) * 8)
+-                                  - (int)p->entry) / 8 : 0;
++                                  - (int)p->entry) / 8 + p->first : 0;
+             FOR(i) {
+                 bool here = together || active[i];
+ 
+diff --git a/hw/arm/sgx530_usse.h b/hw/arm/sgx530_usse.h
+index af93358..f2c98af 100644
+--- a/hw/arm/sgx530_usse.h
++++ b/hw/arm/sgx530_usse.h
+@@ -40,6 +40,7 @@ typedef struct UsseInsn {
+ typedef struct UsseProgram {
+     uint32_t base;              /* where absolute branches count from */
+     uint32_t entry;
++    int first;                  /* instruction at the entry */
+     int phase2;                 /* instruction, or 0 */
+     int count;
+     UsseInsn *insns;            /* from g_malloc */

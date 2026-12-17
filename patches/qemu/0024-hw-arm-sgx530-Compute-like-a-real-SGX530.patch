@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 20:43:57 +0100
+Subject: [PATCH] hw/arm/sgx530: Compute like a real SGX530
+
+Tens of thousands of random instructions ran on the chip of a BeagleBone Black
+and here. Packing, blending and 16-bit floats now give the same bits. Others
+differ in the last places.
+
+- efo had made-up rules for signs, which broke atan() and asin()
+- blending rounds once, not each product
+- there are no fsqrt, fsin and fcos, and no swizzles in fmad16
+- ten-bit numbers have their scale and limits
+- one kind of NaN, and no denormal numbers
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/sgx530_usse.c | 235 +++++++++++++++++++++++--------------------
+ 1 file changed, 126 insertions(+), 109 deletions(-)
+
+diff --git a/hw/arm/sgx530_usse.c b/hw/arm/sgx530_usse.c
+index 61aa8cd..e13750b 100644
+--- a/hw/arm/sgx530_usse.c
++++ b/hw/arm/sgx530_usse.c
+@@ -88,8 +88,8 @@ static inline uint32_t to_half(uint32_t f, uint32_t nearest)
+     uint32_t small = as_bits(as_float(a) * 0x1p-112f);
+     uint32_t h = (small + nearest * (0xfff + (small >> 13 & 1))) >> 13;
+ 
+-    h = a >= 0x47800000 ? 0x7c00 | (a > 0x7f800000 ? 0x200 : 0) : h;
+-    return h | (f >> 16 & 0x8000);
++    h = a >= 0x47800000 ? 0x7c00 : h;
++    return a > 0x7f800000 ? 0x7fff : h | (f >> 16 & 0x8000);
+ }
+ 
+ float usse_from_half(uint32_t half)
+@@ -336,9 +336,18 @@ static void alu1(int op, const float *restrict a, float *restrict out)
+     case 1: LOOP(1.0f / sqrtf(a[i]));
+     case 2: LOOP(log2f(a[i]));
+     case 3: LOOP(exp2f(a[i]));
+-    case 4: LOOP(sqrtf(a[i]));
+-    case 5: LOOP(sinf(a[i] * 1.57079632679f));
+-    case 6: LOOP(cosf(a[i] * 1.57079632679f));
++    }
++}
++
++/* The chip has only one kind of NaN, and no denormal numbers */
++VECTOR
++static void tidy(float *restrict v)
++{
++    FOR(i) {
++        uint32_t bits = as_bits(v[i]), size = bits & 0x7fffffff;
++
++        bits = size > 0x7f800000 ? 0x7fffffff : bits;
++        v[i] = as_float(size < 0x00800000 ? bits & 0x80000000 : bits);
+     }
+ }
+ 
+@@ -354,13 +363,14 @@ static void do_float(UsseState *s, const UsseInsn *in, const uint32_t *m)
+         fetch_float(s, in, 1, n, b);
+         fetch_float(s, in, 2, n, c);
+         alu3(op, a, b, c, out);
++        tidy(out);
+         store(s, in, n, (uint32_t *)out, m);
+     }
+ }
+ 
+ static void do_scalar(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ {
+-    int op = extract32(in->hi, 9, 2) | extract32(in->hi, 16, 1) << 2;
++    int op = extract32(in->hi, 9, 2);
+     int chan = extract32(in->hi, 3, 2);
+     bool f16 = extract32(in->hi, 7, 1), c10 = extract32(in->hi, 8, 1);
+     bool same = extract32(in->hi, 2, 1);        /* format for the result */
+@@ -387,6 +397,7 @@ static void do_scalar(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             fetch_float(s, in, 1, n, a);
+         }
+         alu1(op, a, out);
++        tidy(out);
+         if (f16 && same) {
+             FOR(i) {
+                 bits[i] = to_half(bits[i], 1) << (chan & 1) * 16;
+@@ -465,9 +476,6 @@ static void do_derivative(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ 
+ static void do_fmad16(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ {
+-    static const uint8_t lanes[4][2] = { { 0, 1 }, { 0, 0 }, { 1, 1 }, };
+-    /* The SGX545 has one for the third source where the repeat flag is here */
+-    int swizzle[3] = { extract32(in->hi, 9, 2), 0, 0 };
+     Floats f[3][2];
+     UsseLanes tmp, out;
+ 
+@@ -478,18 +486,10 @@ static void do_fmad16(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             uint32_t xor = in->neg >> k & 1 ? 0x80000000 : 0;
+ 
+             for (int l = 0; l < 2; l++) {
+-                int shift = lanes[swizzle[k]][l] * 16;
+-
+-                if (swizzle[k] == 3) {
+-                    FOR(i) {
+-                        f[k][l][i] = from_half(to_half((v[i] & and) ^ xor, 1));
+-                    }
+-                } else {
+-                    FOR(i) {
+-                        uint32_t t = as_bits(from_half(v[i] >> shift & 0xffff));
++                FOR(i) {
++                    uint32_t t = as_bits(from_half(v[i] >> l * 16 & 0xffff));
+ 
+-                        f[k][l][i] = as_float((t & and) ^ xor);
+-                    }
++                    f[k][l][i] = as_float((t & and) ^ xor);
+                 }
+             }
+         }
+@@ -506,9 +506,7 @@ static void do_fmad16(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ static void do_efo(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ {
+     uint32_t hi = in->hi;
+-    /* Signs of what goes into the additions */
+-    float l0 = extract32(hi, 5, 1) ? -1 : 1, r0 = extract32(hi, 3, 1) ? -1 : 1;
+-    float l1 = extract32(hi, 22, 1) ? -1 : 1, r1 = extract32(hi, 4, 1) ? -1 : 1;
++    float l1 = extract32(hi, 22, 1) ? -1 : 1;   /* for the second addition */
+     Floats src[3], m0, m1, a0, a1, old[2];
+     const uint32_t *d;
+ 
+@@ -529,20 +527,20 @@ static void do_efo(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             }
+             switch (extract32(hi, 16, 2)) {
+             case 0:
+-                a0[i] = l0 * m0[i] + r0 * m1[i];
+-                a1[i] = l1 * i1 + r1 * i0;
++                a0[i] = m0[i] + m1[i];
++                a1[i] = l1 * i1 + i0;
+                 break;
+             case 1:
+-                a0[i] = l0 * m0[i] + r0 * s2;
+-                a1[i] = l1 * i1 + r1 * i0;
++                a0[i] = m0[i] + s2;
++                a1[i] = l1 * i1 + i0;
+                 break;
+             case 2:
+-                a0[i] = l0 * m0[i] + r0 * i0;
+-                a1[i] = l1 * i1 + r1 * m1[i];
++                a0[i] = m0[i] + i0;
++                a1[i] = l1 * i1 + m1[i];
+                 break;
+             case 3:
+-                a0[i] = l0 * s1 + r0 * s0;
+-                a1[i] = l1 * r0 * s0 + r1 * s2;
++                a0[i] = s1 + s0;
++                a1[i] = l1 * s2 + s0;
+                 break;
+             }
+         }
+@@ -652,8 +650,8 @@ static void do_mov(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ enum { F_U8, F_S8, F_O8, F_U16, F_S16, F_F16, F_F32, F_C10 };
+ 
+ static const float format_scale[8] = { 255, 127, 127, 65535, 32767, 1, 1, 255 };
+-static const float format_min[8] = { 0, -128, -128, 0, -32768, 0, 0, -512 };
+-static const float format_max[8] = { 255, 127, 127, 65535, 32767, 0, 0, 511 };
++static const float format_min[8] = { 0, -127, -127, 0, -32767, 0, 0, -510 };
++static const float format_max[8] = { 255, 127, 127, 65535, 32767, 0, 0, 510 };
+ 
+ VECTOR
+ static void unpack(const uint32_t *restrict v, int format, int lane,
+@@ -662,17 +660,19 @@ static void unpack(const uint32_t *restrict v, int format, int lane,
+     int shift = lane * 8;
+ 
+     switch (format) {
+-    case F_U8: LOOP((v[i] >> shift & 0xff) * scale);
+-    case F_S8: LOOP((int8_t)(v[i] >> shift) * scale);
+-    case F_O8: LOOP(((int)(v[i] >> shift & 0xff) - 128) * scale);
+-    case F_U16: LOOP((v[i] >> (lane & 2) * 8 & 0xffff) * scale);
+-    case F_S16: LOOP((int16_t)(v[i] >> (lane & 2) * 8) * scale);
++    case F_U8: LOOP((v[i] >> shift & 0xff) / scale);
++    case F_S8: LOOP((int8_t)(v[i] >> shift) / scale);
++    case F_O8: LOOP(((int)(v[i] >> shift & 0xff) - 128) / scale);
++    case F_U16: LOOP((v[i] >> (lane & 2) * 8 & 0xffff) / scale);
++    case F_S16: LOOP((int16_t)(v[i] >> (lane & 2) * 8) / scale);
+     case F_F16: LOOP(from_half(v[i] >> (lane & 2) * 8 & 0xffff));
+     case F_F32: LOOP(as_float(v[i]));
+     case F_C10:
+         shift = 22 - MIN(lane, 2) * 10;
+         FOR(i) {
+-            out[i] = ((int32_t)(v[i] << shift) >> 22) * scale;
++            int32_t k = (int32_t)(v[i] << shift) >> 22;
++
++            out[i] = (scale == 1 ? k : MAX(k, -510)) / scale;
+         }
+         break;
+     }
+@@ -698,14 +698,14 @@ static void do_pack(UsseState *s, const UsseInsn *in, const uint32_t *m)
+     int lane[2] = { extract32(in->lo, 16, 2), extract32(in->lo, 14, 2) };
+     int parts = extract32(in->hi, 2, 4);
+     bool scale = extract32(in->lo, 18, 1);
+-    int round = extract32(in->lo, 19, 2);
+     bool from_float = from == F_F16 || from == F_F32;
+     bool to_float = to == F_F16 || to == F_F32;
+ 
+     EACH(n) {
+-        float in_scale = scale && !from_float && to_float ?
+-                         1 / format_scale[from] : 1;
+-        float out_scale = scale && from_float && !to_float ?
++        /* With ten bits there is always a scale, as they are for colours */
++        float in_scale = (scale || from == F_C10) && !from_float && to_float ?
++                         format_scale[from] : 1;
++        float out_scale = (scale || to == F_C10) && from_float && !to_float ?
+                           format_scale[to] : 1;
+         uint32_t written = 0;
+         UsseLanes tmp, out = { 0 }, alpha = { 0 };
+@@ -717,30 +717,27 @@ static void do_pack(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             const uint32_t *v = fetch_slot(s, in, 1 + k, n, tmp);
+             const uint32_t *a;
+ 
+-            if (from == F_C10 && lane[k] == 3 &&
+-                (a = alpha_of(s, o, o->num)) != NULL) {
+-                unpack(a, F_C10, 0, in_scale, f[k]);
++            if (from == F_C10 && lane[k] == 3) {
++                /* Only internal registers have a fourth channel */
++                a = alpha_of(s, o, o->num);
++                if (a) {
++                    unpack(a, F_C10, 0, in_scale, f[k]);
++                } else {
++                    memset(f[k], 0, sizeof(f[k]));
++                }
+             } else {
+                 unpack(v, from, lane[k], in_scale, f[k]);
+             }
+-            if (scale && from_float && to_float) {
+-                FOR(i) {
+-                    f[k][i] = round == 0 ? rintf(f[k][i]) :
+-                              round == 1 ? floorf(f[k][i]) :
+-                              round == 2 ? ceilf(f[k][i]) : truncf(f[k][i]);
+-                }
+-            }
+         }
+-        if (from == F_C10 && to == F_C10 && scale && parts == 15) {
++        if (from == F_C10 && to == F_C10 && scale && parts == 15 &&
++            in->d.bank == USSE_I) {
+             /* Three channels of one register and the first of another */
+             for (int c = 0; c < 3; c++) {
+                 unpack(fetch_slot(s, in, 1, n, tmp), F_C10, c, 1, f[0]);
+                 pack_int(f[0], 1, -512, 511, 0x3ff, c * 10, out);
+             }
+             pack_int(f[1], 1, -512, 511, 0x3ff, 0, alpha);
+-            if (in->d.bank == USSE_I) {
+-                put(s->i_alpha[in->d.num & 3], alpha, m);
+-            }
++            put(s->i_alpha[in->d.num & 3], alpha, m);
+             put_bits(destination(s, in, n), out, 0x3fffffff, m);
+             continue;
+         }
+@@ -757,10 +754,16 @@ static void do_pack(UsseState *s, const UsseInsn *in, const uint32_t *m)
+                     uint32_t *v = (uint32_t *)f[next++ & 1];
+ 
+                     FOR(i) {
+-                        out[i] |= to_half(v[i], 0) << h * 16;
++                        uint32_t half = to_half(v[i], !from_float);
++
++                        /* Too large ones stop at the largest */
++                        half -= (half & 0x7fff) == 0x7c00 &&
++                                (v[i] & 0x7fffffff) < 0x7f800000;
++                        out[i] |= half << h * 16;
+                     }
+                 } else {
+-                    pack_int(f[next++ & 1], out_scale, format_min[to],
++                    pack_int(f[next++ & 1], out_scale,
++                             format_min[to] - (to == F_S16 && !scale),
+                              format_max[to], 0xffff, h * 16, out);
+                 }
+                 written |= 0xffffu << h * 16;
+@@ -776,19 +779,18 @@ static void do_pack(UsseState *s, const UsseInsn *in, const uint32_t *m)
+                          c == 3 ? alpha : out);
+                 written |= c == 3 ? 0 : 0x3ffu << c * 10;
+             }
+-            if (parts & 8) {
+-                if (in->d.bank == USSE_I) {
+-                    put(s->i_alpha[in->d.num & 3], alpha, m);
+-                } else if (!written) {
+-                    put_bits(destination(s, in, n), alpha, 0x3ff, m);
+-                }
++            if (parts & 8 && in->d.bank == USSE_I) {
++                put(s->i_alpha[in->d.num & 3], alpha, m);
+             }
+             break;
+         default:
+             for (int c = 0; c < 4; c++) {
+                 if (parts >> c & 1) {
+-                    pack_int(f[next++ & 1], out_scale, format_min[to],
+-                             format_max[to], 0xff, c * 8, out);
++                    /* From ten bits it takes the lower ones */
++                    pack_int(f[next++ & 1], out_scale,
++                             from == F_C10 ? format_min[from] : format_min[to],
++                             from == F_C10 ? format_max[from] : format_max[to],
++                             0xff, c * 8, out);
+                     written |= 0xffu << c * 8;
+                 }
+             }
+@@ -1063,14 +1065,17 @@ static void store_colour(UsseState *s, const UsseInsn *in, int n,
+     }
+ }
+ 
+-static inline int32_t times(int32_t a, int32_t b)
++/* To the nearest. Sums are rounded once, not each product. */
++static inline int32_t divide_255(int32_t v)
+ {
+-    int32_t v = a * b + 128;
+-
+-    return (v + (v >> 8)) >> 8;
++    v += 128;
++    return (v + (v >> 8) + (v >> 16)) >> 8;
+ }
+ 
+-enum { K_ZERO, K_S0, K_S1, K_S2, K_S0A, K_S1A, K_S2A, K_SAT };
++enum {
++    K_ZERO, K_S0, K_S1, K_S2, K_S0A, K_S1A, K_S2A, K_SAT,
++    K_S2X2, K_S2AX2,            /* twice as much */
++};
+ 
+ /* One channel of a factor */
+ VECTOR
+@@ -1088,12 +1093,19 @@ static void factor(const Colour *restrict src, int select, bool complement,
+         break;
+     case K_SAT:
+         FOR(i) {
+-            int32_t a = src[1][3][i], b = 255 - src[2][3][i];
++            int32_t a = src[1][3][i], b = src[2][3][i];
+ 
++            a = complement ? 255 - a : a;
++            b = complement ? b : 255 - b;
+             out[i] = a < b ? a : b;
+         }
+-        v = out;
+-        break;
++        return;
++    case K_S2X2: case K_S2AX2:
++        v = src[2][select == K_S2AX2 ? 3 : c];
++        FOR(i) {
++            out[i] = 2 * (complement ? 255 - v[i] : v[i]);
++        }
++        return;
+     }
+     if (!v) {
+         FOR(i) {
+@@ -1114,8 +1126,8 @@ static void combine(const int32_t *restrict a, const int32_t *restrict fa,
+                     int op, int32_t *restrict out)
+ {
+     switch (op) {
+-    case 0: LOOP(times(a[i], fa[i]) + times(b[i], fb[i]));
+-    case 1: LOOP(times(a[i], fa[i]) - times(b[i], fb[i]));
++    case 0: LOOP(divide_255(a[i] * fa[i] + b[i] * fb[i]));
++    case 1: LOOP(divide_255(a[i] * fa[i] - b[i] * fb[i]));
+     /* These do not use the factors */
+     case 2: LOOP(a[i] < b[i] ? a[i] : b[i]);
+     case 3: LOOP(a[i] > b[i] ? a[i] : b[i]);
+@@ -1133,9 +1145,10 @@ static void blend_over(const uint32_t *restrict a, const uint32_t *restrict b,
+         uint32_t v = 0;
+ 
+         for (int c = 0; c < 32; c += 8) {
+-            uint32_t x = (a[i] >> c & 0xff) * fa + 128;
+-            uint32_t y = (b[i] >> c & 0xff) * inverse + 128;
+-            uint32_t t = ((x + (x >> 8)) >> 8) + ((y + (y >> 8)) >> 8);
++            uint32_t t = (a[i] >> c & 0xff) * fa +
++                         (b[i] >> c & 0xff) * inverse + 128;
++
++            t = (t + (t >> 8) + (t >> 16)) >> 8;
+ 
+             v |= (t > 255 ? 255 : t) << c;
+         }
+@@ -1145,10 +1158,14 @@ static void blend_over(const uint32_t *restrict a, const uint32_t *restrict b,
+ 
+ static void do_sop2(UsseState *s, const UsseInsn *in, const uint32_t *m)
+ {
+-    static const uint8_t colour[8] = {
+-        K_ZERO, K_S1, K_S2, K_S1A, K_S2A, K_SAT, K_ZERO, K_ZERO
++    /* For the two sources. The last ones differ. */
++    static const uint8_t colour[2][8] = {
++        { K_ZERO, K_S1, K_S2, K_S1A, K_S2A, K_SAT, K_S2X2, K_S1 },
++        { K_ZERO, K_S1, K_S2, K_S1A, K_S2A, K_SAT, K_ZERO, K_S1A },
++    };
++    static const uint8_t alpha[2][4] = {
++        { K_ZERO, K_S1A, K_S2A, K_S2AX2 }, { K_ZERO, K_S1A, K_S2A, K_ZERO },
+     };
+-    static const uint8_t alpha[4] = { K_ZERO, K_S1A, K_S2A, K_ZERO };
+     uint32_t hi = in->hi, lo = in->lo;
+     bool plain = !in->s[1].c10 && !in->s[2].c10 && !in->d.c10 &&
+                  !extract32(lo, 14, 7) && in->count == 1;
+@@ -1156,7 +1173,9 @@ static void do_sop2(UsseState *s, const UsseInsn *in, const uint32_t *m)
+     for (int n = 0; n < in->count; n++) {
+         Colour src[3], out;
+         UsseLanes t1, t2, result;
+-        UsseLanes fa, fb;
++        UsseLanes fa, fb, inverse;
++        const int32_t *first;
++        int op;
+ 
+         if (plain && extract32(hi, 3, 3) == 3 && extract32(hi, 15, 1) &&
+             extract32(hi, 9, 2) == 1 && extract32(hi, 2, 1)) {
+@@ -1174,18 +1193,6 @@ static void do_sop2(UsseState *s, const UsseInsn *in, const uint32_t *m)
+         }
+         fetch_colour(s, in, 1, n, src[1]);
+         fetch_colour(s, in, 2, n, src[2]);
+-        if (extract32(lo, 20, 1)) {
+-            for (int c = 0; c < 3; c++) {
+-                FOR(i) {
+-                    src[1][c][i] = 255 - src[1][c][i];
+-                }
+-            }
+-        }
+-        if (extract32(lo, 15, 1)) {
+-            FOR(i) {
+-                src[1][3][i] = 255 - src[1][3][i];
+-            }
+-        }
+         /* For the sum of two signed colours: the second one minus a half */
+         for (int c = 0; c < 4; c++) {
+             if (c < 3 ? extract32(hi, 3, 3) == 6 && extract32(hi, 15, 1) :
+@@ -1197,18 +1204,26 @@ static void do_sop2(UsseState *s, const UsseInsn *in, const uint32_t *m)
+         }
+         for (int c = 0; c < 4; c++) {
+             if (c < 3) {
+-                factor(src, colour[extract32(hi, 6, 3)],
++                factor(src, colour[0][extract32(hi, 6, 3)],
+                        extract32(hi, 24, 1), c, (int32_t *)fa);
+-                factor(src, colour[extract32(hi, 3, 3)],
++                factor(src, colour[1][extract32(hi, 3, 3)],
+                        extract32(hi, 15, 1), c, (int32_t *)fb);
+             } else {
+-                factor(src, alpha[extract32(hi, 20, 2)],
++                factor(src, alpha[0][extract32(hi, 20, 2)],
+                        extract32(hi, 11, 1), c, (int32_t *)fa);
+-                factor(src, alpha[extract32(hi, 9, 2)],
++                factor(src, alpha[1][extract32(hi, 9, 2)],
+                        extract32(hi, 2, 1), c, (int32_t *)fb);
+             }
+-            combine(src[1][c], (int32_t *)fa, src[2][c], (int32_t *)fb,
+-                    c < 3 ? extract32(lo, 18, 2) : extract32(lo, 16, 2),
++            op = c < 3 ? extract32(lo, 18, 2) : extract32(lo, 16, 2);
++            first = src[1][c];
++            /* The inverse is only for products, not for their factors */
++            if (extract32(lo, c < 3 ? 20 : 15, 1) && op < 2) {
++                FOR(i) {
++                    inverse[i] = 255 - first[i];
++                }
++                first = (int32_t *)inverse;
++            }
++            combine(first, (int32_t *)fa, src[2][c], (int32_t *)fb, op,
+                     out[c]);
+         }
+         if (extract32(lo, 14, 1)) {
+@@ -1274,7 +1289,7 @@ static void do_sop3(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             FOR(i) {
+                 int32_t t = src[0][extract32(hi, 11, 1) ? 3 : c][i];
+ 
+-                out[c][i] = times(fa[i], 255 - t) + times(fb[i], t);
++                out[c][i] = divide_255(fa[i] * (255 - t) + fb[i] * t);
+             }
+             continue;
+         }
+@@ -1295,7 +1310,7 @@ static void do_sop3(UsseState *s, const UsseInsn *in, const uint32_t *m)
+         FOR(i) {
+             int32_t t = src[0][3][i];
+ 
+-            out[3][i] = times(fa[i], 255 - t) + times(fb[i], t);
++            out[3][i] = divide_255(fa[i] * (255 - t) + fb[i] * t);
+         }
+     } else {
+         if (lerp) {
+@@ -1346,7 +1361,7 @@ static void do_fpma(UsseState *s, const UsseInsn *in, const uint32_t *m)
+             FOR(i) {
+                 int32_t p = extract32(hi, 3, 1) ? -a[i] : a[i];
+ 
+-                out[j][i] = p + (colours ? times(b[i], c[i]) : b[i] * c[i]);
++                out[j][i] = p + (colours ? divide_255(b[i] * c[i]) : b[i] * c[i]);
+             }
+         }
+         store_colour(s, in, n, out, 15, m);
+@@ -1656,16 +1671,18 @@ static void decode(UsseInsn *in, uint32_t lo, uint32_t hi, bool colours,
+         break;
+     case 7:
+         in->count = extract32(hi, 12, 2) + 1;
+-        in->pred = (const uint8_t[]) { 0, 1, 2, 5 }[extract32(hi, 24, 2)];
++        in->abs = extract32(hi, 8, 1) | extract32(hi, 6, 1) << 1 |
++                  extract32(hi, 4, 1) << 2;
++        in->neg = extract32(hi, 7, 1) | extract32(hi, 5, 1) << 1 |
++                  extract32(hi, 3, 1) << 2;
+         in->end = false;
+         f16 = efo_f16;
+         in->d = decode_dest(lo, hi, false, f16, false);
+-        in->s[0] = decode_first(extract32(hi, 2, 1) |
+-                                extract32(hi, 6, 1) << 1,
++        in->s[0] = decode_first(extract32(hi, 2, 1),
+                                 extract32(lo, 14, 7), f16, false);
+         in->s[1] = decode_source(extract32(lo, 30, 2), 0,
+                                  extract32(lo, 7, 7), f16, false);
+-        in->s[2] = decode_source(extract32(lo, 28, 2), extract32(hi, 7, 1),
++        in->s[2] = decode_source(extract32(lo, 28, 2), 0,
+                                  extract32(lo, 0, 7), f16, false);
+         return;
+     case 9: case 15: {

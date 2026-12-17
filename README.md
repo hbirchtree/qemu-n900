@@ -277,6 +277,9 @@ settings:
   This also works for NITDroid, where Wi-Fi then has to be told once to use
   "QEMU", and with the driver of current Linux versions.
 
+[docs/sgx530.md](docs/sgx530.md) compares the emulated GPU with a real one, and
+has two traps of Nokia's driver for those who port programs to the N900.
+
 The GPU would not have been possible without the documentation in
 [powervr_sgx](https://github.com/The1TrueJoe/powervr_sgx) by Joseph Telaak (MIT
 license), which is about the closely related SGX545. No code is from there.
