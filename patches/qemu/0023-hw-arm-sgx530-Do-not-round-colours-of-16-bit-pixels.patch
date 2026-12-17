@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 19:11:12 +0100
+Subject: [PATCH] hw/arm/sgx530: Do not round colours of 16-bit pixels
+
+The chip drops the low bits. Maemo's driver fills them with ones for exact
+colours, so black became a dark grey, and the display did not find the key
+colour that shows video.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/sgx530_render.c | 23 +++++++++++++----------
+ 1 file changed, 13 insertions(+), 10 deletions(-)
+
+diff --git a/hw/arm/sgx530_render.c b/hw/arm/sgx530_render.c
+index abf49ce..fab244b 100644
+--- a/hw/arm/sgx530_render.c
++++ b/hw/arm/sgx530_render.c
+@@ -2098,10 +2098,13 @@ static void draw_in_tile(Worker *w, const Primitive *p, int tx, int ty)
+     }
+ }
+ 
+-/* From eight bits to "max" as the highest value */
+-static inline uint32_t narrow(uint32_t v, uint32_t max)
++/*
++ * The highest bits of eight. The chip does not round: drivers fill the missing
++ * bits with ones when they want to have an exact colour.
++ */
++static inline uint32_t narrow(uint32_t v, int bits)
+ {
+-    return ((v & 0xff) * max + 127) / 255;
++    return (v & 0xff) >> (8 - bits);
+ }
+ 
+ /* Results go to memory in one of a few formats */
+@@ -2127,17 +2130,17 @@ static void store_tile(Worker *w, int tx, int ty)
+                                  (v & 0xff) << 16;
+                 break;
+             case 3:
+-                *(uint16_t *)p = narrow(v >> 16, 31) << 11 |
+-                                 narrow(v >> 8, 63) << 5 | narrow(v, 31);
++                *(uint16_t *)p = narrow(v >> 16, 5) << 11 |
++                                 narrow(v >> 8, 6) << 5 | narrow(v, 5);
+                 break;
+             case 4:
+-                *(uint16_t *)p = (v >> 31) << 15 | narrow(v >> 16, 31) << 10 |
+-                                 narrow(v >> 8, 31) << 5 | narrow(v, 31);
++                *(uint16_t *)p = (v >> 31) << 15 | narrow(v >> 16, 5) << 10 |
++                                 narrow(v >> 8, 5) << 5 | narrow(v, 5);
+                 break;
+             case 5:
+-                *(uint16_t *)p = narrow(v >> 24, 15) << 12 |
+-                                 narrow(v >> 16, 15) << 8 |
+-                                 narrow(v >> 8, 15) << 4 | narrow(v, 15);
++                *(uint16_t *)p = narrow(v >> 24, 4) << 12 |
++                                 narrow(v >> 16, 4) << 8 |
++                                 narrow(v >> 8, 4) << 4 | narrow(v, 4);
+                 break;
+             case 7:
+                 *(uint16_t *)p = (v >> 24) << 8 | (v >> 16 & 0xff);
