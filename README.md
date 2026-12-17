@@ -166,7 +166,10 @@ its archives in one directory: `N12_UMay.tar.bz2`, `N12_update_2.3.7.tar.bz2` an
 
 The first start takes about a minute. To go on without a Google account, scroll
 down to "Skip" on that screen. Maemo's flash image is needed too, but Maemo and
-its changes stay as they are. There is no network.
+its changes stay as they are.
+
+For the network, turn on Wi-Fi in Android's settings. It connects to "QEMU" by
+itself, also after the next start.
 
 <img width="480" height="800" alt="nitdroid" src="https://github.com/user-attachments/assets/53a242d6-935a-43be-99dc-a211c77e6c81" />
 
@@ -252,6 +255,11 @@ each HTTPS connection, which talks modern TLS to the server and checks its
 certificate. Its certificate authority is created on the first build and is
 different on every computer. Keep `https/ca.key` private. Only programs that
 follow Maemo's proxy setting use it.
+
+**Android's network.** Android 2.3 knows no Ethernet. `guest/android_net.c`, a
+driver for the same Ethernet chip that Maemo uses, and `guest/wpa_supplicant.c`
+take the places of the Wi-Fi driver and `wpa_supplicant` and report a wireless
+network.
 
 **Not emulated:** modem (reported as "no SIM card"), Wi-Fi, Bluetooth and
 recording video.

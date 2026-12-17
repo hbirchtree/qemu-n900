@@ -17,7 +17,10 @@ enum {
     SYS_chmod = 15, SYS_getpid = 20, SYS_mount = 21, SYS_access = 33,
     SYS_kill = 37, SYS_rename = 38,
     SYS_mkdir = 39, SYS_statfs = 99, SYS_wait4 = 114, SYS_init_module = 128,
-    SYS_socket = 281, SYS_connect = 283, SYS_dup2 = 63, SYS_setsid = 66, SYS_chroot = 61,
+    SYS_socket = 281, SYS_bind = 282, SYS_connect = 283, SYS_listen = 284,
+    SYS_accept = 285, SYS_sendto = 290, SYS_recvfrom = 292,
+    SYS_setsockopt = 294, SYS_getsockopt = 295, SYS_poll = 168,
+    SYS_rt_sigaction = 174, SYS_dup2 = 63, SYS_setsid = 66, SYS_chroot = 61,
     SYS_ioctl = 54, SYS_nanosleep = 162, SYS_rt_sigprocmask = 175,
     SYS_getdents64 = 217,
     SYS_inotify_init = 316, SYS_inotify_add_watch = 317, SYS_openat = 322,
@@ -34,6 +37,23 @@ static long syscall5(long n, long a, long b, long c, long d, long e)
 
     asm volatile("svc #0" : "+r"(r0)
                  : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4)
+                 : "memory", "cc");
+    return r0;
+}
+
+static inline long syscall6(long n, long a, long b, long c, long d, long e,
+                            long f)
+{
+    register long r7 asm("r7") = n;
+    register long r0 asm("r0") = a;
+    register long r1 asm("r1") = b;
+    register long r2 asm("r2") = c;
+    register long r3 asm("r3") = d;
+    register long r4 asm("r4") = e;
+    register long r5 asm("r5") = f;
+
+    asm volatile("svc #0" : "+r"(r0)
+                 : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5)
                  : "memory", "cc");
     return r0;
 }

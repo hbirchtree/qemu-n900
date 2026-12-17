@@ -26,6 +26,15 @@ true: %: %.c
 nitdroid: nitdroid.c sys.h
 	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
 
+wpa_supplicant: wpa_supplicant.c sys.h
+	$(CC) $(CFLAGS) -static -nostdlib -o $@ $< -lgcc
+
+# For its kernel, which knows only a few relocations
+android_net.ko: android_net.c
+	$(CC) $(filter-out -mfpu=% -mfloat-abi=%,$(CFLAGS)) -mgeneral-regs-only \
+		-mfloat-abi=soft -mword-relocations -fno-pic \
+		-fno-strict-aliasing -c -o $@ $<
+
 libpvr2d.so: pvr2d.c libc.h
 	$(CC) $(CFLAGS) $(LIB) -Wl,-soname,$@ -o $@ $< -lgcc
 
@@ -97,6 +106,7 @@ initramfs.cpio: init true nomodem keyboard-layout https-ca-job ../https/ca.pem g
 	$(PYTHON) mkinitramfs.py $@
 
 clean:
-	rm -rf init true nomodem nitdroid *.so initramfs.cpio gpu_ops.h gles_stubs.c stubs
+	rm -rf init true nomodem nitdroid wpa_supplicant *.ko \
+		*.so initramfs.cpio gpu_ops.h gles_stubs.c stubs
 
 .PHONY: all clean FORCE

@@ -5,7 +5,7 @@
  * kernel modules listed in /modules, mounts Android's partition of the eMMC
  * and, within it, Maemo's file system, whose battery and power services
  * NITDroid uses. Our OpenGL ES (egl_android.c) takes the place of the driver
- * for the real GPU.
+ * for the real GPU, and the network (android_net.c) that of Wi-Fi.
  *
  * Kernel command line:
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
@@ -108,28 +108,41 @@ static void mount(const char *source, const char *dir, const char *type,
 static void copy(const char *source, const char *dest)
 {
     long len = read_file(source, buffer, sizeof(buffer));
-    long fd = SYS(open, dest, O_WRONLY | O_CREAT, 0644, 0, 0);
+    long fd = SYS(open, dest, O_WRONLY | O_CREAT, 0755, 0, 0);
 
     SYS(write, fd, buffer, len, 0, 0);
     SYS(close, fd, 0, 0, 0, 0);
 }
 
-/*
- * Cover Android's directory of OpenGL ES drivers. This goes through a tmpfs
- * because files of the initramfs itself cannot be mounted elsewhere.
- */
-static void cover_drivers(void)
+static void bind(const char *source, const char *dest)
 {
-    static const char dir[] = "/root/system/lib/egl";
+    report(dest, SYS(mount, source, dest, 0, MS_BIND, 0));
+}
 
+/*
+ * Cover files and directories of Android. This goes through a tmpfs because
+ * files of the initramfs itself cannot be mounted elsewhere.
+ */
+static void cover(void)
+{
     SYS(mount, "tmpfs", "/stage", "tmpfs", 0, "mode=755");
-    copy("/egl/egl.cfg", "/stage/egl.cfg");
-    copy("/egl/libGLES_n900.so", "/stage/libGLES_n900.so");
-    /* Keep the software renderer, for when ours does not work */
-    copy("/egl/egl.cfg", "/stage/libGLES_android.so");
-    SYS(mount, "/root/system/lib/egl/libGLES_android.so",
-        "/stage/libGLES_android.so", 0, MS_BIND, 0);
-    report(dir, SYS(mount, "/stage", dir, 0, MS_MOVE, 0));
+
+    /* Our OpenGL ES, and the software renderer for when it does not work */
+    SYS(mkdir, "/stage/egl", 0755, 0, 0, 0);
+    copy("/cover/egl.cfg", "/stage/egl/egl.cfg");
+    copy("/cover/libGLES_n900.so", "/stage/egl/libGLES_n900.so");
+    copy("/root/system/lib/egl/libGLES_android.so",
+         "/stage/egl/libGLES_android.so");
+    bind("/stage/egl", "/root/system/lib/egl");
+
+    /* The network, as if it were wireless; Android loads the driver */
+    copy("/cover/android_net.ko", "/stage/android_net.ko");
+    bind("/stage/android_net.ko",
+         "/root/system/lib/modules/2.6.28.NIT.07/wl12xx.ko");
+    copy("/cover/wpa_supplicant", "/stage/wpa_supplicant");
+    bind("/stage/wpa_supplicant", "/root/system/bin/wpa_supplicant");
+    copy("/cover/wifi", "/stage/wifi");
+    bind("/stage/wifi", "/root/system/maemo/bin/wifi");
 }
 
 /*
@@ -177,7 +190,7 @@ __attribute__((used)) void start(long *sp)
     mount("/dev/mmcblk0p2", "/root", "ext3", "");
     mount("ubi0:rootfs", "/root/mnt/initfs", "ubifs",
           "bulk_read,no_chk_data_crc");
-    cover_drivers();
+    cover();
     SYS(chdir, "/root", 0, 0, 0, 0);
     SYS(mount, ".", "/", 0, MS_MOVE, 0);
     SYS(chroot, ".", 0, 0, 0, 0);

@@ -16,6 +16,8 @@
 /guest/true
 /guest/nomodem
 /guest/nitdroid
+/guest/wpa_supplicant
+/guest/*.ko
 /guest/stubs/
 /guest/*.so
 /guest/initramfs.cpio

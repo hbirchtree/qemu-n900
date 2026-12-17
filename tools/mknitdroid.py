@@ -30,9 +30,13 @@ ARCHIVES = ["N12_UMay.tar.bz2", "N12_update_2.3.7.tar.bz2",
 
 # For the partition with Android, before the modules that NITDroid asks for
 STORAGE = ["mmc_core", "mmc_block", "omap_hsmmc", "ext3"]
-# Drivers of the GPU, which is not emulated, and what we have instead
+# Drivers of the GPU, which is not emulated
 NO_MODULES = ["pvrsrvkm", "omaplfb"]
-DRIVER = "libGLES_n900.so"
+
+# Our own, from guest/
+COVER = ["libGLES_n900.so", "android_net.ko", "wpa_supplicant"]
+# Runs when Wi-Fi is turned on; the real one prepares the chip
+WIFI_LOADER = b"#!/system/bin/sh\nsetprop wlan.driver.status ok\n"
 
 
 def run(*cmd):
@@ -87,16 +91,18 @@ def module_list(directory):
 def make_initramfs(path, module_directory):
     with open(path, "wb") as out:
         cpio = Cpio(out)
-        for d in ("dev", "root", "sys", "lib", "egl", "stage"):
+        for d in ("dev", "root", "sys", "lib", "cover", "stage"):
             cpio.add(d, 0o40755)
         cpio.add("dev/console", 0o20600, rdev=(5, 1))
         cpio.add("dev/mmcblk0p2", 0o60600, rdev=(179, 2))
         with open(os.path.join(PROJECT, "guest", "nitdroid"), "rb") as f:
             cpio.add("init", 0o100755, f.read())
-        # Covers Android's directory, see nitdroid.c
-        cpio.add("egl/egl.cfg", 0o100644, b"0 0 android\n0 1 n900\n")
-        with open(os.path.join(PROJECT, "guest", DRIVER), "rb") as f:
-            cpio.add(f"egl/{DRIVER}", 0o100644, f.read())
+        # In place of Android's, see nitdroid.c
+        cpio.add("cover/egl.cfg", 0o100644, b"0 0 android\n0 1 n900\n")
+        cpio.add("cover/wifi", 0o100755, WIFI_LOADER)
+        for name in COVER:
+            with open(os.path.join(PROJECT, "guest", name), "rb") as f:
+                cpio.add(f"cover/{name}", 0o100755, f.read())
         listing = ""
         for name, parameters in module_list(module_directory):
             with open(os.path.join(module_directory, name + ".ko"), "rb") as f:
@@ -144,7 +150,8 @@ def main():
         # Android's files belong to many users
         os.execvp("fakeroot", ["fakeroot", sys.executable, *sys.argv])
 
-    run("make", "-s", "-C", os.path.join(PROJECT, "guest"), "nitdroid", DRIVER)
+    run("make", "-s", "-C", os.path.join(PROJECT, "guest"), "nitdroid",
+        *COVER)
     os.makedirs(args.output, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.output) as tmp:
         package = os.path.join(tmp, "kernel")
