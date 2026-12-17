@@ -36,8 +36,6 @@ ARCHIVES = ["N12_UMay.tar.bz2", "N12_update_2.3.7.tar.bz2",
 STORAGE = ["mmc_core", "mmc_block", "omap_hsmmc", "ext3"]
 # For the rules of iptables in guest/android_https.c
 FIREWALL = ["iptable_nat", "nf_conntrack_ipv4", "ipt_REDIRECT", "xt_tcpudp"]
-# Drivers of the GPU, which is not emulated
-NO_MODULES = ["pvrsrvkm", "omaplfb"]
 
 # Our own, from guest/
 COVER = ["libGLES_n900.so", "android_net.ko", "wpa_supplicant"]
@@ -47,11 +45,6 @@ WIFI_LOADER = b"#!/system/bin/sh\nsetprop wlan.driver.status ok\n"
 
 def run(*cmd):
     subprocess.run(cmd, check=True)
-
-
-def write(path, text):
-    with open(path, "w", encoding="utf-8") as f:
-        f.write(text)
 
 
 def find(directory, pattern):
@@ -89,7 +82,7 @@ def module_list(directory):
     with open(os.path.join(directory, "modules.boot")) as f:
         for line in f:
             name, _, parameters = line.split("#")[0].strip().partition(" ")
-            if name and name not in NO_MODULES:
+            if name:
                 add(name, parameters.strip())
     for name in FIREWALL:
         add(name)
@@ -148,6 +141,7 @@ def make_initramfs(path, module_directory, authorities):
             cpio.add("init", 0o100755, f.read())
         # In place of Android's, see nitdroid.c
         cpio.add("cover/egl.cfg", 0o100644, b"0 0 android\n0 1 n900\n")
+        cpio.add("cover/rc.pvr", 0o100755, b"#!/system/bin/sh\nexit 0\n")
         cpio.add("cover/wifi", 0o100755, WIFI_LOADER)
         with open(os.path.join(PROJECT, "https", "ca.pem")) as f:
             ca = ssl.PEM_cert_to_DER_cert(f.read())
@@ -176,11 +170,6 @@ def make_emmc(path, tmp, archives, modules):
     shutil.rmtree(installed, ignore_errors=True)
     shutil.copytree(modules, installed)
     run("chown", "-R", "0:0", installed)
-
-    # Parts of the real GPU's driver; Android has its own gralloc
-    os.unlink(os.path.join(root, "system/lib/hw/gralloc.omap3.so"))
-    write(os.path.join(root, "system/bin/sgx/rc.pvr"),
-          "#!/system/bin/sh\nexit 0\n")
 
     run(sys.executable, os.path.join(PROJECT, "tools", "mkemmc.py"),
         "--home", root, path + ".part")

@@ -135,12 +135,21 @@ if [ -n "$share$ssh" ]; then
     exit 1
 fi
 
+# Without the chips, Nokia's drivers would leave the screen black
+for chip in ${REAL_GPU:+sgx530} ${REAL_WIFI:+wl1251}; do
+    if ! qemu/build/qemu-system-arm -trace help | grep -q "^${chip}_"; then
+        echo "qemu/ is older than this and has no $chip. Apply the new patches" \
+            "in patches/qemu and build it again." >&2
+        exit 1
+    fi
+done
+
 if [ -n "$config_initrd" ]; then
-    command_line=${REAL_WIFI:+ N900_REAL_WIFI=1}    # for NITDroid
+    command_line=                       # NITDroid understands the last two
 else
     command_line=" ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option"
-    command_line="$command_line${REAL_GPU:+ N900_REAL_GPU=1}${REAL_WIFI:+ N900_REAL_WIFI=1}"
 fi
+command_line="$command_line${REAL_GPU:+ N900_REAL_GPU=1}${REAL_WIFI:+ N900_REAL_WIFI=1}"
 command_line="console=ttyS2,115200n8$command_line$vmalloc"
 
 exec qemu/build/qemu-system-arm -M n900 -m "$config_memory" \

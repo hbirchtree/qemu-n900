@@ -9,8 +9,8 @@
  *
  * Kernel command line:
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
- *   N900_REAL_WIFI=1
- *                  leave Android's own Wi-Fi driver alone
+ *   N900_REAL_GPU=1 N900_REAL_WIFI=1
+ *                  use Android's own drivers for these
  */
 
 #include "sys.h"
@@ -68,7 +68,7 @@ static long read_file(const char *path, char *buf, long size)
 }
 
 /* Lines of "file parameters" */
-static void load_modules(void)
+static void load_modules(int real_gpu)
 {
     static char list[4096];
     long len = read_file("/modules", list, sizeof(list) - 1);
@@ -86,6 +86,10 @@ static void load_modules(void)
             p++;
         }
         *p++ = 0;
+        if (!real_gpu && (is(path, "/lib/pvrsrvkm.ko") ||
+                          is(path, "/lib/omaplfb.ko"))) {
+            continue;
+        }
         size = read_file(path, buffer, sizeof(buffer));
         report(path, SYS(init_module, buffer, size, parameters, 0, 0));
     }
@@ -125,17 +129,27 @@ static void bind(const char *source, const char *dest)
  * Cover files and directories of Android. This goes through a tmpfs because
  * files of the initramfs itself cannot be mounted elsewhere.
  */
-static void cover(int real_wifi)
+static void cover(int real_gpu, int real_wifi)
 {
     SYS(mount, "tmpfs", "/stage", "tmpfs", 0, "mode=755");
 
-    /* Our OpenGL ES, and the software renderer for when it does not work */
-    SYS(mkdir, "/stage/egl", 0755, 0, 0, 0);
-    copy("/cover/egl.cfg", "/stage/egl/egl.cfg");
-    copy("/cover/libGLES_n900.so", "/stage/egl/libGLES_n900.so");
-    copy("/root/system/lib/egl/libGLES_android.so",
-         "/stage/egl/libGLES_android.so");
-    bind("/stage/egl", "/root/system/lib/egl");
+    /*
+     * Our OpenGL ES, and the software renderer for when it does not work. The
+     * GPU's driver has its own gralloc and a script that starts it.
+     */
+    if (!real_gpu) {
+        SYS(mkdir, "/stage/egl", 0755, 0, 0, 0);
+        copy("/cover/egl.cfg", "/stage/egl/egl.cfg");
+        copy("/cover/libGLES_n900.so", "/stage/egl/libGLES_n900.so");
+        copy("/root/system/lib/egl/libGLES_android.so",
+             "/stage/egl/libGLES_android.so");
+        bind("/stage/egl", "/root/system/lib/egl");
+        copy("/root/system/lib/hw/gralloc.default.so", "/stage/gralloc.so");
+        bind("/stage/gralloc.so",
+             "/root/system/lib/hw/gralloc.omap3.so.1.1.15.2766");
+        copy("/cover/rc.pvr", "/stage/rc.pvr");
+        bind("/stage/rc.pvr", "/root/system/bin/sgx/rc.pvr");
+    }
 
     /* The network, as if it were wireless; Android loads the driver */
     if (!real_wifi) {
@@ -190,17 +204,18 @@ __attribute__((used)) void start(long *sp)
 {
     static char *const argv[] = { "/init", 0 };
     char **envp = (char **)sp + 1 + sp[0] + 1;
-    int real_wifi = 0;
+    int real_gpu = 0, real_wifi = 0;
 
     for (char **e = envp; *e; e++) {
+        real_gpu |= is(*e, "N900_REAL_GPU=1");
         real_wifi |= is(*e, "N900_REAL_WIFI=1");
     }
-    load_modules();
+    load_modules(real_gpu);
     stay_awake();
     mount("/dev/mmcblk0p2", "/root", "ext3", "");
     mount("ubi0:rootfs", "/root/mnt/initfs", "ubifs",
           "bulk_read,no_chk_data_crc");
-    cover(real_wifi);
+    cover(real_gpu, real_wifi);
     SYS(chdir, "/root", 0, 0, 0, 0);
     SYS(mount, ".", "/", 0, MS_MOVE, 0);
     SYS(chroot, ".", 0, 0, 0, 0);

@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 18:05:02 +0100
+Subject: [PATCH] hw/block/onenand: Do not read the drive when a snapshot is
+ loaded
+
+The reset before that reads the BootRAM's contents. The drive does not answer
+at that point, so loadvm never ended. The snapshot has the BootRAM anyway.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/block/onenand.c | 24 ++++++++++++++----------
+ 1 file changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/hw/block/onenand.c b/hw/block/onenand.c
+index 73e534a..0e69208 100644
+--- a/hw/block/onenand.c
++++ b/hw/block/onenand.c
+@@ -196,7 +196,7 @@ static const VMStateDescription vmstate_onenand = {
+ };
+ 
+ /* Hot reset (Reset OneNAND command) or warm reset (RP pin low) */
+-static void onenand_reset(OneNANDState *s, int cold)
++static void onenand_reset(OneNANDState *s, bool cold, bool load_boot)
+ {
+     memset(&s->addr, 0, sizeof(s->addr));
+     s->command = 0;
+@@ -220,7 +220,8 @@ static void onenand_reset(OneNANDState *s, int cold)
+     if (cold) {
+         /* Lock the whole flash */
+         memset(s->blockwp, ONEN_LOCK_LOCKED, s->blocks);
+-
++    }
++    if (load_boot) {
+         if (s->blk_cur && blk_pread(s->blk_cur, 0, 8 << BDRV_SECTOR_BITS,
+                                     s->boot[0], 0) < 0) {
+             error_report("onenand: loading the BootRAM failed");
+@@ -228,11 +229,13 @@ static void onenand_reset(OneNANDState *s, int cold)
+     }
+ }
+ 
+-static void onenand_system_reset(DeviceState *dev)
++static void onenand_reset_hold(Object *obj, ResetType type)
+ {
+-    OneNANDState *s = ONE_NAND(dev);
+-
+-    onenand_reset(s, 1);
++    /*
++     * A snapshot has the BootRAM, and while one is loaded, reads of the drive
++     * would wait forever.
++     */
++    onenand_reset(ONE_NAND(obj), true, type != RESET_TYPE_SNAPSHOT_LOAD);
+ }
+ 
+ static inline int onenand_load_main(OneNANDState *s, int sec, int secn,
+@@ -573,10 +576,10 @@ static void onenand_command(OneNANDState *s)
+         break;
+ 
+     case 0xf0:  /* Reset NAND Flash core */
+-        onenand_reset(s, 0);
++        onenand_reset(s, false, false);
+         break;
+     case 0xf3:  /* Reset OneNAND */
+-        onenand_reset(s, 0);
++        onenand_reset(s, false, false);
+         break;
+ 
+     case 0x65:  /* OTP Access */
+@@ -689,7 +692,7 @@ static void onenand_write(void *opaque, hwaddr addr,
+ 
+         switch (value) {
+         case 0x00f0:  /* Reset OneNAND */
+-            onenand_reset(s, 0);
++            onenand_reset(s, false, false);
+             break;
+ 
+         case 0x00e0:  /* Load Data into Buffer */
+@@ -828,9 +831,10 @@ static const Property onenand_properties[] = {
+ static void onenand_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
+ 
+     dc->realize = onenand_realize;
+-    device_class_set_legacy_reset(dc, onenand_system_reset);
++    rc->phases.hold = onenand_reset_hold;
+     device_class_set_props(dc, onenand_properties);
+     dc->vmsd = &vmstate_onenand;
+ }

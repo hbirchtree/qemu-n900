@@ -3,16 +3,20 @@ From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
 Date: Thu, 17 Dec 2026 13:31:31 +0100
 Subject: [PATCH] hw/arm: Add the OMAP3's PowerVR SGX530 GPU
 
-Nokia's driver for the N900, its firmware loader and its OpenGL ES
-libraries run unmodified on it. The firmware itself is not executed. The
-device reads the command queues that the firmware would, and draws on the
-host's processor:
+The original drivers of systems for the Nokia N900, with their firmware
+loaders and OpenGL ES libraries, run unmodified on it. The firmware itself is
+not executed. The device reads the command queues that the firmware would,
+and draws on the host's processor:
 
 - sgx530.c has the registers, the queues and the MMU's page tables, and a
   thread that takes the commands
 - sgx530_usse.c runs shader programs, for 64 pixels or vertices at a time
 - sgx530_render.c has the rest: programs that fetch data for shaders,
   clipping, rasterization, textures, depth, stencil, and output formats
+
+The data structures differ between versions of the driver. These are known:
+1.3.13 (Maemo 5), 1.5.15 (NITDroid, Android 2.3) and 1.17 (Maemo Leste and
+other current Linux distributions).
 
 Depth and stencil values do not survive the end of a render.
 
@@ -21,14 +25,14 @@ Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
 ---
  hw/arm/meson.build     |    4 +-
  hw/arm/omap3.c         |    5 +-
- hw/arm/sgx530.c        |  685 +++++++++++
- hw/arm/sgx530_render.c | 2501 ++++++++++++++++++++++++++++++++++++++++
- hw/arm/sgx530_render.h |   55 +
- hw/arm/sgx530_usse.c   | 2110 +++++++++++++++++++++++++++++++++
+ hw/arm/sgx530.c        | 1194 +++++++++++++++++++
+ hw/arm/sgx530_render.c | 2579 ++++++++++++++++++++++++++++++++++++++++
+ hw/arm/sgx530_render.h |   56 +
+ hw/arm/sgx530_usse.c   | 2110 ++++++++++++++++++++++++++++++++
  hw/arm/sgx530_usse.h   |   96 ++
- hw/arm/trace-events    |    5 +
+ hw/arm/trace-events    |    6 +
  include/hw/arm/omap3.h |    2 +
- 9 files changed, 5460 insertions(+), 3 deletions(-)
+ 9 files changed, 6049 insertions(+), 3 deletions(-)
  create mode 100644 hw/arm/sgx530.c
  create mode 100644 hw/arm/sgx530_render.c
  create mode 100644 hw/arm/sgx530_render.h
@@ -80,10 +84,10 @@ index a541cd8..a35cd81 100644
      sysbus_connect_irq(SYS_BUS_DEVICE(musb), 0, qdev_get_gpio_in(s->intc, 92));
 diff --git a/hw/arm/sgx530.c b/hw/arm/sgx530.c
 new file mode 100644
-index 0000000..9ff5873
+index 0000000..7e9eaed
 --- /dev/null
 +++ b/hw/arm/sgx530.c
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,1194 @@
 +/*
 + * Imagination PowerVR SGX530 graphics processor, as in the TI OMAP3430
 + *
@@ -114,6 +118,7 @@ index 0000000..9ff5873
 +#include "qemu/rcu.h"
 +#include "qemu/thread.h"
 +#include "qemu/timer.h"
++#include "qemu/units.h"
 +#include "sgx530_render.h"
 +#include "system/address-spaces.h"
 +#include "system/memory.h"
@@ -130,6 +135,61 @@ index 0000000..9ff5873
 +    R_EVENT_KICKER = 0xac4, R_EVENT_KICK = 0xac8,
 +    R_BIF_DIR_LIST_BASE0 = 0xc84,
 +};
++
++/* What the firmware would do for a command in the kernel's queue */
++typedef enum SgxCommand {
++    SGX_RASTER, SGX_TRANSFER, SGX_POWER, SGX_CLEANUP, SGX_INFO, SGX_COMMANDS,
++} SgxCommand;
++
++/* Offsets of words in a 3D command. The first one is its size in bytes. */
++typedef struct SgxLayout {
++    uint16_t flags, num_ta_status, num_3d_status;
++    uint16_t target;        /* value and address, writes then reads; or 0 */
++    uint16_t targets;       /* address of a list of them; or 0 */
++    uint16_t ta_sync;       /* with the transfer context, like "target" */
++    uint16_t raster_sync;
++    uint16_t num_sources;
++    uint16_t sources;       /* value and address, reads then writes */
++    uint16_t source_words;
++    uint16_t max_sources;
++    uint16_t ta_status;     /* address and value */
++    uint16_t raster_status;
++    uint16_t background;
++    uint16_t details;       /* address of the settings for the render */
++    uint16_t entry;         /* which render of the target this is */
++    uint16_t stream;        /* address, or registers' numbers and values */
++} SgxLayout;
++
++/* The same for a transfer of later versions. Its size is in word 26. */
++typedef struct SgxTransferLayout {
++    uint16_t num_sources, num_targets;  /* or 0 if there is one */
++    uint16_t sources, targets;  /* value and address, reads then writes */
++    uint16_t sync_words;
++    uint16_t ta_sync, raster_sync;      /* writes then reads */
++    uint16_t num_status, status;        /* address and value */
++} SgxTransferLayout;
++
++/* Versions of the driver and its firmware differ in their data structures */
++typedef struct SgxVersion {
++    const char *name;
++    /* Words of a context: the page directory, then the queue and its offsets */
++    int context, queue;
++    uint32_t ring;          /* size of a queue for 3D commands */
++    SgxLayout ta;
++    SgxTransferLayout transfer;
++    /* Version, build, core ID, revision, options, sizes of structures */
++    uint32_t info[5 + 13];
++    /* Later versions have a host control block and other commands */
++    bool talks;
++    bool invalidates;       /* and say when they have flushed a cache */
++    int command_words;      /* in the kernel's queue */
++    /* They name commands by the address of their code in the firmware */
++    uint16_t commands[SGX_COMMANDS];
++} SgxVersion;
++
++#define SGX_MAX_WAITING 1024
++/* Set in an address of a context, which is a multiple of 16 */
++#define SGX_IS_TRANSFER 1
 +
 +struct Sgx530State {
 +    SysBusDevice parent_obj;
@@ -151,9 +211,16 @@ index 0000000..9ff5873
 +    uint32_t ccb;           /* kernel's command queue */
 +    uint32_t ccb_ctl;       /* its write and read offsets */
 +    uint32_t host_ctl;
++    const SgxVersion *version;
++    uint32_t version_number;                    /* in sgx_versions */
++
++    /* Contexts with work that has to wait for something, oldest first */
++    uint32_t waiting[SGX_MAX_WAITING];
++    uint32_t num_waiting;
 +
 +    SgxRenderer *renderer;
 +    GHashTable *scenes;     /* by render target */
++    GHashTable *transfers;  /* arrays of SgxSync, by context */
 +    uint8_t **pages;
 +    struct SgxRam {
 +        hwaddr base;
@@ -239,23 +306,141 @@ index 0000000..9ff5873
 + * the page directory in a row. One of the registers points right behind the
 + * offsets.
 + */
++static const SgxVersion sgx_1_3 = {
++    .name = "1.3.13",
++    .context = 1,
++    .queue = 2,
++    .ring = 64 * KiB,
++    .command_words = 8,
++    .ta = {
++        .flags = 1, .num_ta_status = 2, .num_3d_status = 3, .target = 4,
++        .ta_sync = 8, .raster_sync = 12, .num_sources = 16, .sources = 17,
++        .source_words = 4, .max_sources = 4, .ta_status = 33,
++        .raster_status = 97, .background = 105, .details = 116, .entry = 118,
++        .stream = 121,
++    },
++};
++
++static const SgxVersion sgx_1_5 = {
++    .name = "1.5.15",
++    .context = 1,
++    .queue = 3,
++    .ring = 64 * KiB,
++    .ta = {
++        .flags = 1, .num_ta_status = 20, .num_3d_status = 21, .targets = 14,
++        .ta_sync = 22, .raster_sync = 26, .num_sources = 30, .sources = 31,
++        .source_words = 4, .max_sources = 8, .ta_status = 67,
++        .raster_status = 131, .background = 2, .details = 13, .entry = 16,
++        .stream = 143,
++    },
++    .transfer = {
++        .sources = 28, .targets = 32, .sync_words = 4, .ta_sync = 36,
++        .raster_sync = 40, .num_status = 44, .status = 45,
++    },
++    .info = {
++        0x1050f, 2766, 0x212, 0x10201, 0x168018,
++        0x270, 0x1d8, 0x408, 0x64, 0x88, 0x40, 0x3c, 0x184, 0x34, 0x7c, 0x30,
++        0x34, 0x10
++    },
++    .talks = true,
++    .command_words = 4,
++    .commands = {
++        [SGX_RASTER] = 0x1e7, [SGX_TRANSFER] = 0x1cd, [SGX_POWER] = 0x1b6,
++        [SGX_CLEANUP] = 0x204, [SGX_INFO] = 0x232,
++    },
++};
++
++/* Words 25 to 306 are SGXMKIF_CMDTA_SHARED of the kernel's driver */
++static const SgxVersion sgx_1_17 = {
++    .name = "1.17",
++    .context = 2,
++    .queue = 3,
++    .ring = 32 * KiB,
++    .ta = {
++        .flags = 1, .num_ta_status = 26, .num_3d_status = 27, .targets = 20,
++        .ta_sync = 28, .raster_sync = 32, .num_sources = 42, .sources = 43,
++        .source_words = 6, .max_sources = 32, .ta_status = 235,
++        .raster_status = 299, .background = 2, .details = 19, .entry = 22,
++        .stream = 313,
++    },
++    .transfer = {
++        .num_sources = 28, .sources = 29, .num_targets = 65, .targets = 66,
++        .sync_words = 6, .ta_sync = 78, .raster_sync = 82, .num_status = 86,
++        .status = 87,
++    },
++    .info = {
++        0x10011, 4948957, 0x212, 0x10201, 0x360018,
++        0x534, 0x468, 0x4b4, 0x10c, 0x88, 0x44, 0x44, 0x414, 0x44, 0x64, 0xe4,
++        0x4c, 0x20
++    },
++    .talks = true,
++    .invalidates = true,
++    .command_words = 8,
++    .commands = {
++        [SGX_RASTER] = 0x195, [SGX_TRANSFER] = 0x17b, [SGX_POWER] = 0x14c,
++        [SGX_CLEANUP] = 0x1b2, [SGX_INFO] = 0x333,
++    },
++};
++
++static const SgxVersion *const sgx_versions[] = {
++    NULL, &sgx_1_3, &sgx_1_5, &sgx_1_17,
++};
++
++static void sgx_set_version(Sgx530State *s, int number)
++{
++    s->version_number = number;
++    s->version = sgx_versions[number];
++}
++
++/* Words of the host control block of later versions */
++enum {
++    HOST_INIT = 0, HOST_POWER = 1, HOST_CLEANUP = 2, HOST_INVALIDATED = 3,
++};
++
++static void sgx_tell_host(Sgx530State *s, int word, uint32_t bits)
++{
++    uint32_t va = s->host_ctl + word * 4;
++
++    sgx_stl(s->kernel_pd, va, sgx_ldl(s->kernel_pd, va) | bits);
++}
++
 +static bool sgx_find_queue(Sgx530State *s)
 +{
-+    uint32_t words[1024 + 3];
++    uint32_t words[1024 + 3], first;
 +
 +    s->kernel_pd = s->regs[R_BIF_DIR_LIST_BASE0 / 4];
 +    s->ccb_ctl = (s->regs[R_EVENT_KICKER / 4] & 0x0ffffff0) - 16;
-+    for (uint32_t va = 0x0f800000; va < 0x0f900000; va += 0x1000) {
++    for (uint32_t va = 0x0f000000; va < 0x0f900000; va += 0x1000) {
 +        hwaddr pa;
 +
 +        if (!sgx_translate(s->kernel_pd, va, &pa)) {
 +            continue;
 +        }
 +        sgx_phys_read(pa, words, 4096);
++        if (words[0] == va && words[2] == s->ccb_ctl &&
++            words[0x90 / 4] == s->kernel_pd) {
++            s->host_ctl = words[1];
++            sgx_tell_host(s, HOST_INIT, 1);
++            if (!sgx_ldl(s->kernel_pd, s->ccb_ctl)) {
++                return false;                   /* no commands yet */
++            }
++            /* The kernel's first one asks for the version */
++            first = sgx_ldl(s->kernel_pd, words[0x8c / 4]);
++            for (int i = 2; i < ARRAY_SIZE(sgx_versions); i++) {
++                if (first == sgx_versions[i]->commands[SGX_INFO]) {
++                    s->ccb = words[0x8c / 4];
++                    sgx_set_version(s, i);
++                    return true;
++                }
++            }
++            qemu_log_mask(LOG_UNIMP, "sgx530: unknown version, %x\n", first);
++            return false;
++        }
 +        for (int i = 1; i < 1023; i++) {
 +            if (words[i] == s->ccb_ctl && words[i + 1] == s->kernel_pd) {
 +                s->ccb = words[i - 1];
 +                s->host_ctl = va;
++                sgx_set_version(s, 1);
 +                return true;
 +            }
 +        }
@@ -263,26 +448,63 @@ index 0000000..9ff5873
 +    return false;
 +}
 +
-+static void sgx_complete(uint32_t pd, uint32_t pending, uint32_t addr)
++static uint8_t *sgx_host(Sgx530State *s, hwaddr pa, struct SgxRam **ram);
++
++/*
++ * Counts an operation on a buffer as done, where "pending" are those that were
++ * given before it. Jobs may finish in another order, and the driver counts its
++ * own operations here, too. But the old one gives some that it has not counted,
++ * when a picture takes several commands.
++ */
++static void sgx_complete(Sgx530State *s, uint32_t pd, uint32_t pending,
++                         uint32_t addr)
 +{
-+    if (addr) {
-+        sgx_stl(pd, addr, pending + 1);
++    uint32_t *count = NULL;
++    hwaddr pa;
++
++    if (!s->version->talks) {
++        if (addr) {
++            sgx_stl(pd, addr, pending + 1);
++        }
++        return;
++    }
++    if (addr && sgx_translate(pd, addr & ~3, &pa)) {
++        count = (uint32_t *)sgx_host(s, pa, NULL);
++    }
++    if (count) {
++        qatomic_inc(count);
 +    }
 +}
 +
-+/* Values to write when a job is done, so that nobody waits any more */
++typedef struct SgxSync {
++    uint32_t addr;
++    uint32_t value;
++    bool count;                         /* instead of writing the value */
++} SgxSync;
++
++/* What to write when a job is done, so that nobody waits any more */
 +static void sgx_later(GArray *list, uint32_t addr, uint32_t value)
 +{
-+    uint32_t pair[2] = { addr, value };
++    SgxSync sync = { addr, value, false };
 +
 +    if (addr) {
-+        g_array_append_val(list, pair);
++        g_array_append_val(list, sync);
++    }
++}
++
++static void sgx_complete_later(GArray *list, uint32_t pending, uint32_t addr)
++{
++    SgxSync sync = { addr, pending, true };
++
++    if (addr) {
++        g_array_append_val(list, sync);
 +    }
 +}
 +
 +typedef struct SgxJob {
 +    SgxScene *scene;
 +    GArray *syncs;
++    uint32_t targets;                   /* see SgxLayout */
 +} SgxJob;
 +
 +static void sgx_free_job(void *opaque)
@@ -294,12 +516,16 @@ index 0000000..9ff5873
 +    g_free(job);
 +}
 +
-+static void sgx_finish(GArray *list, uint32_t pd)
++static void sgx_finish(Sgx530State *s, GArray *list, uint32_t pd)
 +{
 +    for (int i = 0; i < list->len; i++) {
-+        uint32_t *pair = &g_array_index(list, uint32_t, i * 2);
++        SgxSync *sync = &g_array_index(list, SgxSync, i);
 +
-+        sgx_stl(pd, pair[0], pair[1]);
++        if (sync->count) {
++            sgx_complete(s, pd, sync->value, sync->addr);
++        } else {
++            sgx_stl(pd, sync->addr, sync->value);
++        }
 +    }
 +    g_array_set_size(list, 0);
 +}
@@ -357,7 +583,8 @@ index 0000000..9ff5873
 +            }
 +        }
 +    }
-+    sgx_renderer_set_memory(s->renderer, s->pages, &s->regs[0xa0c / 4]);
++    sgx_renderer_set_memory(s->renderer, s->pages, &s->regs[0xa0c / 4],
++                            s->regs[0xab8 / 4]);
 +}
 +
 +/* Tell the display about new pixels */
@@ -376,79 +603,182 @@ index 0000000..9ff5873
 +    }
 +}
 +
++/* Whether all operations are done that were given before. "sync" has pairs. */
++static bool sgx_reached(uint32_t pd, const uint32_t *sync, int pairs)
++{
++    for (int i = 0; i < pairs; i++) {
++        uint32_t pending = sync[i * 2], addr = sync[i * 2 + 1];
++
++        if (addr && (int32_t)(sgx_ldl(pd, addr) - pending) < 0) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool sgx_sources_reached(uint32_t pd, const uint32_t *sources,
++                                int count, int words)
++{
++    for (int i = 0; i < count; i++) {
++        /* Others may still read them */
++        if (!sgx_reached(pd, sources + i * words + 2, 1)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool sgx_targets_reached(uint32_t pd, uint32_t list, int words)
++{
++    uint32_t count = list ? sgx_ldl(pd, list + 4) : 0;
++
++    for (int i = 0; i < MIN(count, 8); i++) {
++        uint32_t sync[6];
++
++        sgx_rw(pd, list + 8 + i * words * 4, sync, words * 4, false);
++        if (!sgx_reached(pd, sync, words / 2)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static bool sgx_transfer_ready(Sgx530State *s, uint32_t pd, const uint32_t *v)
++{
++    const SgxTransferLayout *l = &s->version->transfer;
++    int sources = l->num_sources ? MIN(v[l->num_sources], 6) : 1;
++    int targets = l->num_targets ? MIN(v[l->num_targets], 2) : 1;
++
++    if (v[27] & 4 && !sgx_reached(pd, v + l->ta_sync, 2)) {
++        return false;
++    }
++    if (v[27] & 8 && !sgx_reached(pd, v + l->raster_sync, 2)) {
++        return false;
++    }
++    if (v[27] & 2) {
++        return true;                    /* its first part has waited */
++    }
++    for (int i = 0; i < targets; i++) {
++        if (!sgx_reached(pd, v + l->targets + i * l->sync_words,
++                         l->sync_words / 2)) {
++            return false;
++        }
++    }
++    return sgx_sources_reached(pd, v + l->sources, sources, l->sync_words);
++}
++
++/*
++ * Says that a transfer is done. "v" has SGXMKIF_TRANSFERCMD_SHARED of the
++ * kernel's driver. Large transfers take several commands. Only the first one
++ * has the buffers' addresses (others have flag 2), and the last one completes
++ * the operations on them (others have flag 1).
++ */
++static void sgx_transferred(Sgx530State *s, uint32_t pd, uint32_t ctx,
++                            const uint32_t *v)
++{
++    const SgxTransferLayout *l = &s->version->transfer;
++    GArray *syncs = g_hash_table_lookup(s->transfers, GUINT_TO_POINTER(ctx));
++
++    if (!syncs) {
++        syncs = g_array_new(false, false, sizeof(SgxSync));
++        g_hash_table_insert(s->transfers, GUINT_TO_POINTER(ctx), syncs);
++    }
++    if (!(v[27] & 2)) {
++        int sources = l->num_sources ? MIN(v[l->num_sources], 6) : 1;
++        int targets = l->num_targets ? MIN(v[l->num_targets], 2) : 1;
++
++        g_array_set_size(syncs, 0);
++        for (int i = 0; i < sources; i++) {
++            const uint32_t *sync = &v[l->sources + i * l->sync_words];
++
++            sgx_complete_later(syncs, sync[0], sync[1]);
++        }
++        for (int i = 0; i < targets; i++) {
++            const uint32_t *sync = &v[l->targets + i * l->sync_words];
++
++            sgx_complete_later(syncs, sync[2], sync[3]);
++        }
++    }
++    if (!(v[27] & 1)) {
++        sgx_finish(s, syncs, pd);
++    }
++    if (v[27] & 4) {
++        sgx_complete(s, pd, v[l->ta_sync], v[l->ta_sync + 1]);
++    }
++    if (v[27] & 8) {
++        sgx_complete(s, pd, v[l->raster_sync], v[l->raster_sync + 1]);
++    }
++    for (int i = 0; i < MIN(v[l->num_status], 4); i++) {
++        sgx_stl(pd, v[l->status + i * 2], v[l->status + i * 2 + 1]);
++    }
++}
++
 +/*
 + * Programs have queues of their own, and the kernel sends one command for each
 + * command in those. Others there may lack the values that the kernel fills in.
 + */
-+static void sgx_transfer(Sgx530State *s, uint32_t ctx)
++static bool sgx_transfer(Sgx530State *s, uint32_t ctx)
 +{
-+    uint32_t c[4], pd, ctl, rd;
++    uint32_t queue[2], v[0x4c0 / 4], pd, cmd, ctl, rd, block, event;
++    SgxTarget target = { .clear_depth = 1 };
 +
-+    sgx_rw(s->kernel_pd, ctx, c, 16, false);
-+    pd = c[1];
-+    ctl = c[3];
++    pd = sgx_ldl(s->kernel_pd, ctx + s->version->context * 4);
++    sgx_rw(s->kernel_pd, ctx + s->version->queue * 4, queue, 8, false);
++    ctl = queue[1];
 +    rd = sgx_ldl(pd, ctl + 4);
-+    if (rd != sgx_ldl(pd, ctl)) {
-+        uint32_t cmd = c[2] + rd, v[0x4c0 / 4];
-+        SgxTarget target = { 0 };
-+        uint32_t block;
-+
-+        sgx_rw(pd, cmd, v, sizeof(v), false);
-+        trace_sgx530_transfer(ctx, cmd);
-+        if (!v[26]) {
-+            return;
-+        }
-+        sgx_map(s, pd);
-+        /* First puts words elsewhere */
++    if (rd == sgx_ldl(pd, ctl)) {
++        return true;
++    }
++    cmd = queue[0] + rd;
++    sgx_rw(pd, cmd, v, sizeof(v), false);
++    trace_sgx530_transfer(ctx, cmd);
++    if (!v[26]) {
++        return true;
++    }
++    if (s->version->talks && !sgx_transfer_ready(s, pd, v)) {
++        return false;
++    }
++    sgx_map(s, pd);
++    if (!s->version->talks) {           /* first puts words elsewhere */
 +        for (int i = 0; i < v[77] && 79 + i * 2 < ARRAY_SIZE(v); i++) {
 +            sgx_stl(pd, v[78 + i * 2], v[79 + i * 2]);
 +        }
++    }
++    if (v[0] && (!s->version->talks || !(v[27] & 0x20))) {
 +        block = v[6] + (extract32(v[0], 0, 24) << 4);
 +        target.background = block;
 +        for (int i = 0; i < 3; i++) {
 +            target.background_pds[i] = sgx_ldl(pd, block + i * 4);
 +        }
-+        target.end_of_tile = sgx_ldl(pd, v[9] + v[10] + 0x28);
-+        target.clear_depth = 1;
++        event = v[9] + (s->version->talks ? v[15] : v[10]);
++        target.end_of_tile = sgx_ldl(pd, event + 0x28);
 +        sgx_render(s->renderer, NULL, &target);
 +        sgx_mark_written(s, pd);
++    }
 +
++    if (s->version->talks) {
++        sgx_transferred(s, pd, ctx, v);
++    } else {
 +        for (int i = 0; i < 2; i++) {                   /* source, target */
 +            uint32_t *sync = v + 0x70 / 4 + i * 4;
 +
 +            if (v[(0x70 + 0x64) / 4 + i]) {
 +                /* reads of the source, writes of the target */
-+                sgx_complete(pd, sync[i * 2], sync[i * 2 + 1]);
++                sgx_complete(s, pd, sync[i * 2], sync[i * 2 + 1]);
 +            }
 +        }
-+        sgx_complete(pd, v[0x90 / 4], v[0x94 / 4]);
-+        sgx_complete(pd, v[0xa0 / 4], v[0xa4 / 4]);
++        sgx_complete(s, pd, v[0x90 / 4], v[0x94 / 4]);
++        sgx_complete(s, pd, v[0xa0 / 4], v[0xa4 / 4]);
 +        for (int i = 0; i < MIN(v[0xb0 / 4], 4); i++) {
-+            sgx_complete(pd, v[0xb8 / 4 + i * 2], v[0xb4 / 4 + i * 2]);
++            sgx_stl(pd, v[0xb4 / 4 + i * 2], v[0xb8 / 4 + i * 2] + 1);
 +        }
-+        rd = (rd + v[26]) & 0xffff;
-+        sgx_stl(pd, ctl + 4, rd);
 +    }
++    rd = (rd + v[26]) & (s->version->ring - 1);
++    sgx_stl(pd, ctl + 4, rd);
++    return true;
 +}
 +
-+/* Offsets of words in a 3D command */
-+enum {
-+    CMD_SIZE = 0, CMD_FLAGS = 1,
-+    CMD_NUM_TA_STATUS = 2, CMD_NUM_3D_STATUS = 3,
-+    CMD_TARGET = 4,             /* value and address, writes then reads */
-+    CMD_TA_SYNC = 8,            /* with the transfer context */
-+    CMD_3D_SYNC = 12,
-+    CMD_NUM_SOURCES = 16,
-+    CMD_SOURCES = 17,           /* value and address, reads then writes */
-+    CMD_TA_STATUS = 33,         /* address and value */
-+    CMD_3D_STATUS = 97,
-+    CMD_TA_3D = 101,
-+    CMD_BACKGROUND = 105,
-+    CMD_DETAILS = 116,          /* address of the settings for the render */
-+    CMD_ENTRY = 118,            /* which render of the target this is */
-+    CMD_TA_REGS = 121,          /* numbers and values */
-+    CMD_MAX = 0x400 / 4,
-+};
++#define CMD_MAX (0x600 / 4)
 +
 +static uint32_t sgx_setting(const uint32_t *pairs, int count, uint32_t reg)
 +{
@@ -460,99 +790,252 @@ index 0000000..9ff5873
 +    return 0;
 +}
 +
-+static void sgx_raster(Sgx530State *s, uint32_t ctx)
++/* Settings for a render, and where to write that it is done */
++static void sgx_target(Sgx530State *s, uint32_t pd, const uint32_t *v,
++                       SgxTarget *target, uint32_t *busy)
 +{
-+    uint32_t c[4], v[CMD_MAX], pd, ctl, rd;
++    uint32_t details[0x200 / 4], object, depth, event;
 +
-+    sgx_rw(s->kernel_pd, ctx, c, 16, false);
-+    pd = c[1];
-+    ctl = c[3];
-+    rd = sgx_ldl(pd, ctl + 4);
-+    if (rd != sgx_ldl(pd, ctl)) {
-+        uint32_t cmd = c[2] + rd, details[0x200 / 4], *regs;
-+        int num_regs, start = 0;
-+        SgxTarget target = { 0 };
-+        const SgxCounts *counts;
-+        uint32_t stream, value;
-+        SgxJob *job;
-+        gint64 key;
++    sgx_rw(pd, v[s->version->ta.details], details, sizeof(details), false);
++    if (s->version->talks) {            /* registers have fixed places */
++        object = details[0] + (extract32(details[17], 0, 24) << 4);
++        depth = details[15];
++        event = details[21];
++        *busy = details[34];
++    } else {
++        uint32_t *regs = details;
++        int count;
 +
-+        sgx_rw(pd, cmd, v, sizeof(v), false);
-+        trace_sgx530_raster(ctx, cmd, v[CMD_FLAGS], v[CMD_ENTRY]);
-+        if (!v[0] || v[0] > sizeof(v)) {
-+            return;
++        while (regs < details + ARRAY_SIZE(details) - 4 &&
++               (regs[0] != 0x100 || regs[2] != 0x101)) {
++            regs++;
 +        }
-+        sgx_map(s, pd);
-+        key = (gint64)pd << 32 | v[CMD_ENTRY];
-+        job = g_hash_table_lookup(s->scenes, &key);
-+        if (!job || v[CMD_FLAGS] & 1) {
-+            job = g_new0(SgxJob, 1);
-+            job->scene = sgx_scene_new();
-+            job->syncs = g_array_new(false, false, 8);
-+            g_hash_table_replace(s->scenes, g_memdup2(&key, sizeof(key)), job);
-+        }
-+        stream = sgx_setting(v + CMD_TA_REGS, v[0] / 4 - CMD_TA_REGS, 0x238);
-+        sgx_geometry(s->renderer, job->scene, stream);
-+
-+        for (int i = 0; i < MIN(v[CMD_NUM_TA_STATUS], 32); i++) {
-+            sgx_stl(pd, v[CMD_TA_STATUS + i * 2], v[CMD_TA_STATUS + i * 2 + 1]);
-+        }
-+        sgx_complete(pd, v[CMD_TA_SYNC + 2], v[CMD_TA_SYNC + 3]);
-+
-+        for (int i = 0; i < MIN(v[CMD_NUM_3D_STATUS], 2); i++) {
-+            sgx_later(job->syncs, v[CMD_3D_STATUS + i * 2],
-+                      v[CMD_3D_STATUS + i * 2 + 1]);
-+        }
-+        sgx_later(job->syncs, v[CMD_TARGET + 1], v[CMD_TARGET] + 1);
-+        sgx_later(job->syncs, v[CMD_3D_SYNC + 3], v[CMD_3D_SYNC + 2] + 1);
-+        for (int i = 0; i < MIN(v[CMD_NUM_SOURCES], 4); i++) {
-+            sgx_later(job->syncs, v[CMD_SOURCES + i * 4 + 1],
-+                      v[CMD_SOURCES + i * 4] + 1);
-+        }
-+
-+        if (v[CMD_FLAGS] & 2) {
-+            sgx_rw(pd, v[CMD_DETAILS], details, sizeof(details), false);
-+            while (start < ARRAY_SIZE(details) - 4 &&
-+                   (details[start] != 0x100 || details[start + 2] != 0x101)) {
-+                start++;
-+            }
-+            regs = details + start;
-+            num_regs = ARRAY_SIZE(details) - start;
-+            target.background = sgx_setting(regs, num_regs, 0xcac) +
-+                (extract32(sgx_setting(regs, num_regs, 0x4c4), 0, 24) << 4);
-+            memcpy(target.background_pds, v + CMD_BACKGROUND, 12);
-+            target.end_of_tile = sgx_ldl(pd, s->regs[0xab8 / 4] + 0x28 +
-+                                         sgx_setting(regs, num_regs, 0xa5c));
-+            value = sgx_setting(regs, num_regs, 0x4b8);
-+            memcpy(&target.clear_depth, &value, 4);
-+            sgx_render(s->renderer, job->scene, &target);
-+            sgx_mark_written(s, pd);
-+            counts = sgx_counts(s->renderer);
-+            trace_sgx530_counts(counts->draws, counts->vertices,
-+                                counts->primitives, counts->pixels,
-+                                counts->unknown);
-+            /* Tell the client that it may start another render */
-+            sgx_stl(pd, details[0], 0);
-+            sgx_finish(job->syncs, pd);
-+            g_hash_table_remove(s->scenes, &key);
-+        }
-+        rd = (rd + v[0]) & 0xffff;
-+        sgx_stl(pd, ctl + 4, rd);
++        count = details + ARRAY_SIZE(details) - regs;
++        object = sgx_setting(regs, count, 0xcac) +
++                 (extract32(sgx_setting(regs, count, 0x4c4), 0, 24) << 4);
++        depth = sgx_setting(regs, count, 0x4b8);
++        event = sgx_setting(regs, count, 0xa5c);
++        *busy = details[0];
 +    }
++    target->background = object;
++    memcpy(target->background_pds, v + s->version->ta.background, 12);
++    target->end_of_tile = sgx_ldl(pd, s->regs[0xab8 / 4] + event + 0x28);
++    memcpy(&target->clear_depth, &depth, 4);
++    target->odd_offsets = !s->version->talks;
 +}
 +
-+static void sgx_run_queue(Sgx530State *s)
++static bool sgx_raster_ready(uint32_t pd, const SgxLayout *l,
++                             const uint32_t *v, const SgxJob *job)
 +{
++    uint32_t targets = v[l->flags] & 1 || !job ? v[l->targets] : job->targets;
++
++    if (!sgx_reached(pd, v + l->ta_sync, 1) ||
++        !sgx_sources_reached(pd, v + l->sources,
++                             MIN(v[l->num_sources], l->max_sources),
++                             l->source_words)) {
++        return false;
++    }
++    /* Only the last command of a picture draws */
++    return !(v[l->flags] & 2) ||
++           (sgx_reached(pd, v + l->raster_sync, 1) &&
++            sgx_targets_reached(pd, targets, l->source_words));
++}
++
++static bool sgx_raster(Sgx530State *s, uint32_t ctx)
++{
++    const SgxLayout *l = &s->version->ta;
++    uint32_t queue[2], v[CMD_MAX], pd, cmd, ctl, rd, stream;
++    SgxJob *job;
++    gint64 key;
++
++    pd = sgx_ldl(s->kernel_pd, ctx + s->version->context * 4);
++    sgx_rw(s->kernel_pd, ctx + s->version->queue * 4, queue, 8, false);
++    ctl = queue[1];
++    rd = sgx_ldl(pd, ctl + 4);
++    if (rd == sgx_ldl(pd, ctl)) {
++        return true;
++    }
++    cmd = queue[0] + rd;
++    sgx_rw(pd, cmd, v, sizeof(v), false);
++    trace_sgx530_raster(ctx, cmd, v[l->flags], v[l->entry]);
++    if (!v[0] || v[0] > sizeof(v)) {
++        return true;
++    }
++    key = (gint64)pd << 32 | v[l->entry];
++    job = g_hash_table_lookup(s->scenes, &key);
++    if (s->version->talks && !sgx_raster_ready(pd, l, v, job)) {
++        return false;
++    }
++    sgx_map(s, pd);
++    if (!job || v[l->flags] & 1) {
++        job = g_new0(SgxJob, 1);
++        job->scene = sgx_scene_new();
++        job->syncs = g_array_new(false, false, sizeof(SgxSync));
++        g_hash_table_replace(s->scenes, g_memdup2(&key, sizeof(key)), job);
++        if (l->targets) {
++            /* A flag that gets cleared, a count, and values as for sources */
++            uint32_t list = v[l->targets], count = sgx_ldl(pd, list + 4);
++
++            job->targets = list;
++            sgx_later(job->syncs, sgx_ldl(pd, list), 0);
++            for (int i = 0; i < MIN(count, 8); i++) {
++                uint32_t sync[4];
++
++                sgx_rw(pd, list + 8 + i * l->source_words * 4, sync, 16,
++                       false);
++                sgx_complete_later(job->syncs, sync[2], sync[3]);
++            }
++        }
++    }
++    stream = s->version->talks ? v[l->stream] :
++             sgx_setting(v + l->stream, v[0] / 4 - l->stream, 0x238);
++    sgx_geometry(s->renderer, job->scene, stream);
++
++    for (int i = 0; i < MIN(v[l->num_ta_status], 32); i++) {
++        sgx_stl(pd, v[l->ta_status + i * 2], v[l->ta_status + i * 2 + 1]);
++    }
++    sgx_complete(s, pd, v[l->ta_sync + 2], v[l->ta_sync + 3]);
++
++    for (int i = 0; i < MIN(v[l->num_3d_status], 4); i++) {
++        sgx_later(job->syncs, v[l->raster_status + i * 2],
++                  v[l->raster_status + i * 2 + 1]);
++    }
++    if (l->target) {
++        sgx_complete_later(job->syncs, v[l->target], v[l->target + 1]);
++    }
++    sgx_complete_later(job->syncs, v[l->raster_sync + 2],
++                       v[l->raster_sync + 3]);
++    for (int i = 0; i < MIN(v[l->num_sources], l->max_sources); i++) {
++        const uint32_t *source = &v[l->sources + i * l->source_words];
++
++        sgx_complete_later(job->syncs, source[0], source[1]);
++    }
++
++    if (v[l->flags] & 2) {
++        SgxTarget target = { 0 };
++        const SgxCounts *counts;
++        uint32_t busy;
++
++        sgx_target(s, pd, v, &target, &busy);
++        sgx_render(s->renderer, job->scene, &target);
++        sgx_mark_written(s, pd);
++        counts = sgx_counts(s->renderer);
++        trace_sgx530_counts(counts->draws, counts->vertices,
++                            counts->primitives, counts->pixels,
++                            counts->unknown);
++        /* Tell the client that it may start another render */
++        sgx_stl(pd, busy, 0);
++        sgx_finish(s, job->syncs, pd);
++        g_hash_table_remove(s->scenes, &key);
++    }
++    rd = (rd + v[0]) & (s->version->ring - 1);
++    sgx_stl(pd, ctl + 4, rd);
++    return true;
++}
++
++/* Who is this? */
++static void sgx_identify(Sgx530State *s, uint32_t va)
++{
++    uint32_t pd = s->kernel_pd;
++
++    sgx_stl(pd, va + 4, 0x00010201);
++    sgx_stl(pd, va + 8, 0x01130000);
++    for (int i = 0; i < ARRAY_SIZE(s->version->info); i++) {
++        sgx_stl(pd, va + 12 + i * 4, s->version->info[i]);
++    }
++    smp_wmb();              /* the driver waits for the next one */
++    sgx_stl(pd, va, sgx_ldl(pd, va) | 1);
++}
++
++/*
++ * Do what is possible. Contexts keep the order of their own work. Each time
++ * that something is done, others that waited for it may follow.
++ */
++static bool sgx_work(Sgx530State *s)
++{
++    uint32_t blocked[16];
++    int left, num_blocked;
++    bool progress = true, any = false;
++
++    while (progress) {
++        progress = false;
++        left = num_blocked = 0;
++        for (int i = 0; i < s->num_waiting; i++) {
++            uint32_t entry = s->waiting[i], ctx = entry & ~SGX_IS_TRANSFER;
++            bool wait = num_blocked == ARRAY_SIZE(blocked);
++
++            for (int j = 0; j < num_blocked; j++) {
++                wait |= blocked[j] == ctx;
++            }
++            if (!wait && (entry & SGX_IS_TRANSFER ? sgx_transfer(s, ctx) :
++                                                    sgx_raster(s, ctx))) {
++                progress = true;
++                continue;
++            }
++            if (!wait) {
++                blocked[num_blocked++] = ctx;
++            }
++            s->waiting[left++] = entry;
++        }
++        any |= progress;
++        progress &= left > 0;
++        s->num_waiting = left;
++    }
++    return any;
++}
++
++static void sgx_enqueue(Sgx530State *s, uint32_t entry)
++{
++    if (s->num_waiting == SGX_MAX_WAITING) {
++        qemu_log_mask(LOG_GUEST_ERROR, "sgx530: too much work\n");
++        return;
++    }
++    s->waiting[s->num_waiting++] = entry;
++}
++
++static void sgx_obey(Sgx530State *s, const uint32_t *c)
++{
++    const uint16_t *commands = s->version->commands;
++
++    trace_sgx530_command(c[0], c[1], c[2], c[3]);
++    if (s->version->invalidates && c[1] & 3) {
++        sgx_tell_host(s, HOST_INVALIDATED, 1);
++    }
++    if (c[0] == commands[SGX_RASTER]) {
++        sgx_enqueue(s, c[3]);
++    } else if (c[0] == commands[SGX_TRANSFER]) {
++        sgx_enqueue(s, c[3] | SGX_IS_TRANSFER);
++    } else if (c[0] == commands[SGX_INFO]) {
++        sgx_identify(s, c[3]);
++    } else if (c[0] == commands[SGX_POWER]) {
++        sgx_tell_host(s, HOST_POWER, c[3] == 1 ? 8 : 4);
++    } else if (c[0] == commands[SGX_CLEANUP]) {
++        sgx_tell_host(s, HOST_CLEANUP, 1 | 4);
++    }
++    /* Or it is only about work that had to wait */
++    sgx_work(s);
++}
++
++/* Returns whether anything is done that the host should know about */
++static bool sgx_run_queue(Sgx530State *s)
++{
++    bool any;
 +    uint32_t rd;
 +
 +    if (!s->ccb && !sgx_find_queue(s)) {
-+        return;
++        return s->host_ctl;
 +    }
 +    rd = sgx_ldl(s->kernel_pd, s->ccb_ctl + 4) & 255;
++    any = sgx_work(s);
 +    while (rd != sgx_ldl(s->kernel_pd, s->ccb_ctl)) {
-+        uint32_t c[8];
++        int words = s->version->command_words;
++        uint32_t c[8] = { 0 };
 +
-+        sgx_rw(s->kernel_pd, s->ccb + rd * 32, c, 32, false);
++        sgx_rw(s->kernel_pd, s->ccb + rd * words * 4, c, words * 4, false);
++        if (s->version->talks) {
++            sgx_obey(s, c);
++            c[1] = 0;
++        }
 +        switch (c[1]) {
 +        case 1:
 +            sgx_raster(s, c[2]);
@@ -564,7 +1047,9 @@ index 0000000..9ff5873
 +        rd = (rd + 1) & 255;
 +        sgx_stl(s->kernel_pd, s->ccb_ctl + 4, rd);
 +        qemu_bh_schedule(s->done);
++        any = true;
 +    }
++    return any;
 +}
 +
 +static void *sgx_thread(void *opaque)
@@ -584,9 +1069,10 @@ index 0000000..9ff5873
 +        s->busy = true;
 +        qemu_mutex_unlock(&s->lock);
 +        WITH_RCU_READ_LOCK_GUARD() {
-+            sgx_run_queue(s);
++            if (sgx_run_queue(s)) {
++                qemu_bh_schedule(s->done);
++            }
 +        }
-+        qemu_bh_schedule(s->done);
 +        qemu_mutex_lock(&s->lock);
 +    }
 +    qemu_mutex_unlock(&s->lock);
@@ -598,6 +1084,13 @@ index 0000000..9ff5873
 +{
 +    QEMU_LOCK_GUARD(&s->lock);
 +    return s->busy || s->kicked;
++}
++
++static void sgx_kick(Sgx530State *s)
++{
++    QEMU_LOCK_GUARD(&s->lock);
++    s->kicked = true;
++    qemu_cond_broadcast(&s->changed);
 +}
 +
 +/* The thread never waits for the big lock, so holding it is fine */
@@ -624,7 +1117,7 @@ index 0000000..9ff5873
 +
 +    s->tasks++;
 +    /* Requests to turn the power off have to wait for the work */
-+    if (s->host_ctl && !sgx_busy(s)) {
++    if (s->ccb && !s->version->talks && !sgx_busy(s)) {
 +        flags = sgx_ldl(s->kernel_pd, s->host_ctl);
 +        if (flags & 3 && !(flags & 12)) {
 +            sgx_stl(s->kernel_pd, s->host_ctl, flags | (flags & 3) << 2 | 32);
@@ -632,6 +1125,10 @@ index 0000000..9ff5873
 +        if (sgx_ldl(s->kernel_pd, s->host_ctl + 24)) {  /* after recovery */
 +            sgx_stl(s->kernel_pd, s->host_ctl + 24, 0);
 +        }
++    }
++    /* The display and programs, too, complete operations */
++    if (s->num_waiting) {
++        sgx_kick(s);
 +    }
 +    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
 +}
@@ -671,7 +1168,7 @@ index 0000000..9ff5873
 +        break;
 +    case 0xacc:
 +        sgx_wait(s);
-+        s->ccb = s->host_ctl = 0;
++        s->ccb = s->host_ctl = s->num_waiting = 0;
 +        sgx_find_queue(s);
 +        timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
 +        break;
@@ -681,9 +1178,7 @@ index 0000000..9ff5873
 +        }
 +    }
 +    if (addr == R_EVENT_KICK) {
-+        QEMU_LOCK_GUARD(&s->lock);
-+        s->kicked = true;
-+        qemu_cond_broadcast(&s->changed);
++        sgx_kick(s);
 +    }
 +    sgx_update(s);
 +}
@@ -708,6 +1203,8 @@ index 0000000..9ff5873
 +    s->pages = g_new0(uint8_t *, SGX_PAGES);
 +    s->scenes = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
 +                                      sgx_free_job);
++    s->transfers = g_hash_table_new_full(NULL, NULL, NULL,
++                                         (GDestroyNotify)g_array_unref);
 +}
 +
 +static void sgx_stopped(void *opaque, bool running, RunState state)
@@ -730,10 +1227,23 @@ index 0000000..9ff5873
 +}
 +
 +/* Pictures that are only partly described are lost, which is rare */
++static int sgx_post_load(void *opaque, int version_id)
++{
++    Sgx530State *s = opaque;
++
++    if (s->version_number >= ARRAY_SIZE(sgx_versions) ||
++        s->num_waiting > SGX_MAX_WAITING) {
++        return -EINVAL;
++    }
++    sgx_set_version(s, s->version_number);
++    return 0;
++}
++
 +static const VMStateDescription vmstate_sgx = {
 +    .name = TYPE_SGX530,
 +    .version_id = 1,
 +    .minimum_version_id = 1,
++    .post_load = sgx_post_load,
 +    .fields = (const VMStateField[]) {
 +        VMSTATE_UINT32_ARRAY(regs, Sgx530State, 0x4000 / 4),
 +        VMSTATE_TIMER_PTR(timer, Sgx530State),
@@ -742,6 +1252,9 @@ index 0000000..9ff5873
 +        VMSTATE_UINT32(ccb, Sgx530State),
 +        VMSTATE_UINT32(ccb_ctl, Sgx530State),
 +        VMSTATE_UINT32(host_ctl, Sgx530State),
++        VMSTATE_UINT32(version_number, Sgx530State),
++        VMSTATE_UINT32_ARRAY(waiting, Sgx530State, SGX_MAX_WAITING),
++        VMSTATE_UINT32(num_waiting, Sgx530State),
 +        VMSTATE_END_OF_LIST()
 +    },
 +};
@@ -771,10 +1284,10 @@ index 0000000..9ff5873
 +type_init(sgx_register_types)
 diff --git a/hw/arm/sgx530_render.c b/hw/arm/sgx530_render.c
 new file mode 100644
-index 0000000..1f7be42
+index 0000000..abf49ce
 --- /dev/null
 +++ b/hw/arm/sgx530_render.c
-@@ -0,0 +1,2501 @@
+@@ -0,0 +1,2579 @@
 +/*
 + * Drawing for the PowerVR SGX530
 + *
@@ -818,7 +1331,6 @@ index 0000000..1f7be42
 +
 +#define N               USSE_LANES
 +#define FOR(i)          for (int i = 0; i < N; i++)
-+#define PDS_HEAP        0x0e000000
 +
 +#define BLOCK           8               /* pixels, what the shader gets */
 +#define TILE            64              /* pixels, what a thread gets */
@@ -868,6 +1380,7 @@ index 0000000..1f7be42
 +    uint32_t words[4];
 +    uint32_t base;
 +    int format, layout;
++    bool strided;                       /* with any distance between rows */
 +    int width, height, levels;
 +    int wrap_s, wrap_t;
 +    bool min_linear, mag_linear, mip_linear, mipmapped, replicate;
@@ -960,7 +1473,7 @@ index 0000000..1f7be42
 +
 +typedef struct Output {
 +    uint32_t address;
-+    int x1, y1;                         /* the last pixels */
++    int x0, y0, x1, y1;                 /* the first and last pixels */
 +    int pitch, format, size;
 +    bool twiddled, tiled;
 +    int width, height;                  /* for the order of texels */
@@ -970,6 +1483,7 @@ index 0000000..1f7be42
 +struct SgxRenderer {
 +    uint8_t *const *pages;
 +    uint32_t code_bases[16];
++    uint32_t pds_base;
 +    uint32_t temporaries[2][16];
 +
 +    Worker **workers;
@@ -1387,14 +1901,15 @@ index 0000000..1f7be42
 +    t->base = w[2];
 +    t->format = extract32(w[1], 24, 5);
 +    t->layout = extract32(w[1], 29, 3);
++    t->strided = t->layout == 7;
 +    t->wrap_s = extract32(w[0], 6, 3);
 +    t->wrap_t = extract32(w[0], 3, 3);
 +    t->mip_linear = extract32(w[0], 9, 1);
 +    t->min_linear = extract32(w[0], 10, 1);
 +    t->mag_linear = extract32(w[0], 12, 1);
-+    t->mipmapped = !extract32(w[0], 18, 1) && t->layout != 7;
++    t->mipmapped = !extract32(w[0], 18, 1) && !t->strided;
 +    t->bias = (extract32(w[0], 21, 6) - 31.0f) / 8;
-+    t->replicate = extract32(w[0], 30, 1) && t->layout != 7;
++    t->replicate = extract32(w[0], 30, 1) && !t->strided;
 +    if (t->layout == 3 || t->layout == 4 || t->layout == 7) {
 +        t->width = extract32(w[1], 12, 12) + 1;
 +        t->height = extract32(w[1], 0, 12) + 1;
@@ -1402,7 +1917,7 @@ index 0000000..1f7be42
 +        t->width = 1 << MIN(extract32(w[1], 16, 4), 12);
 +        t->height = 1 << MIN(extract32(w[1], 0, 4), 12);
 +    }
-+    if (t->layout == 7) {               /* the pitch is in their place */
++    if (t->strided) {                   /* the pitch is in their place */
 +        t->wrap_s = t->wrap_t = 2;
 +        t->min_linear = t->mag_linear = false;
 +        t->mip_linear = false;
@@ -1428,10 +1943,14 @@ index 0000000..1f7be42
 +        t->level[l].offset = offset;
 +        t->level[l].x = arena_alloc(arena, width * 4);
 +        t->level[l].y = arena_alloc(arena, height * 4);
-+        if (t->layout == 3) {
-+            pitch = ROUND_UP(width, 8);
-+        } else if (t->layout == 7) {
-+            pitch = (extract32(w[0], 3, 14) + 1) * 32 / t->size;
++        if (t->strided) {
++            /* In units of 32 bytes */
++            pitch = (w[0] >> 31 ? extract32(w[0], 3, 6) |
++                                  extract32(w[0], 18, 2) << 6 :
++                                  extract32(w[0], 3, 14)) + 1;
++            pitch = pitch * 32 / t->size;
++        } else if (t->layout == 3) {
++            pitch = w[0] >> 31 ? width : ROUND_UP(width, 8);
 +        }
 +        if (t->format == FORMAT_ETC1) {
 +            pitch = ROUND_UP(width, 4);
@@ -1831,12 +2350,12 @@ index 0000000..1f7be42
 +    PdsOutput out[64];
 +    int count, to = 0;
 +
-+    run_once(r, scene, s, PDS_HEAP + (extract32(pds[0], 0, 26) << 4),
++    run_once(r, scene, s, r->pds_base + (extract32(pds[0], 0, 26) << 4),
 +             pds[0] >> 26, NULL);
 +    for (int i = 0; i < 128; i++) {
 +        m->sa[i] = s->pa[i][0];
 +    }
-+    count = pds_run(r, PDS_HEAP + (extract32(pds[2], 0, 26) << 4),
++    count = pds_run(r, r->pds_base + (extract32(pds[2], 0, 26) << 4),
 +                    pds[2] >> 26, 0, out, 64, NULL);
 +    for (int i = 0; i < count; i++) {
 +        uint32_t w = out[i].w[0];
@@ -1906,7 +2425,8 @@ index 0000000..1f7be42
 +static int output_layout(const SgxScene *scene, uint8_t *offsets,
 +                         uint8_t *sizes)
 +{
-+    static const uint8_t of_set[8] = { 0, 2, 0, 3, 0, 0, 0, 4 };
++    /* With 5, the third one is a divisor */
++    static const uint8_t of_set[8] = { 0, 2, 0, 3, 0, 3, 0, 4 };
 +    int at = 4, size_at;
 +
 +    for (int i = 0; i < 2; i++) {
@@ -2306,7 +2826,7 @@ index 0000000..1f7be42
 +{
 +    int count = extract32(w[0], 0, 22), kind = extract32(w[0], 26, 2);
 +    bool fan = extract32(w[0], 28, 1), wide = extract32(w[2], 24, 1);
-+    uint32_t pds = PDS_HEAP + (extract32(w[4], 0, 24) << 4);
++    uint32_t pds = r->pds_base + (extract32(w[4], 0, 24) << 4);
 +    int rows = extract32(w[5], 0, 7), words = extract32(c->output, 24, 8);
 +    g_autofree uint32_t *index = g_new(uint32_t, count + 1);
 +    g_autofree uint32_t *slot = NULL, *unique = NULL;
@@ -2421,7 +2941,7 @@ index 0000000..1f7be42
 +        load_words(r, stream, w, 6);
 +        switch (w[0] >> 29) {
 +        case 2: case 3:                 /* a program for new state */
-+            if (run_once(r, c, s, PDS_HEAP + (extract32(w[0], 0, 24) << 4),
++            if (run_once(r, c, s, r->pds_base + (extract32(w[0], 0, 24) << 4),
 +                         w[1] >> 26, &values)) {
 +                if (w[0] >> 29 == 2) {
 +                    state_update(c, s);
@@ -2799,15 +3319,18 @@ index 0000000..1f7be42
 +        }
 +    }
 +    if (extract32(m->isp[1], 8, 1) || m->isp[1] >> 15) {
-+        /* Polygon offset: 15 and below are negative in both fields */
-+        int factor = extract32(m->isp[1], 20, 5) - 15;
-+        int units = extract32(m->isp[1], 15, 5) - 15;
++        int factor = sextract32(m->isp[1], 20, 5);
++        int units = sextract32(m->isp[1], 15, 5);
 +        float dx = p->ux * (p->z[1] - p->z[0]) + p->vx * (p->z[2] - p->z[0]);
 +        float dy = p->uy * (p->z[1] - p->z[0]) + p->vy * (p->z[2] - p->z[0]);
 +        float slope = MAX(fabsf(dx), fabsf(dy));
 +
-+        factor -= factor <= 0;
-+        units -= units <= 0;
++        if (w->renderer->target->odd_offsets) {   /* 16 is 1, and 15 is -1 */
++            factor = extract32(m->isp[1], 20, 5) - 15;
++            units = extract32(m->isp[1], 15, 5) - 15;
++            factor -= factor <= 0;
++            units -= units <= 0;
++        }
 +        FOR(i) {
 +            z[i] += slope * factor + units * 0x1p-22f;
 +        }
@@ -2877,11 +3400,11 @@ index 0000000..1f7be42
 +    SgxRenderer *r = w->renderer;
 +    const Output *o = &r->output;
 +
-+    for (int y = ty; y < MIN(ty + TILE, o->y1 + 1); y++) {
++    for (int y = MAX(ty, o->y0); y < MIN(ty + TILE, o->y1 + 1); y++) {
 +        const uint32_t *c = &w->colour[(y - ty) * TILE];
 +        uint32_t row = o->address + o->y[y] * o->size;
 +
-+        for (int x = tx; x < MIN(tx + TILE, o->x1 + 1); x++) {
++        for (int x = MAX(tx, o->x0); x < MIN(tx + TILE, o->x1 + 1); x++) {
 +            void *p = pointer(r, row + o->x[x] * o->size);
 +            uint32_t v = c[x - tx];
 +
@@ -2905,6 +3428,12 @@ index 0000000..1f7be42
 +                *(uint16_t *)p = narrow(v >> 24, 15) << 12 |
 +                                 narrow(v >> 16, 15) << 8 |
 +                                 narrow(v >> 8, 15) << 4 | narrow(v, 15);
++                break;
++            case 7:
++                *(uint16_t *)p = (v >> 24) << 8 | (v >> 16 & 0xff);
++                break;
++            case 8:
++                *(uint8_t *)p = v >> 16;
 +                break;
 +            default:
 +                *(uint32_t *)p = v;
@@ -3018,7 +3547,9 @@ index 0000000..1f7be42
 +        if (tile >= r->tiles_x * r->tiles_y) {
 +            break;
 +        }
-+        draw_tile(w, tile);
++        if ((tile / r->tiles_x + 1) * TILE > r->output.y0) {
++            draw_tile(w, tile);
++        }
 +    }
 +    arena_reset(&arena);
 +}
@@ -3048,40 +3579,66 @@ index 0000000..1f7be42
 +    return NULL;
 +}
 +
++/* How many sets of texture coordinates the object's corners have */
++static int background_sets(const Material *m, const uint32_t *words, int max)
++{
++    int used = 0;
++
++    for (int i = 0; i < m->num_iterations; i++) {
++        const Iteration *it = &m->iterations[i];
++
++        used = MAX(used, it->set < 10 ? it->set + 1 : 0);
++        used = MAX(used, it->sample >= 0 && it->sample < 10 ?
++                         it->sample + 1 : 0);
++    }
++    /* There may be more than it uses. Positions come with a depth of 1. */
++    for (int n = used; n <= max; n++) {
++        const uint32_t *corners = words + 5 + n * 6;
++
++        if (corners[1] == 0x3f800000 && corners[3] == 0x3f800000 &&
++            corners[5] == 0x3f800000) {
++            return n;
++        }
++    }
++    return MIN(used, max);
++}
++
 +/*
 + * The object that every tile starts with: usually the old contents of the
-+ * target, or for copies their source. It has three corners with positions and
-+ * texture coordinates.
++ * target, or for copies their source. It has three corners with some sets of
++ * texture coordinates each, and then the corners' positions.
 + */
 +static void make_background(SgxRenderer *r, SgxScene *scene,
 +                            const SgxTarget *t)
 +{
 +    UsseState *s = &r->workers[0]->usse;
-+    uint32_t words[16];
-+    float *varyings = arena_alloc(&scene->arena, 3 * 8 * sizeof(float));
++    uint32_t words[5 + 7 * 6 + 6] = { 0 };
++    float *varyings = arena_alloc(&scene->arena, 3 * 20 * sizeof(float));
 +    Primitive *p = &r->background;
 +    Material *m = new_material(scene);
 +    float x[3], y[3], area;
++    int sets;
 +
 +    memset(p, 0, sizeof(*p));
-+    load_words(r, t->background, words, 16);
++    setup_pixels(r, scene, s, m, t->background_pds);
++    load_words(r, t->background, words, ARRAY_SIZE(words));
++    sets = background_sets(m, words, 7);
 +    for (int i = 0; i < 3; i++) {
-+        uint32_t at = words[11 + i * 2];
-+        float *v = varyings + i * 8;
++        uint32_t at = words[5 + sets * 6 + i * 2];
++        float *v = varyings + i * 20;
 +
 +        x[i] = ((int)(at >> 16) - 0x4000) / 16.0f;
 +        y[i] = ((int)(at & 0xffff) - 0x4000) / 16.0f;
-+        memset(v, 0, 8 * sizeof(float));
-+        memcpy(&v[4], &words[3 + i * 2], 8);
++        memset(v, 0, 20 * sizeof(float));
++        memcpy(&v[4], &words[3 + i * sets * 2], sets * 8);
 +        p->varyings[i] = v;
 +        p->z[i] = t->clear_depth;
 +        p->q[i] = 1;
 +    }
-+    setup_pixels(r, scene, s, m, t->background_pds);
 +    m->isp[0] = 7 << 22 | 1 << 20;
 +    m->isp[1] = 0xf0;
 +    for (int i = 0; i < 10; i++) {
-+        m->set_offset[i] = 4;
++        m->set_offset[i] = i < sets ? 4 + i * 2 : 4;
 +        m->set_size[i] = 2;
 +    }
 +    p->material = m;
@@ -3106,33 +3663,66 @@ index 0000000..1f7be42
 +{
 +    UsseState *s = &r->workers[0]->usse;
 +    PdsOutput u = { .w = { t->end_of_tile } };
-+    uint32_t base, entry, phase2, format;
++    uint32_t base, entry, phase2, format, first[4], start, size;
 +    Output *o = &r->output;
 +    UsseProgram p;
++    bool sorts;
 +
 +    /* A shader that hands over four words about the target */
 +    shader_address(r, &u, &base, &entry, &phase2);
 +    usse_decode(&p, base, entry, 0, fetch_insn, r);
++    /*
++     * Drivers of version 1.17 have one that also puts pixels into the order of
++     * textures, for those that are wider than high. It takes turns with
++     * another copy of itself. This needs only its first instructions, which
++     * load the size and r0 to r3 for the usual two messages.
++     */
++    load_words(r, entry, first, 4);
++    sorts = first[0] >> 21 == 7 && first[1] >> 20 == 0xfca &&
++            first[2] >> 21 == 6 && first[3] >> 20 == 0xfca && p.count > 8;
++    if (sorts) {
++        p.count = 8;
++        p.insns[7].end = true;
++    }
 +    usse_start(s);
 +    usse_run(s, &p);
 +    g_free(p.insns);
-+    if (s->emits < 2) {
++    if (sorts) {
++        start = s->r[0][0];
++        size = s->r[1][0];
++        format = s->r[2][0];
++        o->address = s->r[3][0] & ~3;
++    } else if (s->emits < 2) {
 +        return false;
++    } else {
++        start = s->emit[0][0];
++        size = s->emit[0][1];
++        format = s->emit[1][0];
++        o->address = s->emit[1][1] & ~3;
 +    }
-+    o->x1 = extract32(s->emit[0][1], 0, 12);
-+    o->y1 = extract32(s->emit[0][1], 12, 12);
-+    format = s->emit[1][0];
-+    o->address = s->emit[1][1] & ~3;
++    o->x0 = extract32(start, 0, 12);
++    o->y0 = extract32(start, 12, 12);
++    o->x1 = extract32(size, 0, 12);
++    o->y1 = extract32(size, 12, 12);
 +    o->pitch = (extract32(format, 16, 10) + 1) * 2;
 +    o->tiled = extract32(format, 26, 1);
-+    o->twiddled = extract32(format, 27, 1);
++    o->twiddled = extract32(format, 27, 1) || sorts;
 +    o->format = format >> 28;
-+    o->size = o->format >= 3 && o->format <= 5 ? 2 : 4;
++    o->size = o->format == 8 ? 1 : o->format >= 3 && o->format <= 7 ? 2 : 4;
 +    o->width = MAX(o->x1 + 1, o->pitch);
 +    o->height = o->y1 + 1;
 +    if (o->twiddled) {
-+        o->width = 1 << (32 - clz32(o->x1 | 1) - (o->x1 == 0));
-+        o->height = 1 << (32 - clz32(o->y1 | 1) - (o->y1 == 0));
++        /* Only a part of it may be drawn, so there is also the full size */
++        o->width = 16 << extract32(start, 28, 4);
++        o->height = 16 << extract32(start, 24, 4);
++        if (o->width <= 16) {
++            o->width = 1 << (32 - clz32(o->x1 | 1) - (o->x1 == 0));
++        }
++        if (o->height <= 16) {
++            o->height = 1 << (32 - clz32(o->y1 | 1) - (o->y1 == 0));
++        }
++        o->width = MAX(o->width, o->x1 + 1);
++        o->height = MAX(o->height, o->y1 + 1);
 +    }
 +    o->x = arena_alloc(arena, (o->width + 1) * 4);
 +    o->y = arena_alloc(arena, (o->height + 1) * 4);
@@ -3248,10 +3838,11 @@ index 0000000..1f7be42
 +}
 +
 +void sgx_renderer_set_memory(SgxRenderer *r, uint8_t *const *pages,
-+                             const uint32_t *code_bases)
++                             const uint32_t *code_bases, uint32_t pds_base)
 +{
 +    r->pages = pages;
 +    memcpy(r->code_bases, code_bases, sizeof(r->code_bases));
++    r->pds_base = pds_base;
 +}
 +
 +SgxRenderer *sgx_renderer_new(int threads)
@@ -3278,10 +3869,10 @@ index 0000000..1f7be42
 +}
 diff --git a/hw/arm/sgx530_render.h b/hw/arm/sgx530_render.h
 new file mode 100644
-index 0000000..8baaa57
+index 0000000..f511f4d
 --- /dev/null
 +++ b/hw/arm/sgx530_render.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,56 @@
 +/*
 + * Drawing for the PowerVR SGX530: from the streams that the driver leaves in
 + * memory to pictures
@@ -3307,6 +3898,7 @@ index 0000000..8baaa57
 +    /* Depth and stencil in memory, or 0 */
 +    uint32_t depth, stencil;
 +    bool load_depth, store_depth;
++    bool odd_offsets;           /* polygon offsets as of old drivers */
 +} SgxTarget;
 +
 +SgxRenderer *sgx_renderer_new(int threads);
@@ -3316,7 +3908,7 @@ index 0000000..8baaa57
 + * not there, and the bases of shader programs (USE_CODE_BASE)
 + */
 +void sgx_renderer_set_memory(SgxRenderer *r, uint8_t *const *pages,
-+                             const uint32_t *code_bases);
++                             const uint32_t *code_bases, uint32_t pds_base);
 +
 +SgxScene *sgx_scene_new(void);
 +void sgx_scene_free(SgxScene *scene);
@@ -3339,7 +3931,7 @@ index 0000000..8baaa57
 +#endif
 diff --git a/hw/arm/sgx530_usse.c b/hw/arm/sgx530_usse.c
 new file mode 100644
-index 0000000..986260d
+index 0000000..61aa8cd
 --- /dev/null
 +++ b/hw/arm/sgx530_usse.c
 @@ -0,0 +1,2110 @@
@@ -3886,8 +4478,8 @@ index 0000000..986260d
 +                a1[i] = l1 * i1 + r1 * m1[i];
 +                break;
 +            case 3:
-+                a0[i] = l0 * s0 + r0 * s1;
-+                a1[i] = l1 * s0 + r1 * s2;
++                a0[i] = l0 * s1 + r0 * s0;
++                a1[i] = l1 * r0 * s0 + r1 * s2;
 +                break;
 +            }
 +        }
@@ -5556,15 +6148,16 @@ index 0000000..af93358
 +
 +#endif
 diff --git a/hw/arm/trace-events b/hw/arm/trace-events
-index 8735435..ba5bb79 100644
+index 8735435..2a6de1c 100644
 --- a/hw/arm/trace-events
 +++ b/hw/arm/trace-events
-@@ -101,3 +101,8 @@ bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
+@@ -101,3 +101,9 @@ bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
  n900_gles_call(uint32_t ctx, const char *name, const char *args, uint32_t ret, const char *note) "[%u] %s(%s) = 0x%x%s"
  n900_gles_frame(uint32_t ctx) "[%u] end of frame"
  n900_gles_shader(uint32_t shader, int line, const char *source) "shader %u:%d: %s"
 +
 +# sgx530.c
++sgx530_command(uint32_t code, uint32_t cache, uint32_t data0, uint32_t data1) "0x%x cache %u data 0x%08x 0x%08x"
 +sgx530_transfer(uint32_t ctx, uint32_t cmd) "context 0x%08x command 0x%08x"
 +sgx530_raster(uint32_t ctx, uint32_t cmd, uint32_t flags, uint32_t target) "context 0x%08x command 0x%08x flags 0x%x target 0x%08x"
 +sgx530_counts(uint32_t draws, uint32_t vertices, uint32_t primitives, uint64_t pixels, uint32_t unknown) "so far %u draws, %u vertices, %u primitives, %" PRIu64 " pixels, %u unknown instructions or formats"

@@ -26,4 +26,9 @@ kernel:
     # Root shell on the phone's first serial port, see README.md
     # - N900_SHELL=1
 
+# Android's own drivers for these instead of our replacements
+real_drivers:
+  gpu: false
+  wifi: false
+
 qemu_options: []

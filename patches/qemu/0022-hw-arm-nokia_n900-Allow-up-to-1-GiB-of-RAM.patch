@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 18:05:02 +0100
+Subject: [PATCH] hw/arm/nokia_n900: Allow up to 1 GiB of RAM
+
+Current Linux kernels can use it, which helps Maemo Leste.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/nokia_n900.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index 3e9d3a2..1392852 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -38,7 +38,7 @@
+ 
+ #define N900_BOARD_ID       1955        /* MACH_TYPE_NOKIA_RX51 */
+ #define N900_RAM_SIZE       (256 * MiB)
+-#define N900_MAX_RAM_SIZE   (368 * MiB)
++#define N900_MAX_RAM_SIZE   (1 * GiB)
+ 
+ /* SoC GPIO pins */
+ #define N900_GPIO_LP5523_IRQ    55
+@@ -518,12 +518,13 @@ static void n900_init(MachineState *machine)
+     Omap3State *soc;
+ 
+     /*
+-     * The N900 has 256 MiB. Maemo's kernel can use more with a "vmalloc="
++     * The N900 has 256 MiB. Maemo's kernel can use up to 368 with a "vmalloc="
+      * parameter that leaves room for it: both share 384 MiB of addresses.
++     * Current kernels take what the OMAP3 can address.
+      */
+     if (machine->ram_size < N900_RAM_SIZE ||
+         machine->ram_size > N900_MAX_RAM_SIZE) {
+-        error_report("this machine takes 256 to 368 MiB of RAM");
++        error_report("this machine takes 256 MiB to 1 GiB of RAM");
+         exit(1);
+     }
+     n900_binfo.ram_size = machine->ram_size;

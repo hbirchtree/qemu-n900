@@ -178,7 +178,10 @@ Android turns its screen off after a minute. F2, "Lock" on the web page, turns i
 on again; touching it does not. The time is in Android's display settings.
 
 After an update of this project, run `tools/mknitdroid.py` again. Android and
-what you have changed in it stay; only its boot files are made anew.
+what you have changed in it stay; only its boot files are made anew. To use
+Android's own GPU driver (`real_drivers` in the settings) with an image that an
+older version of this project made, delete `images/nitdroid/emmc.img` and
+`images/nitdroid/changes` before that. This resets Android.
 
 ## Package sources
 
@@ -240,18 +243,20 @@ generated from `guest/gles_api.py`. For Android, the same code makes one library
 with EGL and both versions of OpenGL ES; `setprop debug.egl.hw 0`, then `stop`
 and `start` in a root shell switch to Android's software renderer.
 
-**Nokia's own drivers.** Without any replacements for graphics or the network,
-start with `REAL_GPU=1` and `REAL_WIFI=1`, or use `real_drivers` in the settings:
+**The systems' own drivers.** Without any replacements for graphics or the
+network, start with `REAL_GPU=1` and `REAL_WIFI=1`, or use `real_drivers` in the
+settings:
 
-- GPU: Nokia's kernel driver, shader compiler and OpenGL ES libraries run as they
+- GPU: The kernel driver, shader compiler and OpenGL ES libraries run as they
   are, on an emulated SGX530 that draws on this computer's processor. The chip's
-  firmware is loaded but not run: QEMU reads its command queues instead. Bounce
+  firmware is loaded but not run: QEMU reads its command queues instead. These
+  differ between versions of the driver, and it knows those of Maemo (1.3.13),
+  NITDroid (1.5.15) and Maemo Leste (1.17). Bounce
   Evolution runs at 30 to 60 pictures per second on a fast desktop computer.
   Depth and stencil values are lost between renders of the same picture, which
-  happens when a program reads pixels back halfway. Only for Maemo: NITDroid and
-  Maemo Leste have other versions of the driver, which do not start. Test scenes
-  mostly look the same as with the replacement libraries, but neither is a
-  reference for the real chip's exact pixels or timing.
+  happens when a program reads pixels back halfway. Test scenes mostly look the
+  same as with the replacement libraries, but neither is a reference for the real
+  chip's exact pixels or timing.
 - Wi-Fi: Nokia's `wl12xx` driver and network daemons use an emulated WL1251, which
   sees one open network, "QEMU". Encrypted and ad hoc networks are not emulated.
   This also works for NITDroid, where Wi-Fi then has to be told once to use
