@@ -6,6 +6,7 @@
 #   SHARE=DIRECTORY SHARE_READ_ONLY=1 ./run.sh
 #   N900_SHELL=1 ./run.sh -serial null -serial mon:stdio    # root shell
 #   SSH_PORT=2222 ./run.sh              # SSH, for this computer only
+#   REAL_GPU=1 REAL_WIFI=1 ./run.sh     # Nokia's own drivers for these
 #   CONFIG=FILE ./run.sh                # instead of config.yml
 # Lasting settings belong in config.yml, see config.example.yml.
 # Changes are kept in images/{flash,emmc}.qcow2, unless config.yml has another
@@ -25,6 +26,8 @@ if [ -n "$CONFIG" ]; then
     fi
     N900_SHELL=${N900_SHELL-$config_root_shell}
     SSH_PORT=${SSH_PORT-$config_ssh_port}
+    REAL_GPU=${REAL_GPU-$config_real_gpu}
+    REAL_WIFI=${REAL_WIFI-$config_real_wifi}
     eval "set -- $config_options \"\$@\""
     case " $* " in
     *" -icount "*) ;;
@@ -121,7 +124,8 @@ case " $* " in
 *" -nic "*|*" -net "*|*" -netdev "*) ;;
 *)  if qemu/build/qemu-system-arm -M n900 -netdev help | grep -qx user; then
         proxy=tcp:10.0.2.100:8080-cmd:https/https_proxy.py
-        set -- -nic "user,guestfwd=$proxy$share$ssh" "$@"
+        set -- -nic "user${REAL_WIFI:+,model=wl1251},guestfwd=$proxy$share$ssh" \
+            "$@"
         share=
         ssh=
     fi ;;
@@ -135,6 +139,7 @@ if [ -n "$config_initrd" ]; then
     command_line=
 else
     command_line=" ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option"
+    command_line="$command_line${REAL_GPU:+ N900_REAL_GPU=1}${REAL_WIFI:+ N900_REAL_WIFI=1}"
 fi
 command_line="console=ttyS2,115200n8$command_line$vmalloc"
 

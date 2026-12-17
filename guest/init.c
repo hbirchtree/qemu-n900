@@ -11,6 +11,8 @@
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
  *   N900_SSH=1     start the SSH server from guest/opt
  *   N900_SHARE=rw  mount the directory that the host shares; ro: only to read
+ *   N900_REAL_GPU=1, N900_REAL_WIFI=1
+ *                  leave Maemo's own drivers for these alone
  */
 
 #include "sys.h"
@@ -172,7 +174,7 @@ static void wait_for_file(const char *staged, const char *path)
 static char late_source[16];
 static char late_path[256];
 
-static void apply_overlay(void)
+static void apply_overlay(int real_gpu, int real_wifi)
 {
     static char list[4096];
     static char path[256] = "/root";
@@ -184,12 +186,19 @@ static void apply_overlay(void)
     /*
      * Lines of "source destination". A plus sign before the destination marks
      * files that the firmware does not have, a question mark one that a
-     * package brings.
+     * package brings. Before the source, G and W are for lines that only apply
+     * with Maemo's own GPU and Wi-Fi drivers, g and w for those without.
      */
     for (char *p = list; p < list + len;) {
         char *src = p, *dst;
-        int i = 5;
+        int i = 5, wanted = 1;
         long err;
+
+        if (*src != '/') {
+            wanted = *src == (real_gpu ? 'G' : 'g') ||
+                     *src == (real_wifi ? 'W' : 'w');
+            src++;
+        }
 
         while (*p && *p != ' ') {
             p++;
@@ -200,6 +209,9 @@ static void apply_overlay(void)
             p++;
         }
         *p++ = 0;
+        if (!wanted) {
+            continue;
+        }
         for (const char *d = dst + (*dst != '/'); *d && i < 255; d++) {
             path[i++] = *d;
         }
@@ -296,13 +308,15 @@ __attribute__((used)) void start(long *sp)
 {
     static char *const argv[] = { "/sbin/preinit", 0 };
     char **envp = (char **)sp + 1 + sp[0] + 1;
-    int shell = 0, ssh = 0, shared = 0, read_only = 0;
+    int shell = 0, ssh = 0, shared = 0, read_only = 0, gpu = 0, wifi = 0;
 
     for (char **e = envp; *e; e++) {
         shell |= starts_with(*e, "N900_SHELL=1");
         ssh |= starts_with(*e, "N900_SSH=1");
         shared |= starts_with(*e, "N900_SHARE=");
         read_only |= starts_with(*e, "N900_SHARE=ro");
+        gpu |= starts_with(*e, "N900_REAL_GPU=1");
+        wifi |= starts_with(*e, "N900_REAL_WIFI=1");
     }
 
     /* Retry in case UBI is still attaching */
@@ -313,7 +327,7 @@ __attribute__((used)) void start(long *sp)
         }
         sleep_ms(100);
     }
-    apply_overlay();
+    apply_overlay(gpu, wifi);
     preload_list();
     SYS(chdir, "/root", 0, 0, 0, 0);
     if (late_source[0]) {

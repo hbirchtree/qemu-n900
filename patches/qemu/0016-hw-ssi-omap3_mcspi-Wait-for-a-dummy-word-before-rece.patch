@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 12:00:35 +0100
+Subject: [PATCH] hw/ssi/omap3_mcspi: Wait for a dummy word before receiving
+
+In receive-only mode the controller starts with a write to the transmit
+register. Enabling the channel already started it here. Nokia's kernel does
+that while the mode of the previous message is still set, so that a word too
+many was received before the chip select, and the data was off by one word.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/ssi/omap3_mcspi.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/hw/ssi/omap3_mcspi.c b/hw/ssi/omap3_mcspi.c
+index cf86941..2f97aba 100644
+--- a/hw/ssi/omap3_mcspi.c
++++ b/hw/ssi/omap3_mcspi.c
+@@ -92,7 +92,10 @@ static void mcspi_transfer(Omap3McspiState *s, int n)
+     }
+ }
+ 
+-/* In receive-only mode the controller clocks in words by itself */
++/*
++ * In receive-only mode the controller clocks in words by itself, once a dummy
++ * word was written to the transmit register, which is not sent.
++ */
+ static void mcspi_receive(Omap3McspiState *s, int n)
+ {
+     McspiChannel *c = &s->ch[n];
+@@ -189,12 +192,10 @@ static void mcspi_write(void *opaque, hwaddr addr, uint64_t value,
+                 c->rx_full = false;
+             }
+             c->ctrl = value & 1;
+-            mcspi_receive(s, n);
+             break;
+         case 0x0c: /* TX */
+             c->tx = value;
+             if (mcspi_mode(c) == CHCONF_TRM_RX_ONLY) {
+-                /* Some drivers start with a dummy word, which is not sent */
+                 mcspi_receive(s, n);
+             } else if (c->ctrl & 1) {
+                 mcspi_transfer(s, n);

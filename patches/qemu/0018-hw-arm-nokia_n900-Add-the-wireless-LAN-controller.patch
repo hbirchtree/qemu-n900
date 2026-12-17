@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 12:00:35 +0100
+Subject: [PATCH] hw/arm/nokia_n900: Add the wireless LAN controller
+
+It is always there, like on the phone, but only finds an access point with
+"-nic ...,model=wl1251". The Ethernet controller stays the default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig      |  1 +
+ hw/arm/nokia_n900.c | 27 ++++++++++++++++++++++-----
+ 2 files changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index a90597d..3a97a45 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -159,6 +159,7 @@ config NOKIA_N900
+     select SMC91C111
+     select TSC2005
+     select TWL4030
++    select WL1251
+ 
+ config REALVIEW
+     bool
+diff --git a/hw/arm/nokia_n900.c b/hw/arm/nokia_n900.c
+index 442192e..3e9d3a2 100644
+--- a/hw/arm/nokia_n900.c
++++ b/hw/arm/nokia_n900.c
+@@ -22,6 +22,7 @@
+ #include "hw/misc/n900_i2c.h"
+ #include "hw/misc/twl4030.h"
+ #include "hw/net/smc91c111.h"
++#include "hw/net/wl1251.h"
+ #include "hw/sd/sd.h"
+ #include "hw/ssi/ssi.h"
+ #include "qapi/error.h"
+@@ -47,6 +48,8 @@
+ #define N900_GPIO_SLIDE         71      /* high when closed */
+ #define N900_GPIO_PROXIMITY     89      /* low when covered */
+ #define N900_GPIO_TSC2005_IRQ   100
++#define N900_GPIO_WL1251_IRQ    42
++#define N900_GPIO_WL1251_POWER  87
+ #define N900_GPIO_CAM_COVER     110     /* high when open */
+ #define N900_GPIO_KB_LOCK       113     /* active low */
+ #define N900_GPIO_ETHERNET_IRQ  54
+@@ -474,11 +477,12 @@ static void n900_create_ethernet(Omap3State *soc)
+                       sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0));
+ }
+ 
+-static DeviceState *n900_create_spi(Omap3State *soc, DeviceState *dev, int cs)
++static DeviceState *n900_create_spi(Omap3State *soc, DeviceState *dev, int bus,
++                                    int cs)
+ {
+     qdev_prop_set_uint8(dev, "cs", cs);
+-    ssi_realize_and_unref(dev, omap3_spi_bus(soc, 0), &error_fatal);
+-    qdev_connect_gpio_out_named(soc->mcspi[0], "cs", cs,
++    ssi_realize_and_unref(dev, omap3_spi_bus(soc, bus), &error_fatal);
++    qdev_connect_gpio_out_named(soc->mcspi[bus], "cs", cs,
+                                 qdev_get_gpio_in_named(dev, SSI_GPIO_CS, 0));
+     return dev;
+ }
+@@ -492,10 +496,22 @@ static void n900_create_touchscreen(Omap3State *soc)
+     qdev_prop_set_int32(dev, "x-max", 3880);
+     qdev_prop_set_int32(dev, "y-min", 3780);
+     qdev_prop_set_int32(dev, "y-max", 235);
+-    n900_create_spi(soc, dev, 0);
++    n900_create_spi(soc, dev, 0, 0);
+     qdev_connect_gpio_out(dev, 0, omap3_gpio_in(soc, N900_GPIO_TSC2005_IRQ));
+ }
+ 
++/* Connected to the network with "-nic ...,model=wl1251" */
++static void n900_create_wlan(Omap3State *soc)
++{
++    DeviceState *dev = qdev_new(TYPE_WL1251);
++
++    qemu_configure_nic_device(dev, false, NULL);
++    n900_create_spi(soc, dev, 3, 0);
++    qdev_connect_gpio_out(dev, 0, omap3_gpio_in(soc, N900_GPIO_WL1251_IRQ));
++    omap3_gpio_connect_out(soc, N900_GPIO_WL1251_POWER,
++                           qdev_get_gpio_in(dev, 0));
++}
++
+ static void n900_init(MachineState *machine)
+ {
+     DeviceState *buttons, *twl;
+@@ -533,8 +549,9 @@ static void n900_init(MachineState *machine)
+     n900_create_onenand(soc);
+     n900_create_storage(soc);
+     n900_create_ethernet(soc);
++    n900_create_wlan(soc);
+     n900_create_touchscreen(soc);
+-    n900_create_spi(soc, qdev_new(TYPE_ACX565AKM), 2);
++    n900_create_spi(soc, qdev_new(TYPE_ACX565AKM), 0, 2);
+     twl = n900_create_twl4030(machine, soc);
+     n900_create_i2c_chips(machine, soc);
+ 

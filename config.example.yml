@@ -31,6 +31,14 @@ kernel:
   initrd:               # for example ~/n900/initramfs.cpio
   options: []           # for example [ignore_loglevel, printk.time=1]
 
+# Use Nokia's own drivers and libraries with an emulated chip, instead of our
+# replacements. Maemo only, and takes effect at the next start.
+#   gpu    OpenGL ES is drawn by this computer's processor, not its GPU
+#   wifi   a Wi-Fi chip that sees one open network, "QEMU", instead of Ethernet
+real_drivers:
+  gpu: false
+  wifi: false
+
 # A directory of this computer, as the folder "host" in the phone's documents
 share:
   directory:            # for example ~/maemo-files

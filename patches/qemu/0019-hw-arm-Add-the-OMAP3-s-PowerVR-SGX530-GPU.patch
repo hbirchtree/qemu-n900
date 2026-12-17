@@ -1,0 +1,5590 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 13:31:31 +0100
+Subject: [PATCH] hw/arm: Add the OMAP3's PowerVR SGX530 GPU
+
+Nokia's driver for the N900, its firmware loader and its OpenGL ES
+libraries run unmodified on it. The firmware itself is not executed. The
+device reads the command queues that the firmware would, and draws on the
+host's processor:
+
+- sgx530.c has the registers, the queues and the MMU's page tables, and a
+  thread that takes the commands
+- sgx530_usse.c runs shader programs, for 64 pixels or vertices at a time
+- sgx530_render.c has the rest: programs that fetch data for shaders,
+  clipping, rasterization, textures, depth, stencil, and output formats
+
+Depth and stencil values do not survive the end of a render.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/meson.build     |    4 +-
+ hw/arm/omap3.c         |    5 +-
+ hw/arm/sgx530.c        |  685 +++++++++++
+ hw/arm/sgx530_render.c | 2501 ++++++++++++++++++++++++++++++++++++++++
+ hw/arm/sgx530_render.h |   55 +
+ hw/arm/sgx530_usse.c   | 2110 +++++++++++++++++++++++++++++++++
+ hw/arm/sgx530_usse.h   |   96 ++
+ hw/arm/trace-events    |    5 +
+ include/hw/arm/omap3.h |    2 +
+ 9 files changed, 5460 insertions(+), 3 deletions(-)
+ create mode 100644 hw/arm/sgx530.c
+ create mode 100644 hw/arm/sgx530_render.c
+ create mode 100644 hw/arm/sgx530_render.h
+ create mode 100644 hw/arm/sgx530_usse.c
+ create mode 100644 hw/arm/sgx530_usse.h
+
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index f552426..71f1b15 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -22,13 +22,13 @@ arm_common_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m.c'))
+ arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP', if_true: files('omap1.c'))
+-arm_common_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3.c'))
++arm_common_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3.c', 'pvrtc.c', 'sgx530.c', 'sgx530_render.c', 'sgx530_usse.c'))
+ arm_common_ss.add(when: 'CONFIG_NOKIA_N900', if_true: files('nokia_n900.c', 'n900_camera.c', 'n900_keyboard.c'))
+ egl = dependency('egl', required: false)
+ glesv2 = dependency('glesv2', required: false)
+ if egl.found() and glesv2.found()
+   arm_common_ss.add(when: ['CONFIG_NOKIA_N900', egl, glesv2],
+-                    if_true: files('n900_gles.c', 'pvrtc.c'))
++                    if_true: files('n900_gles.c'))
+ else
+   arm_common_ss.add(when: 'CONFIG_NOKIA_N900',
+                     if_true: files('n900_gles-stub.c'))
+diff --git a/hw/arm/omap3.c b/hw/arm/omap3.c
+index a541cd8..a35cd81 100644
+--- a/hw/arm/omap3.c
++++ b/hw/arm/omap3.c
+@@ -94,7 +94,6 @@ static const struct {
+     { "omap3-l4-core",  0x48000000, 0x00300000 },
+     { "omap3-l4-wkup",  0x48300000, 0x00040000 },
+     { "omap3-l4-per",   0x49000000, 0x00100000 },
+-    { "omap3-sgx",      0x50000000, 0x00010000 },
+     { "omap3-l4-emu",   0x54000000, 0x00800000 },
+     { "omap3-iva2",     0x5c000000, 0x02000000 },
+     { "omap3-l3",       0x68000000, 0x01000000 },
+@@ -221,6 +220,10 @@ static void omap3_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(s->dss), 0,
+                        qdev_get_gpio_in(s->intc, 25));
+ 
++    s->sgx = omap3_create(s, TYPE_SGX530, "sgx", 0x50000000);
++    sysbus_connect_irq(SYS_BUS_DEVICE(s->sgx), 0,
++                       qdev_get_gpio_in(s->intc, 21));
++
+     musb = omap3_create(s, TYPE_OMAP3_MUSB, "musb", 0x480ab000);
+     sysbus_mmio_map(SYS_BUS_DEVICE(musb), 1, 0x480ab400);
+     sysbus_connect_irq(SYS_BUS_DEVICE(musb), 0, qdev_get_gpio_in(s->intc, 92));
+diff --git a/hw/arm/sgx530.c b/hw/arm/sgx530.c
+new file mode 100644
+index 0000000..9ff5873
+--- /dev/null
++++ b/hw/arm/sgx530.c
+@@ -0,0 +1,685 @@
++/*
++ * Imagination PowerVR SGX530 graphics processor, as in the TI OMAP3430
++ *
++ * The driver loads firmware into the chip, which takes commands from queues in
++ * memory. The firmware is not run here. This device reads the queues itself,
++ * has sgx530_render.c draw, and reports back like the firmware of Nokia's
++ * driver for the N900 (1.3.13.1607) would.
++ *
++ * Much of what is known about the chip and its data structures comes from the
++ * documentation of https://github.com/The1TrueJoe/powervr_sgx, which is about
++ * the SGX545.
++ *
++ * Not emulated: depth and stencil values that outlive a render, and other
++ * versions of the driver and its firmware.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/arm/omap3.h"
++#include "hw/core/irq.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qemu/lockable.h"
++#include "qemu/log.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qemu/rcu.h"
++#include "qemu/thread.h"
++#include "qemu/timer.h"
++#include "sgx530_render.h"
++#include "system/address-spaces.h"
++#include "system/memory.h"
++#include "system/runstate.h"
++#include "trace.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(Sgx530State, SGX530)
++
++enum {
++    R_CORE_ID = 0x010, R_CORE_REVISION = 0x014, R_SOFT_RESET = 0x080,
++    R_EVENT_HOST_ENABLE2 = 0x110, R_EVENT_HOST_CLEAR2 = 0x114,
++    R_EVENT_STATUS2 = 0x118, R_EVENT_STATUS = 0x12c,
++    R_EVENT_HOST_ENABLE = 0x130, R_EVENT_HOST_CLEAR = 0x134,
++    R_EVENT_KICKER = 0xac4, R_EVENT_KICK = 0xac8,
++    R_BIF_DIR_LIST_BASE0 = 0xc84,
++};
++
++struct Sgx530State {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    uint32_t regs[0x4000 / 4];
++    QEMUTimer *timer;
++    uint32_t tasks;
++
++    /* Work is done in a thread, and only the lock's owner changes these */
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond changed;
++    bool kicked, busy, quit;
++    QEMUBH *done;
++
++    /* Found when the firmware starts */
++    uint32_t kernel_pd;
++    uint32_t ccb;           /* kernel's command queue */
++    uint32_t ccb_ctl;       /* its write and read offsets */
++    uint32_t host_ctl;
++
++    SgxRenderer *renderer;
++    GHashTable *scenes;     /* by render target */
++    uint8_t **pages;
++    struct SgxRam {
++        hwaddr base;
++        uint64_t size;
++        uint8_t *host;      /* NULL if this is not memory */
++        MemoryRegion *mr;
++    } ram[8];
++    int num_rams;
++};
++
++static void sgx_update(Sgx530State *s)
++{
++    uint32_t on = s->regs[R_EVENT_STATUS / 4] &
++                  s->regs[R_EVENT_HOST_ENABLE / 4] & 0x7fffffff;
++    uint32_t on2 = s->regs[R_EVENT_STATUS2 / 4] &
++                   s->regs[R_EVENT_HOST_ENABLE2 / 4];
++
++    qemu_set_irq(s->irq, on || on2);
++}
++
++static void sgx_phys_read(hwaddr addr, void *buffer, size_t size)
++{
++    address_space_read(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
++                       buffer, size);
++}
++
++static bool sgx_translate(uint32_t pd, uint32_t va, hwaddr *pa)
++{
++    uint32_t entry;
++
++    sgx_phys_read((pd & ~0xfff) + (va >> 22) * 4, &entry, 4);
++    if (va >> 28 || !(entry & 1)) {
++        return false;
++    }
++    sgx_phys_read((entry & ~0xfff) + (va >> 12 & 0x3ff) * 4, &entry, 4);
++    if (!(entry & 1)) {
++        return false;
++    }
++    *pa = (entry & ~0xfff) | (va & 0xfff);
++    return true;
++}
++
++static bool sgx_rw(uint32_t pd, uint32_t va, void *buffer, size_t size,
++                   bool write)
++{
++    uint8_t *p = buffer;
++
++    while (size) {
++        size_t n = MIN(size, 0x1000 - (va & 0xfff));
++        hwaddr pa;
++
++        if (!sgx_translate(pd, va, &pa)) {
++            qemu_log_mask(LOG_GUEST_ERROR, "sgx530: no page at 0x%08x\n", va);
++            if (!write) {
++                memset(p, 0, size);
++            }
++            return false;
++        }
++        address_space_rw(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
++                         p, n, write);
++        p += n;
++        va += n;
++        size -= n;
++    }
++    return true;
++}
++
++static uint32_t sgx_ldl(uint32_t pd, uint32_t va)
++{
++    uint32_t v = 0;
++
++    sgx_rw(pd, va, &v, 4, false);
++    return v;
++}
++
++static void sgx_stl(uint32_t pd, uint32_t va, uint32_t v)
++{
++    sgx_rw(pd, va, &v, 4, true);
++}
++
++/*
++ * The firmware's data has the addresses of the queue, of its offsets and of
++ * the page directory in a row. One of the registers points right behind the
++ * offsets.
++ */
++static bool sgx_find_queue(Sgx530State *s)
++{
++    uint32_t words[1024 + 3];
++
++    s->kernel_pd = s->regs[R_BIF_DIR_LIST_BASE0 / 4];
++    s->ccb_ctl = (s->regs[R_EVENT_KICKER / 4] & 0x0ffffff0) - 16;
++    for (uint32_t va = 0x0f800000; va < 0x0f900000; va += 0x1000) {
++        hwaddr pa;
++
++        if (!sgx_translate(s->kernel_pd, va, &pa)) {
++            continue;
++        }
++        sgx_phys_read(pa, words, 4096);
++        for (int i = 1; i < 1023; i++) {
++            if (words[i] == s->ccb_ctl && words[i + 1] == s->kernel_pd) {
++                s->ccb = words[i - 1];
++                s->host_ctl = va;
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
++static void sgx_complete(uint32_t pd, uint32_t pending, uint32_t addr)
++{
++    if (addr) {
++        sgx_stl(pd, addr, pending + 1);
++    }
++}
++
++/* Values to write when a job is done, so that nobody waits any more */
++static void sgx_later(GArray *list, uint32_t addr, uint32_t value)
++{
++    uint32_t pair[2] = { addr, value };
++
++    if (addr) {
++        g_array_append_val(list, pair);
++    }
++}
++
++typedef struct SgxJob {
++    SgxScene *scene;
++    GArray *syncs;
++} SgxJob;
++
++static void sgx_free_job(void *opaque)
++{
++    SgxJob *job = opaque;
++
++    sgx_scene_free(job->scene);
++    g_array_free(job->syncs, true);
++    g_free(job);
++}
++
++static void sgx_finish(GArray *list, uint32_t pd)
++{
++    for (int i = 0; i < list->len; i++) {
++        uint32_t *pair = &g_array_index(list, uint32_t, i * 2);
++
++        sgx_stl(pd, pair[0], pair[1]);
++    }
++    g_array_set_size(list, 0);
++}
++
++/* SDRAM, or the rotation engine's view of it for the display */
++static uint8_t *sgx_host(Sgx530State *s, hwaddr pa, struct SgxRam **ram)
++{
++    MemoryRegionSection section;
++    struct SgxRam *r;
++
++    for (int i = 0; i < s->num_rams; i++) {
++        r = &s->ram[i];
++        if (pa - r->base < r->size) {
++            goto found;
++        }
++    }
++    if (s->num_rams == ARRAY_SIZE(s->ram)) {
++        return NULL;
++    }
++    section = memory_region_find(get_system_memory(), pa, 1);
++    r = &s->ram[s->num_rams++];
++    if (!section.mr) {
++        *r = (struct SgxRam) { .base = pa & ~0xfff, .size = 0x1000 };
++        return NULL;
++    }
++    r->base = pa - section.offset_within_region;
++    r->size = int128_get64(section.mr->size);
++    r->mr = section.mr;
++    r->host = memory_region_is_ram(section.mr) ?
++              memory_region_get_ram_ptr(section.mr) : NULL;
++found:
++    if (ram) {
++        *ram = r;
++    }
++    return r->host ? r->host + (pa - r->base) : NULL;
++}
++
++/* Give the renderer what the GPU sees of memory */
++static void sgx_map(Sgx530State *s, uint32_t pd)
++{
++    uint32_t dirs[64];
++
++    memset(s->pages, 0, SGX_PAGES * sizeof(s->pages[0]));
++    sgx_phys_read(pd & ~0xfff, dirs, sizeof(dirs));
++    for (int i = 0; i < ARRAY_SIZE(dirs); i++) {
++        const uint32_t *table;
++
++        if (!(dirs[i] & 1)) {
++            continue;
++        }
++        table = (const uint32_t *)sgx_host(s, dirs[i] & ~0xfffu, NULL);
++        for (int j = 0; table && j < 1024; j++) {
++            if (table[j] & 1) {
++                s->pages[i << 10 | j] = sgx_host(s, table[j] & ~0xfffu, NULL);
++            }
++        }
++    }
++    sgx_renderer_set_memory(s->renderer, s->pages, &s->regs[0xa0c / 4]);
++}
++
++/* Tell the display about new pixels */
++static void sgx_mark_written(Sgx530State *s, uint32_t pd)
++{
++    uint32_t start, end;
++
++    sgx_written(s->renderer, &start, &end);
++    for (uint32_t va = start & ~0xfff; va < end; va += 0x1000) {
++        struct SgxRam *ram;
++        hwaddr pa;
++
++        if (sgx_translate(pd, va, &pa) && sgx_host(s, pa, &ram)) {
++            memory_region_set_dirty(ram->mr, pa - ram->base, 0x1000);
++        }
++    }
++}
++
++/*
++ * Programs have queues of their own, and the kernel sends one command for each
++ * command in those. Others there may lack the values that the kernel fills in.
++ */
++static void sgx_transfer(Sgx530State *s, uint32_t ctx)
++{
++    uint32_t c[4], pd, ctl, rd;
++
++    sgx_rw(s->kernel_pd, ctx, c, 16, false);
++    pd = c[1];
++    ctl = c[3];
++    rd = sgx_ldl(pd, ctl + 4);
++    if (rd != sgx_ldl(pd, ctl)) {
++        uint32_t cmd = c[2] + rd, v[0x4c0 / 4];
++        SgxTarget target = { 0 };
++        uint32_t block;
++
++        sgx_rw(pd, cmd, v, sizeof(v), false);
++        trace_sgx530_transfer(ctx, cmd);
++        if (!v[26]) {
++            return;
++        }
++        sgx_map(s, pd);
++        /* First puts words elsewhere */
++        for (int i = 0; i < v[77] && 79 + i * 2 < ARRAY_SIZE(v); i++) {
++            sgx_stl(pd, v[78 + i * 2], v[79 + i * 2]);
++        }
++        block = v[6] + (extract32(v[0], 0, 24) << 4);
++        target.background = block;
++        for (int i = 0; i < 3; i++) {
++            target.background_pds[i] = sgx_ldl(pd, block + i * 4);
++        }
++        target.end_of_tile = sgx_ldl(pd, v[9] + v[10] + 0x28);
++        target.clear_depth = 1;
++        sgx_render(s->renderer, NULL, &target);
++        sgx_mark_written(s, pd);
++
++        for (int i = 0; i < 2; i++) {                   /* source, target */
++            uint32_t *sync = v + 0x70 / 4 + i * 4;
++
++            if (v[(0x70 + 0x64) / 4 + i]) {
++                /* reads of the source, writes of the target */
++                sgx_complete(pd, sync[i * 2], sync[i * 2 + 1]);
++            }
++        }
++        sgx_complete(pd, v[0x90 / 4], v[0x94 / 4]);
++        sgx_complete(pd, v[0xa0 / 4], v[0xa4 / 4]);
++        for (int i = 0; i < MIN(v[0xb0 / 4], 4); i++) {
++            sgx_complete(pd, v[0xb8 / 4 + i * 2], v[0xb4 / 4 + i * 2]);
++        }
++        rd = (rd + v[26]) & 0xffff;
++        sgx_stl(pd, ctl + 4, rd);
++    }
++}
++
++/* Offsets of words in a 3D command */
++enum {
++    CMD_SIZE = 0, CMD_FLAGS = 1,
++    CMD_NUM_TA_STATUS = 2, CMD_NUM_3D_STATUS = 3,
++    CMD_TARGET = 4,             /* value and address, writes then reads */
++    CMD_TA_SYNC = 8,            /* with the transfer context */
++    CMD_3D_SYNC = 12,
++    CMD_NUM_SOURCES = 16,
++    CMD_SOURCES = 17,           /* value and address, reads then writes */
++    CMD_TA_STATUS = 33,         /* address and value */
++    CMD_3D_STATUS = 97,
++    CMD_TA_3D = 101,
++    CMD_BACKGROUND = 105,
++    CMD_DETAILS = 116,          /* address of the settings for the render */
++    CMD_ENTRY = 118,            /* which render of the target this is */
++    CMD_TA_REGS = 121,          /* numbers and values */
++    CMD_MAX = 0x400 / 4,
++};
++
++static uint32_t sgx_setting(const uint32_t *pairs, int count, uint32_t reg)
++{
++    for (int i = 0; i + 1 < count; i += 2) {
++        if (pairs[i] == reg / 4) {
++            return pairs[i + 1];
++        }
++    }
++    return 0;
++}
++
++static void sgx_raster(Sgx530State *s, uint32_t ctx)
++{
++    uint32_t c[4], v[CMD_MAX], pd, ctl, rd;
++
++    sgx_rw(s->kernel_pd, ctx, c, 16, false);
++    pd = c[1];
++    ctl = c[3];
++    rd = sgx_ldl(pd, ctl + 4);
++    if (rd != sgx_ldl(pd, ctl)) {
++        uint32_t cmd = c[2] + rd, details[0x200 / 4], *regs;
++        int num_regs, start = 0;
++        SgxTarget target = { 0 };
++        const SgxCounts *counts;
++        uint32_t stream, value;
++        SgxJob *job;
++        gint64 key;
++
++        sgx_rw(pd, cmd, v, sizeof(v), false);
++        trace_sgx530_raster(ctx, cmd, v[CMD_FLAGS], v[CMD_ENTRY]);
++        if (!v[0] || v[0] > sizeof(v)) {
++            return;
++        }
++        sgx_map(s, pd);
++        key = (gint64)pd << 32 | v[CMD_ENTRY];
++        job = g_hash_table_lookup(s->scenes, &key);
++        if (!job || v[CMD_FLAGS] & 1) {
++            job = g_new0(SgxJob, 1);
++            job->scene = sgx_scene_new();
++            job->syncs = g_array_new(false, false, 8);
++            g_hash_table_replace(s->scenes, g_memdup2(&key, sizeof(key)), job);
++        }
++        stream = sgx_setting(v + CMD_TA_REGS, v[0] / 4 - CMD_TA_REGS, 0x238);
++        sgx_geometry(s->renderer, job->scene, stream);
++
++        for (int i = 0; i < MIN(v[CMD_NUM_TA_STATUS], 32); i++) {
++            sgx_stl(pd, v[CMD_TA_STATUS + i * 2], v[CMD_TA_STATUS + i * 2 + 1]);
++        }
++        sgx_complete(pd, v[CMD_TA_SYNC + 2], v[CMD_TA_SYNC + 3]);
++
++        for (int i = 0; i < MIN(v[CMD_NUM_3D_STATUS], 2); i++) {
++            sgx_later(job->syncs, v[CMD_3D_STATUS + i * 2],
++                      v[CMD_3D_STATUS + i * 2 + 1]);
++        }
++        sgx_later(job->syncs, v[CMD_TARGET + 1], v[CMD_TARGET] + 1);
++        sgx_later(job->syncs, v[CMD_3D_SYNC + 3], v[CMD_3D_SYNC + 2] + 1);
++        for (int i = 0; i < MIN(v[CMD_NUM_SOURCES], 4); i++) {
++            sgx_later(job->syncs, v[CMD_SOURCES + i * 4 + 1],
++                      v[CMD_SOURCES + i * 4] + 1);
++        }
++
++        if (v[CMD_FLAGS] & 2) {
++            sgx_rw(pd, v[CMD_DETAILS], details, sizeof(details), false);
++            while (start < ARRAY_SIZE(details) - 4 &&
++                   (details[start] != 0x100 || details[start + 2] != 0x101)) {
++                start++;
++            }
++            regs = details + start;
++            num_regs = ARRAY_SIZE(details) - start;
++            target.background = sgx_setting(regs, num_regs, 0xcac) +
++                (extract32(sgx_setting(regs, num_regs, 0x4c4), 0, 24) << 4);
++            memcpy(target.background_pds, v + CMD_BACKGROUND, 12);
++            target.end_of_tile = sgx_ldl(pd, s->regs[0xab8 / 4] + 0x28 +
++                                         sgx_setting(regs, num_regs, 0xa5c));
++            value = sgx_setting(regs, num_regs, 0x4b8);
++            memcpy(&target.clear_depth, &value, 4);
++            sgx_render(s->renderer, job->scene, &target);
++            sgx_mark_written(s, pd);
++            counts = sgx_counts(s->renderer);
++            trace_sgx530_counts(counts->draws, counts->vertices,
++                                counts->primitives, counts->pixels,
++                                counts->unknown);
++            /* Tell the client that it may start another render */
++            sgx_stl(pd, details[0], 0);
++            sgx_finish(job->syncs, pd);
++            g_hash_table_remove(s->scenes, &key);
++        }
++        rd = (rd + v[0]) & 0xffff;
++        sgx_stl(pd, ctl + 4, rd);
++    }
++}
++
++static void sgx_run_queue(Sgx530State *s)
++{
++    uint32_t rd;
++
++    if (!s->ccb && !sgx_find_queue(s)) {
++        return;
++    }
++    rd = sgx_ldl(s->kernel_pd, s->ccb_ctl + 4) & 255;
++    while (rd != sgx_ldl(s->kernel_pd, s->ccb_ctl)) {
++        uint32_t c[8];
++
++        sgx_rw(s->kernel_pd, s->ccb + rd * 32, c, 32, false);
++        switch (c[1]) {
++        case 1:
++            sgx_raster(s, c[2]);
++            break;
++        case 2:
++            sgx_transfer(s, c[2]);
++            break;
++        }
++        rd = (rd + 1) & 255;
++        sgx_stl(s->kernel_pd, s->ccb_ctl + 4, rd);
++        qemu_bh_schedule(s->done);
++    }
++}
++
++static void *sgx_thread(void *opaque)
++{
++    Sgx530State *s = opaque;
++
++    rcu_register_thread();
++    qemu_mutex_lock(&s->lock);
++    while (!s->quit) {
++        if (!s->kicked) {
++            s->busy = false;
++            qemu_cond_broadcast(&s->changed);
++            qemu_cond_wait(&s->changed, &s->lock);
++            continue;
++        }
++        s->kicked = false;
++        s->busy = true;
++        qemu_mutex_unlock(&s->lock);
++        WITH_RCU_READ_LOCK_GUARD() {
++            sgx_run_queue(s);
++        }
++        qemu_bh_schedule(s->done);
++        qemu_mutex_lock(&s->lock);
++    }
++    qemu_mutex_unlock(&s->lock);
++    rcu_unregister_thread();
++    return NULL;
++}
++
++static bool sgx_busy(Sgx530State *s)
++{
++    QEMU_LOCK_GUARD(&s->lock);
++    return s->busy || s->kicked;
++}
++
++/* The thread never waits for the big lock, so holding it is fine */
++static void sgx_wait(Sgx530State *s)
++{
++    QEMU_LOCK_GUARD(&s->lock);
++    while (s->busy || s->kicked) {
++        qemu_cond_wait(&s->changed, &s->lock);
++    }
++}
++
++static void sgx_done(void *opaque)
++{
++    Sgx530State *s = opaque;
++
++    s->regs[R_EVENT_STATUS / 4] |= 0x4000;
++    sgx_update(s);
++}
++
++static void sgx_timer(void *opaque)
++{
++    Sgx530State *s = opaque;
++    uint32_t flags;
++
++    s->tasks++;
++    /* Requests to turn the power off have to wait for the work */
++    if (s->host_ctl && !sgx_busy(s)) {
++        flags = sgx_ldl(s->kernel_pd, s->host_ctl);
++        if (flags & 3 && !(flags & 12)) {
++            sgx_stl(s->kernel_pd, s->host_ctl, flags | (flags & 3) << 2 | 32);
++        }
++        if (sgx_ldl(s->kernel_pd, s->host_ctl + 24)) {  /* after recovery */
++            sgx_stl(s->kernel_pd, s->host_ctl + 24, 0);
++        }
++    }
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
++}
++
++static uint64_t sgx_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Sgx530State *s = opaque;
++    uint32_t v = addr < sizeof(s->regs) ? s->regs[addr / 4] : 0;
++
++    switch (addr) {
++    case R_CORE_ID:
++        return 0x01130000;
++    case R_CORE_REVISION:
++        return 0x00010201;
++    case 0xb10:                         /* the driver checks that it counts */
++        return ++s->tasks;
++    case 0x004: case 0xb1c: case 0xc04: case 0xca8:     /* nothing busy */
++        return 0;
++    }
++    return v;
++}
++
++static void sgx_write(void *opaque, hwaddr addr, uint64_t value, unsigned size)
++{
++    Sgx530State *s = opaque;
++
++    switch (addr) {
++    case R_EVENT_HOST_CLEAR:
++        s->regs[R_EVENT_STATUS / 4] &= ~value;
++        break;
++    case R_EVENT_HOST_CLEAR2:
++        s->regs[R_EVENT_STATUS2 / 4] &= ~value;
++        break;
++    case R_SOFT_RESET:
++        sgx_wait(s);
++        s->regs[addr / 4] = value;
++        break;
++    case 0xacc:
++        sgx_wait(s);
++        s->ccb = s->host_ctl = 0;
++        sgx_find_queue(s);
++        timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 2);
++        break;
++    default:
++        if (addr < sizeof(s->regs)) {
++            s->regs[addr / 4] = value;
++        }
++    }
++    if (addr == R_EVENT_KICK) {
++        QEMU_LOCK_GUARD(&s->lock);
++        s->kicked = true;
++        qemu_cond_broadcast(&s->changed);
++    }
++    sgx_update(s);
++}
++
++static const MemoryRegionOps sgx_ops = {
++    .read = sgx_read,
++    .write = sgx_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void sgx_init(Object *obj)
++{
++    Sgx530State *s = SGX530(obj);
++
++    memory_region_init_io(&s->iomem, obj, &sgx_ops, s, TYPE_SGX530, 0x10000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, sgx_timer, s);
++    s->renderer = sgx_renderer_new(MIN(g_get_num_processors(), 8));
++    s->pages = g_new0(uint8_t *, SGX_PAGES);
++    s->scenes = g_hash_table_new_full(g_int64_hash, g_int64_equal, g_free,
++                                      sgx_free_job);
++}
++
++static void sgx_stopped(void *opaque, bool running, RunState state)
++{
++    if (!running) {
++        sgx_wait(opaque);
++    }
++}
++
++static void sgx_realize(DeviceState *dev, Error **errp)
++{
++    Sgx530State *s = SGX530(dev);
++
++    qemu_mutex_init(&s->lock);
++    qemu_cond_init(&s->changed);
++    s->done = qemu_bh_new(sgx_done, s);
++    qemu_thread_create(&s->thread, "sgx-queue", sgx_thread, s,
++                       QEMU_THREAD_JOINABLE);
++    qemu_add_vm_change_state_handler(sgx_stopped, s);
++}
++
++/* Pictures that are only partly described are lost, which is rare */
++static const VMStateDescription vmstate_sgx = {
++    .name = TYPE_SGX530,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, Sgx530State, 0x4000 / 4),
++        VMSTATE_TIMER_PTR(timer, Sgx530State),
++        VMSTATE_UINT32(tasks, Sgx530State),
++        VMSTATE_UINT32(kernel_pd, Sgx530State),
++        VMSTATE_UINT32(ccb, Sgx530State),
++        VMSTATE_UINT32(ccb_ctl, Sgx530State),
++        VMSTATE_UINT32(host_ctl, Sgx530State),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void sgx_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = sgx_realize;
++    dc->vmsd = &vmstate_sgx;
++    dc->user_creatable = false;
++}
++
++static const TypeInfo sgx_info = {
++    .name = TYPE_SGX530,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Sgx530State),
++    .instance_init = sgx_init,
++    .class_init = sgx_class_init,
++};
++
++static void sgx_register_types(void)
++{
++    type_register_static(&sgx_info);
++}
++
++type_init(sgx_register_types)
+diff --git a/hw/arm/sgx530_render.c b/hw/arm/sgx530_render.c
+new file mode 100644
+index 0000000..1f7be42
+--- /dev/null
++++ b/hw/arm/sgx530_render.c
+@@ -0,0 +1,2501 @@
++/*
++ * Drawing for the PowerVR SGX530
++ *
++ * The driver describes a picture in three steps:
++ *
++ * - A stream of words for the vertex data master (VDM) lists state updates and
++ *   draws. Each names a program for the PDS, a small processor that fetches
++ *   data for the shader processor (USSE) and starts a program there.
++ * - State updates end in a block of words for the tile accelerator (TA):
++ *   depth and stencil tests, viewport, and the PDS program for the pixels.
++ * - The pixels' PDS program lists what to interpolate and which textures to
++ *   read before the pixel shader runs. Blending is part of the shader.
++ *
++ * As in the hardware, tiles are drawn one after the other from lists of what
++ * touches them, here by several threads. The stored form of these lists is
++ * private to the hardware, so ours stay out of the phone's memory.
++ *
++ * The layout of these words is from the documentation of the SGX545 in the
++ * powervr_sgx project (MIT licence, by Joseph Telaak) and, where the SGX530
++ * is different, from what Nokia's driver writes for known OpenGL ES calls.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "qemu/host-utils.h"
++#include "sgx530_render.h"
++#include "sgx530_usse.h"
++#include "hw/arm/pvrtc.h"
++#include <math.h>
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC optimize ("O3", "no-math-errno", "no-trapping-math")
++#endif
++#if defined(__x86_64__) && defined(__GLIBC__) && !defined(__clang__)
++#define VECTOR __attribute__((target_clones("avx2", "default")))
++#else
++#define VECTOR
++#endif
++
++#define N               USSE_LANES
++#define FOR(i)          for (int i = 0; i < N; i++)
++#define PDS_HEAP        0x0e000000
++
++#define BLOCK           8               /* pixels, what the shader gets */
++#define TILE            64              /* pixels, what a thread gets */
++#define MAX_SIZE        4096
++#define SUBPIXELS       16
++
++#define MAX_ITERATIONS  16
++#define MAX_VARYINGS    64
++
++/* Memory for one picture */
++typedef struct Arena {
++    GPtrArray *blocks;
++    GPtrArray *texels;                  /* shared with other pictures */
++    size_t used, size;
++} Arena;
++
++static void *arena_alloc(Arena *a, size_t size)
++{
++    void *p;
++
++    size = ROUND_UP(size, 16);
++    if (!a->blocks) {
++        a->blocks = g_ptr_array_new_with_free_func(g_free);
++    }
++    if (a->used + size > a->size || !a->blocks->len) {
++        a->size = MAX(size, 1 << 20);
++        a->used = 0;
++        g_ptr_array_add(a->blocks, g_malloc(a->size));
++    }
++    p = (uint8_t *)g_ptr_array_index(a->blocks, a->blocks->len - 1) + a->used;
++    a->used += size;
++    return p;
++}
++
++static void arena_reset(Arena *a)
++{
++    if (a->blocks) {
++        g_ptr_array_free(a->blocks, true);
++    }
++    if (a->texels) {
++        g_ptr_array_free(a->texels, true);
++    }
++    memset(a, 0, sizeof(*a));
++}
++
++typedef struct Texture {
++    uint32_t words[4];
++    uint32_t base;
++    int format, layout;
++    int width, height, levels;
++    int wrap_s, wrap_t;
++    bool min_linear, mag_linear, mip_linear, mipmapped, replicate;
++    float bias;
++    /* Offsets in texels: each level has the sum of two tables */
++    struct {
++        int width, height;
++        uint32_t offset;                /* bytes */
++        uint32_t *x, *y;
++    } level[13];
++    uint32_t face_size;
++    int size;                           /* bytes of a texel */
++    uint32_t *decoded;                  /* compressed formats */
++} Texture;
++
++typedef struct Iteration {
++    uint8_t set;                        /* or one of these */
++#define FROM_COLOUR     10
++#define FROM_COLOUR2    11
++#define FROM_FOG        12
++#define FROM_POSITION   13
++#define FROM_PLANE      14
++#define FROM_NOTHING    15
++    uint8_t components, format, shading;
++    uint8_t to;                         /* first register */
++    int8_t sample;                      /* coordinates of a texture, or -1 */
++    uint8_t dim;                        /* 1: 2D, 2: projected, 3: cube */
++    uint8_t sample_to;
++    Texture *texture;
++} Iteration;
++
++static bool is_colour(const Iteration *it)
++{
++    return it->set == FROM_COLOUR || it->set == FROM_COLOUR2;
++}
++
++/* What the pixels of a draw have in common */
++typedef struct Material {
++    UsseProgram program;
++    bool has_program;
++    uint32_t sa[128];
++    Iteration iterations[MAX_ITERATIONS];
++    int num_iterations;
++
++    uint32_t isp[6];                    /* A, B and stencil of both sides */
++    bool two_sided;
++    bool clip;
++    int clip_x0, clip_y0, clip_x1, clip_y1;
++    bool late;                          /* discards, or writes the depth */
++
++    /* Where the vertices have each set of coordinates */
++    uint8_t set_offset[13], set_size[13];
++    GHashTable *textures;               /* of the picture */
++} Material;
++
++typedef struct Primitive {
++    const Material *material;
++    int x0, y0, x1, y1;                 /* pixels, the last ones excluded */
++    int num_edges;
++    int32_t a[4], b[4];
++    int64_t c[4];
++    /* Position within the primitive: u = ux x + uy y + uc, the same for v */
++    float ux, uy, uc, vx, vy, vc;
++    float z[3], q[3];                   /* depth and 1/w */
++    const float *varyings[3];
++    float point_x, point_y, point_scale;
++    bool clockwise, point, flat_q;
++} Primitive;
++
++struct SgxScene {
++    Arena arena;
++    GPtrArray *materials;
++    GArray *primitives;
++    /* State that stays until the next update */
++    uint32_t isp[6], pds[3], clip[2], view[6], output, mte, tsp[2];
++    uint32_t vertex_sa[128];
++    Material *material;
++    bool changed;
++};
++
++typedef struct Worker {
++    UsseState usse;
++    struct SgxRenderer *renderer;
++    uint32_t colour[TILE * TILE];
++    float depth[TILE * TILE];
++    uint8_t stencil[TILE * TILE];
++    uint8_t visible[TILE * TILE];
++    unsigned pixels, unknown;
++} Worker;
++
++typedef struct Output {
++    uint32_t address;
++    int x1, y1;                         /* the last pixels */
++    int pitch, format, size;
++    bool twiddled, tiled;
++    int width, height;                  /* for the order of texels */
++    uint32_t *x, *y;
++} Output;
++
++struct SgxRenderer {
++    uint8_t *const *pages;
++    uint32_t code_bases[16];
++    uint32_t temporaries[2][16];
++
++    Worker **workers;
++    int num_workers;
++    GMutex lock;
++    GCond start, done;
++    unsigned job;
++    int running;
++    int next_tile;
++
++    /* The picture that is being drawn */
++    SgxScene *scene;
++    const SgxTarget *target;
++    Output output;
++    int tiles_x, tiles_y;
++    GArray **bins;
++    int num_bins;
++    Primitive background;
++    bool has_background;
++
++    GHashTable *compressed;             /* decoded textures, by contents */
++    size_t compressed_size;
++    GMutex compressed_lock;
++    uint32_t written[2];
++    SgxCounts counts;
++};
++
++/* Memory */
++
++static const uint32_t zeros[4];
++
++static inline void *pointer(const SgxRenderer *r, uint32_t addr)
++{
++    uint8_t *page = r->pages[addr >> 12 & (SGX_PAGES - 1)];
++
++    return page ? page + (addr & 0xfff) : NULL;
++}
++
++static uint32_t load32(const SgxRenderer *r, uint32_t addr)
++{
++    const uint32_t *p = pointer(r, addr & ~3);
++
++    return p ? *p : 0;
++}
++
++static void load_words(const SgxRenderer *r, uint32_t addr, uint32_t *out,
++                       int count)
++{
++    while (count > 0) {
++        int here = MIN(count, (0x1000 - (addr & 0xfff)) / 4);
++        const void *p = pointer(r, addr);
++
++        if (addr & 3) {                 /* across words */
++            uint32_t lo = load32(r, addr), hi = load32(r, addr + 4);
++            int shift = (addr & 3) * 8;
++
++            *out = lo >> shift | hi << (32 - shift);
++            here = 1;
++        } else if (p) {
++            memcpy(out, p, here * 4);
++        } else {
++            memset(out, 0, here * 4);
++        }
++        out += here;
++        addr += here * 4;
++        count -= here;
++    }
++}
++
++static const uint32_t *fetch_insn(void *opaque, uint32_t addr)
++{
++    const uint32_t *p = pointer(opaque, addr);
++
++    return p ? p : zeros;
++}
++
++/* The PDS */
++
++enum { DOUT_I = 2, DOUT_D = 3, DOUT_T = 4, DOUT_U = 5, DOUT_A = 6 };
++
++typedef struct PdsOutput {
++    int kind;
++    uint32_t w[4];
++} PdsOutput;
++
++/*
++ * Programs find the last 16 words of each store as the latest program for
++ * state, which gives a place for them in "keep", has left them. Nokia's
++ * OpenGL ES 1 library leaves addresses of vertex arrays there.
++ */
++static int pds_run(SgxRenderer *r, uint32_t addr, int rows,
++                   uint32_t input, PdsOutput *out, int max,
++                   uint32_t (*keep)[16])
++{
++    uint32_t ds0[0x48] = { 0 }, ds1[0x40] = { 0 };
++    uint32_t data[4 * 32];
++    int count = 0, pc = 0;
++    bool p0 = false;
++
++    rows = MIN(rows, 32);
++    load_words(r, addr, data, rows * 4);
++    for (int i = 0; i < rows * 4; i++) {
++        /* Eight words for one store, then for the other */
++        (i & 8 ? ds1 : ds0)[(i >> 4) * 8 + (i & 7)] = data[i];
++    }
++    ds0[0x40] = input;
++    memcpy(&ds0[0x30], r->temporaries[0], sizeof(r->temporaries[0]));
++    memcpy(&ds1[0x30], r->temporaries[1], sizeof(r->temporaries[1]));
++    for (int steps = 0; steps < 256 && count < max; steps++) {
++        uint32_t w = load32(r, addr + (rows * 4 + pc++) * 4);
++        int op = w >> 28;
++        uint32_t a = ds0[MIN(extract32(w, 17, 7), 0x47)];
++        uint32_t b = ds1[extract32(w, 10, 6)], v;
++        int to = extract32(w, 0, 7);
++
++        if (extract32(w, 24, 3) == 0 && op != 0 && op != 2 && !p0) {
++            continue;
++        }
++        switch (op) {
++        case 0: case 2: {
++            int row0 = extract32(w, 18, 6) * 2, row1 = extract32(w, 13, 5) * 2;
++
++            out[count].kind = extract32(w, 0, 5);
++            for (int k = 0; k < 4; k++) {
++                int select = extract32(w, 11 - 2 * k, 2);
++
++                out[count].w[k] = select < 2 ?
++                    ds0[MIN(row0 + select, 0x47)] : ds1[row1 + select - 2];
++            }
++            if (op == 2 && out[count].kind == DOUT_D) {
++                out[count].w[0] += out[count].w[2];
++            }
++            count++;
++            continue;
++        }
++        case 1:                         /* a word within the first store */
++            to = extract32(w, 1, 7);
++            ds0[MIN(to, 0x3f)] = ds0[MIN(extract32(w, 9, 7), 0x47)];
++            continue;
++        case 4:
++            v = a + b;
++            break;
++        case 6:
++            v = extract32(a, extract32(w, 16, 1) * 16, 16) *
++                extract32(b, extract32(w, 9, 1) * 16, 16);
++            break;
++        case 8:
++            p0 = (extract32(w, 8, 1) ? b : a) == 0;
++            continue;
++        case 9:
++            pc = extract32(w, 0, 16);
++            continue;
++        case 10:
++            goto halt;
++        case 12:
++            v = extract32(w, 27, 1) ? a & b : a | b;
++            break;
++        case 13:
++            v = a ^ b;
++            break;
++        case 15: {
++            int from = extract32(w, 16, 8), amount = extract32(w, 8, 8);
++
++            a = from < 0x40 ? ds0[from] : from < 0x80 ? ds1[from - 0x40] :
++                ds0[MIN(from - 0x80 + 0x40, 0x47)];
++            v = amount > 31 ? 0 : extract32(w, 27, 1) ? a >> amount :
++                a << amount;
++            break;
++        }
++        default:
++            r->counts.unknown++;
++            goto halt;
++        }
++        if (to < 0x40) {
++            ds0[to] = v;
++        } else {
++            ds1[to - 0x40] = v;
++        }
++    }
++halt:
++    if (keep) {
++        memcpy(keep[0], &ds0[0x30], sizeof(keep[0]));
++        memcpy(keep[1], &ds1[0x30], sizeof(keep[1]));
++    }
++    return count;
++}
++
++/* Where a shader starts, from the words for the USSE */
++static void shader_address(const SgxRenderer *r, const PdsOutput *u,
++                           uint32_t *base, uint32_t *entry, uint32_t *phase2)
++{
++    *base = (r->code_bases[u->w[0] & 15] & 0xffffff) << 8;
++    *entry = *base + (extract32(u->w[0], 4, 4) << 15) +
++             (extract32(u->w[0], 8, 11) << 4);
++    *phase2 = u->w[1] & 1 ? (*entry & ~0x7fff) +
++              (extract32(u->w[1], 1, 11) << 4) : 0;
++}
++
++/* Textures */
++
++static uint32_t spread(uint32_t v)
++{
++    v = (v | v << 8) & 0x00ff00ff;
++    v = (v | v << 4) & 0x0f0f0f0f;
++    v = (v | v << 2) & 0x33333333;
++    return (v | v << 1) & 0x55555555;
++}
++
++/* Offsets in texels, from the column and the row */
++static void fill_order(uint32_t *x, uint32_t *y, int width, int height,
++                       int pitch, bool twiddled, bool tiled)
++{
++    if (twiddled) {
++        uint32_t side = MIN(width, height);
++
++        for (int i = 0; i < width; i++) {
++            x[i] = (spread(i % side) << 1) + i / side * side * side;
++        }
++        for (int i = 0; i < height; i++) {
++            y[i] = spread(i % side) +
++                   i / side * side * side * (width / side);
++        }
++    } else if (tiled) {                 /* tiles of 32x32, rows in order */
++        for (int i = 0; i < width; i++) {
++            x[i] = i % 32 + i / 32 * 1024;
++        }
++        for (int i = 0; i < height; i++) {
++            y[i] = i % 32 * 32 + i / 32 * (DIV_ROUND_UP(pitch, 32) * 1024);
++        }
++    } else {
++        for (int i = 0; i < width; i++) {
++            x[i] = i;
++        }
++        for (int i = 0; i < height; i++) {
++            y[i] = i * pitch;
++        }
++    }
++}
++
++static const uint8_t texel_sizes[32] = {
++    [0x00] = 1, [0x02] = 2, [0x04] = 2, [0x05] = 2, [0x07] = 2,
++    [0x0c] = 4, [0x0d] = 4,
++};
++
++#define FORMAT_PVRTC2   0x17
++#define FORMAT_PVRTC4   0x18
++#define FORMAT_ETC1     0x1b
++
++static uint32_t pack_bgra(int red, int green, int blue, int alpha)
++{
++    return (uint32_t)alpha << 24 | red << 16 | green << 8 | blue;
++}
++
++static void etc1_block(const uint8_t *b, uint32_t *out, int pitch)
++{
++    static const int16_t tables[8][2] = {
++        { 2, 8 }, { 5, 17 }, { 9, 29 }, { 13, 42 },
++        { 18, 60 }, { 24, 80 }, { 33, 106 }, { 47, 183 }
++    };
++    bool flip = b[3] & 1;
++    int base[2][3];
++
++    for (int c = 0; c < 3; c++) {
++        if (b[3] & 2) {
++            int v = b[c] >> 3, w = v + ((b[c] & 7) ^ 4) - 4;
++
++            w &= 31;
++            base[0][c] = v << 3 | v >> 2;
++            base[1][c] = w << 3 | w >> 2;
++        } else {
++            base[0][c] = (b[c] >> 4) * 17;
++            base[1][c] = (b[c] & 15) * 17;
++        }
++    }
++    for (int x = 0; x < 4; x++) {
++        for (int y = 0; y < 4; y++) {
++            int half = (flip ? y : x) >> 1, bit = x * 4 + y;
++            int table = half ? b[3] >> 2 & 7 : b[3] >> 5;
++            int hi = b[5 - bit / 8] >> (bit & 7) & 1;
++            int lo = b[7 - bit / 8] >> (bit & 7) & 1;
++            int add = tables[table][lo] * (hi ? -1 : 1), v[3];
++
++            for (int c = 0; c < 3; c++) {
++                v[c] = MIN(MAX(base[half][c] + add, 0), 255);
++            }
++            out[y * pitch + x] = pack_bgra(v[0], v[1], v[2], 255);
++        }
++    }
++}
++
++static void etc1_decode(const uint8_t *data, int w, int h, uint32_t *texels)
++{
++    int across = DIV_ROUND_UP(w, 4), down = DIV_ROUND_UP(h, 4);
++    g_autofree uint32_t *x = g_new(uint32_t, across);
++    g_autofree uint32_t *y = g_new(uint32_t, down);
++
++    fill_order(x, y, across, down, across, true, false);
++    for (int j = 0; j < down; j++) {
++        for (int i = 0; i < across; i++) {
++            const uint8_t *from = data + (x[i] + y[j]) * 8;
++            uint8_t block[8];
++
++            for (int k = 0; k < 8; k++) {
++                block[k] = from[k ^ 3];         /* words are swapped */
++            }
++            etc1_block(block, texels + j * 4 * across * 4 + i * 4, across * 4);
++        }
++    }
++}
++
++/*
++ * The smallest levels have fewer blocks here than OpenGL's format, which has
++ * two in each direction at least. The texture repeats, so do the blocks.
++ */
++static void pvrtc_level(const uint8_t *data, int w, int h, int bpp,
++                        uint32_t *texels)
++{
++    int across = MAX(w * bpp / 16, 1), down = MAX(h / 4, 1);
++    int all_across = MAX(across, 2), all_down = MAX(down, 2);
++    g_autofree uint64_t *blocks = NULL;
++
++    if (across < 2 || down < 2) {
++        g_autofree uint32_t *x = g_new(uint32_t, across);
++        g_autofree uint32_t *y = g_new(uint32_t, down);
++        g_autofree uint32_t *to_x = g_new(uint32_t, all_across);
++        g_autofree uint32_t *to_y = g_new(uint32_t, all_down);
++
++        blocks = g_new(uint64_t, all_across * all_down);
++        fill_order(x, y, across, down, across, true, false);
++        fill_order(to_x, to_y, all_across, all_down, all_across, true, false);
++        for (int j = 0; j < all_down; j++) {
++            for (int i = 0; i < all_across; i++) {
++                memcpy(&blocks[to_x[i] + to_y[j]],
++                       data + (x[i % across] + y[j % down]) * 8, 8);
++            }
++        }
++        data = (const uint8_t *)blocks;
++    }
++    pvrtc_decode(data, w, h, bpp, texels);
++    for (int i = 0; i < w * h; i++) {           /* from R, G, B, A bytes */
++        uint32_t v = texels[i];
++
++        texels[i] = (v & 0xff00ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
++    }
++}
++
++/*
++ * Compressed textures are decoded as a whole, with all levels and faces one
++ * after the other, and kept as long as the words in memory stay the same.
++ */
++static uint32_t *decode_compressed(SgxRenderer *r, Arena *arena, Texture *t)
++{
++    bool etc = t->format == FORMAT_ETC1;
++    int bpp = t->format == FORMAT_PVRTC2 ? 2 : 4;
++    int faces = t->layout == 2 ? 6 : 1;
++    size_t size = 0, count = 0, level_size[13], level_count[13];
++    g_autofree uint8_t *data = NULL;
++    g_autofree char *sum = NULL;
++    const uint8_t *from;
++    uint32_t *texels, *to;
++
++    for (int l = 0; l < t->levels; l++) {
++        int w = MAX(t->width >> l, 1), h = MAX(t->height >> l, 1);
++
++        level_size[l] = etc ? DIV_ROUND_UP(w, 4) * DIV_ROUND_UP(h, 4) * 8 :
++                        MAX(w * bpp / 16, 1) * MAX(h / 4, 1) * 8;
++        level_count[l] = ROUND_UP(w, 4) * ROUND_UP(h, 4);
++        size += level_size[l] * faces;
++        count += level_count[l] * faces;
++    }
++    data = g_malloc(size + 8);
++    load_words(r, t->base, (uint32_t *)data, size / 4);
++    memcpy(data + size, &t->words[1], 4);
++    memcpy(data + size + 4, &t->levels, 4);
++    sum = g_compute_checksum_for_data(G_CHECKSUM_MD5, data, size + 8);
++    texels = g_hash_table_lookup(r->compressed, sum);
++    if (!texels) {
++        if (r->compressed_size > 64 << 20) {
++            r->compressed_size = 0;
++            g_hash_table_remove_all(r->compressed);
++        }
++        texels = g_atomic_rc_box_alloc0(count * 4);
++        from = data;
++        to = texels;
++        for (int i = 0; i < t->levels * faces; i++) {
++            int l = i % t->levels;
++            int w = MAX(t->width >> l, 1), h = MAX(t->height >> l, 1);
++
++            if (etc) {
++                etc1_decode(from, w, h, to);
++            } else {
++                pvrtc_level(from, w, h, bpp, to);
++            }
++            from += level_size[l];
++            to += level_count[l];
++        }
++        r->compressed_size += count * 4;
++        g_hash_table_insert(r->compressed, g_steal_pointer(&sum), texels);
++    }
++    if (!arena->texels) {
++        arena->texels = g_ptr_array_new_with_free_func(g_atomic_rc_box_release);
++    }
++    g_ptr_array_add(arena->texels, g_atomic_rc_box_acquire(texels));
++    return texels;
++}
++
++static Texture *texture_new(SgxRenderer *r, Arena *arena, const uint32_t *w)
++{
++    Texture *t = arena_alloc(arena, sizeof(*t));
++    uint32_t offset = 0;
++    bool compressed;
++
++    memset(t, 0, sizeof(*t));
++    memcpy(t->words, w, sizeof(t->words));
++    t->base = w[2];
++    t->format = extract32(w[1], 24, 5);
++    t->layout = extract32(w[1], 29, 3);
++    t->wrap_s = extract32(w[0], 6, 3);
++    t->wrap_t = extract32(w[0], 3, 3);
++    t->mip_linear = extract32(w[0], 9, 1);
++    t->min_linear = extract32(w[0], 10, 1);
++    t->mag_linear = extract32(w[0], 12, 1);
++    t->mipmapped = !extract32(w[0], 18, 1) && t->layout != 7;
++    t->bias = (extract32(w[0], 21, 6) - 31.0f) / 8;
++    t->replicate = extract32(w[0], 30, 1) && t->layout != 7;
++    if (t->layout == 3 || t->layout == 4 || t->layout == 7) {
++        t->width = extract32(w[1], 12, 12) + 1;
++        t->height = extract32(w[1], 0, 12) + 1;
++    } else {
++        t->width = 1 << MIN(extract32(w[1], 16, 4), 12);
++        t->height = 1 << MIN(extract32(w[1], 0, 4), 12);
++    }
++    if (t->layout == 7) {               /* the pitch is in their place */
++        t->wrap_s = t->wrap_t = 2;
++        t->min_linear = t->mag_linear = false;
++        t->mip_linear = false;
++        t->bias = 0;
++    }
++    t->levels = t->mipmapped ? 32 - clz32(MAX(t->width, t->height)) : 1;
++    compressed = t->format == FORMAT_PVRTC2 || t->format == FORMAT_PVRTC4 ||
++                 t->format == FORMAT_ETC1;
++    t->size = compressed ? 4 : texel_sizes[t->format];
++    if (!t->size) {
++        t->size = 4;
++        r->counts.unknown++;
++    }
++    if (compressed) {
++        t->decoded = decode_compressed(r, arena, t);
++    }
++    for (int l = 0; l < t->levels; l++) {
++        int width = MAX(t->width >> l, 1), height = MAX(t->height >> l, 1);
++        int pitch = width;
++
++        t->level[l].width = width;
++        t->level[l].height = height;
++        t->level[l].offset = offset;
++        t->level[l].x = arena_alloc(arena, width * 4);
++        t->level[l].y = arena_alloc(arena, height * 4);
++        if (t->layout == 3) {
++            pitch = ROUND_UP(width, 8);
++        } else if (t->layout == 7) {
++            pitch = (extract32(w[0], 3, 14) + 1) * 32 / t->size;
++        }
++        if (t->format == FORMAT_ETC1) {
++            pitch = ROUND_UP(width, 4);
++        }
++        fill_order(t->level[l].x, t->level[l].y, width, height, pitch,
++                   !compressed && (t->layout == 0 || t->layout == 2),
++                   t->layout == 4);
++        offset += compressed ? ROUND_UP(width, 4) * ROUND_UP(height, 4) * 4 :
++                  width * height * t->size;
++    }
++    t->face_size = offset;
++    return t;
++}
++
++static Texture *find_texture(SgxRenderer *r, SgxScene *scene,
++                             const uint32_t *words)
++{
++    for (int i = scene->materials->len - 1;
++         i >= 0 && i >= (int)scene->materials->len - 8; i--) {
++        const Material *m = g_ptr_array_index(scene->materials, i);
++
++        for (int k = 0; k < m->num_iterations; k++) {
++            Texture *t = m->iterations[k].texture;
++
++            if (t && !memcmp(t->words, words, 12)) {
++                return t;
++            }
++        }
++    }
++    return texture_new(r, &scene->arena, words);
++}
++
++static inline uint32_t texel(const SgxRenderer *r, const Texture *t, int level,
++                             uint32_t face, int x, int y)
++{
++    uint32_t at = t->level[level].x[x] + t->level[level].y[y], v;
++    const void *p;
++
++    if (t->decoded) {
++        return t->decoded[(face + t->level[level].offset) / 4 + at];
++    }
++    p = pointer(r, t->base + face + t->level[level].offset + at * t->size);
++    if (!p) {
++        return 0;
++    }
++    switch (t->format) {
++    case 0x0d:
++        v = *(const uint32_t *)p;
++        return (v & 0xff00ff00) | (v >> 16 & 0xff) | (v & 0xff) << 16;
++    case 0x05:
++        v = *(const uint16_t *)p;
++        return 0xff000000 |
++               (v >> 11) * 0x21 >> 2 << 16 |
++               (v >> 5 & 63) * 0x41 >> 4 << 8 |
++               (v & 31) * 0x21 >> 2;
++    case 0x02:
++        v = *(const uint16_t *)p;
++        return pack_bgra((v >> 8 & 15) * 17, (v >> 4 & 15) * 17,
++                         (v & 15) * 17, (v >> 12) * 17);
++    case 0x04:
++        v = *(const uint16_t *)p;
++        return pack_bgra((v >> 10 & 31) * 0x21 >> 2, (v >> 5 & 31) * 0x21 >> 2,
++                         (v & 31) * 0x21 >> 2, (v >> 15) * 255);
++    case 0x00:
++        return *(const uint8_t *)p * 0x01010101u;
++    case 0x07:
++        v = *(const uint16_t *)p;
++        return (v & 0xff) * 0x010101u | (v >> 8) << 24;
++    default:
++        return *(const uint32_t *)p;
++    }
++}
++
++static inline int wrap(int x, int size, int mode)
++{
++    switch (mode) {
++    case 0:
++        x %= size;
++        return x < 0 ? x + size : x;
++    case 1:
++        x %= 2 * size;
++        x = x < 0 ? x + 2 * size : x;
++        return x < size ? x : 2 * size - 1 - x;
++    default:
++        return x < 0 ? 0 : x >= size ? size - 1 : x;
++    }
++}
++
++static inline int to_int(float v)
++{
++    return v > -1e6f && v < 1e6f ? (int)floorf(v) : 0;
++}
++
++static inline uint32_t mix(uint32_t a, uint32_t b, uint32_t f)
++{
++    uint32_t even = (a & 0xff00ff) * (256 - f) + (b & 0xff00ff) * f;
++    uint32_t odd = (a >> 8 & 0xff00ff) * (256 - f) + (b >> 8 & 0xff00ff) * f;
++
++    even += 0x800080;
++    odd += 0x800080;
++    return (even >> 8 & 0xff00ff) | (odd & 0xff00ff00);
++}
++
++static uint32_t sample_level(const SgxRenderer *r, const Texture *t, int level,
++                             uint32_t face, float s, float v, bool linear)
++{
++    int w = t->level[level].width, h = t->level[level].height;
++    int x0, y0, x1, y1, fx, fy;
++
++    /* Keeps the fractions exact enough for repeated textures */
++    if (t->wrap_s == 0) {
++        s -= floorf(s);
++    }
++    if (t->wrap_t == 0) {
++        v -= floorf(v);
++    }
++    if (!linear) {
++        x0 = wrap(to_int(s * w), w, t->wrap_s);
++        y0 = wrap(to_int(v * h), h, t->wrap_t);
++        return texel(r, t, level, face, x0, y0);
++    }
++    x1 = to_int(s * w * 256 - 128);
++    y1 = to_int(v * h * 256 - 128);
++    fx = x1 & 255;
++    fy = y1 & 255;
++    x0 = wrap(x1 >> 8, w, t->wrap_s);
++    y0 = wrap(y1 >> 8, h, t->wrap_t);
++    x1 = wrap((x1 >> 8) + 1, w, t->wrap_s);
++    y1 = wrap((y1 >> 8) + 1, h, t->wrap_t);
++    return mix(mix(texel(r, t, level, face, x0, y0),
++                   texel(r, t, level, face, x1, y0), fx),
++               mix(texel(r, t, level, face, x0, y1),
++                   texel(r, t, level, face, x1, y1), fx), fy);
++}
++
++/* From a direction to a face and coordinates on it */
++static int cube_face(float x, float y, float z, float *s, float *t)
++{
++    float ax = fabsf(x), ay = fabsf(y), az = fabsf(z), m, u, v;
++    int face;
++
++    if (ax >= ay && ax >= az) {
++        face = x >= 0 ? 0 : 1;
++        m = ax;
++        u = x >= 0 ? -z : z;
++        v = -y;
++    } else if (ay >= az) {
++        face = y >= 0 ? 2 : 3;
++        m = ay;
++        u = x;
++        v = y >= 0 ? z : -z;
++    } else {
++        face = z >= 0 ? 4 : 5;
++        m = az;
++        u = z >= 0 ? x : -x;
++        v = -y;
++    }
++    *s = (u / m + 1) / 2;
++    *t = (v / m + 1) / 2;
++    return face;
++}
++
++/* "lod_mode": 1 to add "lod", 2 to take it */
++static void sample_texture(const SgxRenderer *r, const Texture *t, int dim,
++                           const float (*coords)[N], int lod_mode,
++                           const float *lod, const uint32_t *mask,
++                           uint32_t *texels)
++{
++    float s[N], v[N];
++    uint32_t face[N];
++    float level[N];
++    bool minified[N];
++
++    if (dim == 3) {
++        FOR(i) {
++            face[i] = cube_face(coords[0][i], coords[1][i], coords[2][i],
++                                &s[i], &v[i]) * t->face_size;
++        }
++    } else {
++        memcpy(s, coords[0], sizeof(s));
++        memcpy(v, coords[1], sizeof(v));
++        memset(face, 0, sizeof(face));
++    }
++    /* One level of detail for each 2x2 pixels */
++    if (t->levels > 1 || t->min_linear != t->mag_linear) {
++        for (int y = 0; y < BLOCK; y += 2) {
++            for (int x = 0; x < BLOCK; x += 2) {
++                int i = y * BLOCK + x;
++                float l = 0;
++
++                if (lod_mode != 2) {
++                    float a = (s[i + 1] - s[i]) * t->width;
++                    float b = (v[i + 1] - v[i]) * t->height;
++                    float c = (s[i + BLOCK] - s[i]) * t->width;
++                    float d = (v[i + BLOCK] - v[i]) * t->height;
++                    float m = MAX(a * a + b * b, c * c + d * d);
++
++                    l = m > 0 ? log2f(m) / 2 : -100;
++                }
++                level[i] = level[i + 1] = l;
++                level[i + BLOCK] = level[i + BLOCK + 1] = l;
++            }
++        }
++        FOR(i) {
++            level[i] += (lod_mode ? lod[i] : 0) + t->bias;
++            minified[i] = level[i] > 0;
++        }
++    } else {
++        FOR(i) {
++            level[i] = 0;
++            minified[i] = false;
++        }
++    }
++    FOR(i) {
++        bool linear = minified[i] ? t->min_linear : t->mag_linear;
++
++        if (mask && !mask[i]) {
++            texels[i] = 0;
++            continue;
++        }
++        if (minified[i] && t->levels > 1) {
++            float l = MIN(level[i], t->levels - 1);
++
++            if (t->mip_linear) {
++                int a = l;
++
++                texels[i] = sample_level(r, t, a, face[i], s[i], v[i], linear);
++                if (a + 1 < t->levels) {
++                    texels[i] = mix(texels[i],
++                                    sample_level(r, t, a + 1, face[i], s[i],
++                                                 v[i], linear),
++                                    (l - a) * 256);
++                }
++            } else {
++                texels[i] = sample_level(r, t, l + 0.5f, face[i], s[i], v[i],
++                                         linear);
++            }
++        } else {
++            texels[i] = sample_level(r, t, 0, face[i], s[i], v[i], linear);
++        }
++    }
++}
++
++/* For shaders that read textures by themselves */
++
++typedef struct ShaderContext {
++    SgxRenderer *r;
++    Arena *arena;                       /* of the thread */
++    Texture *textures[4];
++} ShaderContext;
++
++static void shader_sample(void *opaque, UsseState *s, int dim, int lod_mode,
++                          const uint32_t *state, const float (*coords)[N],
++                          const float *lod, uint32_t *texels)
++{
++    ShaderContext *c = opaque;
++    Texture *t = NULL;
++
++    for (int i = 0; i < 4 && !t; i++) {
++        if (c->textures[i] && !memcmp(c->textures[i]->words, state, 12)) {
++            t = c->textures[i];
++        }
++    }
++    if (!t) {
++        memmove(c->textures + 1, c->textures, 3 * sizeof(c->textures[0]));
++        g_mutex_lock(&c->r->compressed_lock);
++        t = texture_new(c->r, c->arena, state);
++        g_mutex_unlock(&c->r->compressed_lock);
++        c->textures[0] = t;
++    }
++    sample_texture(c->r, t, dim, coords, lod_mode, lod, NULL, texels);
++}
++
++static uint32_t shader_load(void *opaque, uint32_t addr)
++{
++    return load32(((ShaderContext *)opaque)->r, addr);
++}
++
++static void shader_store(void *opaque, uint32_t addr, uint32_t value)
++{
++    uint32_t *p = pointer(((ShaderContext *)opaque)->r, addr);
++
++    if (p) {
++        *p = value;
++    }
++}
++
++static void connect_shader(UsseState *s, ShaderContext *c, SgxRenderer *r,
++                           Arena *arena)
++{
++    *c = (ShaderContext) { .r = r, .arena = arena };
++    s->opaque = c;
++    s->sample = shader_sample;
++    s->load = shader_load;
++    s->store = shader_store;
++}
++
++/* Geometry */
++
++/* Loads words for a program that runs once, into its primary attributes */
++static void run_dma(SgxRenderer *r, UsseState *s, const PdsOutput *o)
++{
++    int n = extract32(o->w[1], 0, 8) + 1, to = extract32(o->w[1], 8, 7);
++    uint32_t words[256];
++
++    if (!o->w[0]) {
++        return;
++    }
++    load_words(r, o->w[0], words, n);
++    for (int i = 0; i < n && to + i < 128; i++) {
++        FOR(l) {
++            s->pa[to + i][l] = words[i];
++        }
++    }
++}
++
++/*
++ * A program that prepares values for others. Returns whether it sent words to
++ * the tile accelerator, which are then in the outputs, and in "values" whether
++ * there are any new ones for the shaders.
++ */
++static bool run_once(SgxRenderer *r, SgxScene *scene, UsseState *s,
++                     uint32_t addr, int rows, bool *values)
++{
++    PdsOutput out[32];
++    int count = pds_run(r, addr, rows, 0, out, 32,
++                        values ? r->temporaries : NULL);
++    bool emitted = false;
++
++    if (values) {
++        *values = false;
++    }
++    for (int i = 0; i < count; i++) {
++        if (values && out[i].kind != DOUT_U) {
++            *values = true;
++        }
++        if (out[i].kind == DOUT_D) {
++            run_dma(r, s, &out[i]);
++        } else if (out[i].kind == DOUT_A) {
++            FOR(l) {
++                s->pa[extract32(out[i].w[1], 8, 7)][l] = out[i].w[0];
++            }
++        } else if (out[i].kind == DOUT_U) {
++            uint32_t base, entry, phase2;
++            ShaderContext context;
++            UsseProgram p;
++
++            shader_address(r, &out[i], &base, &entry, &phase2);
++            usse_decode(&p, base, entry, phase2, fetch_insn, r);
++            usse_start(s);
++            connect_shader(s, &context, r, &scene->arena);
++            usse_run(s, &p);
++            r->counts.unknown += s->unknown;
++            emitted |= s->emits > 0;
++            g_free(p.insns);
++        }
++    }
++    return emitted;
++}
++
++static void state_update(SgxScene *c, const UsseState *s)
++{
++    static const struct {
++        uint32_t bit;
++        uint8_t words;
++        uint16_t to;
++    } groups[] = {
++#define GROUP(bit, words, field) { bit, words, offsetof(SgxScene, field) }
++        GROUP(0x0001, 1, isp[0]), GROUP(0x0002, 1, isp[1]),
++        GROUP(0x0004, 1, isp[2]), GROUP(0x0008, 1, isp[3]),
++        GROUP(0x0010, 1, isp[4]), GROUP(0x0020, 1, isp[5]),
++        GROUP(0x0040, 3, pds), GROUP(0x0080, 2, clip), GROUP(0x0100, 6, view),
++        { 0x0200, 1, 0 }, GROUP(0x0400, 1, output), { 0x0800, 1, 0 },
++        GROUP(0x1000, 1, mte), { 0x2000, 1, 0 },
++        GROUP(0x4000, 1, tsp[0]), GROUP(0x8000, 1, tsp[1]),
++    };
++    uint32_t header = s->o[0][0];
++    int at = 1;
++
++    for (int i = 0; i < ARRAY_SIZE(groups); i++) {
++        if (!(header & groups[i].bit)) {
++            continue;
++        }
++        for (int k = 0; k < groups[i].words; k++, at++) {
++            if (groups[i].to) {
++                ((uint32_t *)((uint8_t *)c + groups[i].to))[k] = s->o[at][0];
++            }
++        }
++    }
++    c->changed = true;
++}
++
++/* Finds out what a pixel program needs before it runs */
++static void setup_pixels(SgxRenderer *r, SgxScene *scene, UsseState *s,
++                         Material *m, const uint32_t *pds)
++{
++    PdsOutput out[64];
++    int count, to = 0;
++
++    run_once(r, scene, s, PDS_HEAP + (extract32(pds[0], 0, 26) << 4),
++             pds[0] >> 26, NULL);
++    for (int i = 0; i < 128; i++) {
++        m->sa[i] = s->pa[i][0];
++    }
++    count = pds_run(r, PDS_HEAP + (extract32(pds[2], 0, 26) << 4),
++                    pds[2] >> 26, 0, out, 64, NULL);
++    for (int i = 0; i < count; i++) {
++        uint32_t w = out[i].w[0];
++        Iteration *it = &m->iterations[m->num_iterations];
++        uint32_t base, entry, phase2;
++
++        switch (out[i].kind) {
++        case DOUT_U:
++            shader_address(r, &out[i], &base, &entry, &phase2);
++            usse_decode(&m->program, base, entry, phase2, fetch_insn, r);
++            m->has_program = true;
++            break;
++        case DOUT_I:
++            if (m->num_iterations == MAX_ITERATIONS) {
++                break;
++            }
++            *it = (Iteration) {
++                .set = extract32(w, 12, 4),
++                .components = extract32(w, 22, 2) + 1,
++                .shading = extract32(w, 26, 2),
++                .format = extract32(w, 28, 2),
++                .sample = extract32(w, 0, 4) == 15 ? -1 : extract32(w, 0, 4),
++                .dim = extract32(w, 8, 2),
++                .to = to,
++            };
++            if (it->set != FROM_NOTHING) {
++                to += is_colour(it) && !it->format ? 1 :
++                      it->format == 0 ? it->components :
++                      it->format == 1 ? (it->components + 2) / 3 :
++                      (it->components + 1) / 2;
++            }
++            it->sample_to = to;
++            to += it->sample >= 0;
++            m->num_iterations++;
++            break;
++        case DOUT_T:
++            if (m->num_iterations) {
++                it--;
++                it->texture = find_texture(r, scene, out[i].w);
++            }
++            break;
++        }
++    }
++}
++
++static Material *new_material(SgxScene *scene)
++{
++    Material *m = g_new0(Material, 1);
++
++    g_ptr_array_add(scene->materials, m);
++    return m;
++}
++
++static void free_material(void *opaque)
++{
++    Material *m = opaque;
++
++    g_free(m->program.insns);
++    g_free(m);
++}
++
++/*
++ * Where a vertex program leaves what: the position, two colours, coordinates,
++ * the size of a point, fog and distances to the application's clip planes.
++ * The size's offset is in the returned value, and the distances' after the fog.
++ */
++static int output_layout(const SgxScene *scene, uint8_t *offsets,
++                         uint8_t *sizes)
++{
++    static const uint8_t of_set[8] = { 0, 2, 0, 3, 0, 0, 0, 4 };
++    int at = 4, size_at;
++
++    for (int i = 0; i < 2; i++) {
++        offsets[FROM_COLOUR + i] = at;
++        sizes[FROM_COLOUR + i] = scene->output & (0x800 >> i) ? 4 : 0;
++        at += sizes[FROM_COLOUR + i];
++    }
++    for (int i = 0; i < 10; i++) {
++        offsets[i] = at;
++        sizes[i] = of_set[extract32(scene->tsp[0], i * 3, 3)];
++        at += sizes[i];
++    }
++    size_at = at;
++    at += extract32(scene->output, 8, 1);
++    offsets[FROM_FOG] = at;
++    sizes[FROM_FOG] = extract32(scene->output, 9, 1);
++    return size_at;
++}
++
++static void make_material(SgxRenderer *r, SgxScene *scene, UsseState *s)
++{
++    Material *m = new_material(scene);
++    int pass = extract32(scene->isp[0], 25, 3);
++
++    memcpy(m->isp, scene->isp, sizeof(m->isp));
++    m->two_sided = extract32(scene->isp[0], 11, 1);
++    m->clip = scene->clip[0] >> 31;
++    m->clip_x0 = extract32(scene->clip[0], 16, 12) * 16;
++    m->clip_x1 = extract32(scene->clip[0], 0, 12) * 16 + 16;
++    m->clip_y0 = extract32(scene->clip[1], 16, 12) * 16;
++    m->clip_y1 = extract32(scene->clip[1], 0, 12) * 16 + 16;
++
++    output_layout(scene, m->set_offset, m->set_size);
++    if (pass != 3 && !extract32(scene->isp[0], 21, 1)) {
++        setup_pixels(r, scene, s, m, scene->pds);
++    }
++    m->late = false;
++    for (int i = 0; m->has_program && i < m->program.count; i++) {
++        const UsseInsn *in = &m->program.insns[i];
++
++        if (in->op == 31 && extract32(in->hi, 20, 2) == 3 &&
++            (extract32(in->hi, 24, 3) == 1 || extract32(in->hi, 24, 3) == 3)) {
++            m->late = true;
++        }
++    }
++    scene->material = m;
++    scene->changed = false;
++}
++
++typedef struct Vertex {
++    float x, y, z, q;                   /* in pixels, and 1/w */
++    float clip[4];
++    const float *varyings;
++    float size;
++    const float *distances;             /* to the application's planes */
++} Vertex;
++
++static void project(const SgxScene *c, Vertex *v)
++{
++    const float *view = (const float *)c->view;
++
++    if (c->mte & 0x10000) {             /* already in pixels */
++        v->x = v->clip[0];
++        v->y = v->clip[1];
++        v->z = v->clip[2];
++        v->q = 1;
++        return;
++    }
++    v->q = 1 / v->clip[3];
++    v->x = view[0] + view[1] * v->clip[0] * v->q;
++    v->y = view[2] + view[3] * v->clip[1] * v->q;
++    v->z = view[4] + view[5] * v->clip[2] * v->q;
++}
++
++/* "outline" has corners in order. Two edges share each corner. */
++static bool set_edges(Primitive *p, const float (*outline)[2], int corners,
++                      const SgxTarget *limits)
++{
++    float min_x = INFINITY, min_y = INFINITY;
++    float max_x = -INFINITY, max_y = -INFINITY;
++    int32_t x[4], y[4];
++    int64_t area = 0;
++
++    for (int i = 0; i < corners; i++) {
++        if (!(fabsf(outline[i][0]) < 8192 && fabsf(outline[i][1]) < 8192)) {
++            return false;
++        }
++        min_x = MIN(min_x, outline[i][0]);
++        max_x = MAX(max_x, outline[i][0]);
++        min_y = MIN(min_y, outline[i][1]);
++        max_y = MAX(max_y, outline[i][1]);
++        x[i] = lrintf(outline[i][0] * SUBPIXELS);
++        y[i] = lrintf(outline[i][1] * SUBPIXELS);
++    }
++    for (int i = 0; i < corners; i++) {
++        int j = (i + 1) % corners;
++
++        area += (int64_t)x[i] * y[j] - (int64_t)x[j] * y[i];
++    }
++    if (!area) {
++        return false;
++    }
++    p->num_edges = corners;
++    for (int i = 0; i < corners; i++) {
++        int j = (i + 1) % corners;
++        int64_t sign = area > 0 ? 1 : -1;
++        int32_t dx = (x[j] - x[i]) * sign, dy = (y[j] - y[i]) * sign;
++
++        /* Inside is positive, with y growing downwards */
++        p->a[i] = -dy * SUBPIXELS;
++        p->b[i] = dx * SUBPIXELS;
++        p->c[i] = (int64_t)dy * x[i] - (int64_t)dx * y[i] +
++                  (int64_t)(dx - dy) * (SUBPIXELS / 2);
++        /* Pixels right on an edge belong to the primitive at its other side */
++        if (!(dy < 0 || (dy == 0 && dx > 0))) {
++            p->c[i]--;
++        }
++    }
++    p->x0 = MAX((int)floorf(min_x), 0);
++    p->y0 = MAX((int)floorf(min_y), 0);
++    p->x1 = MIN((int)ceilf(max_x) + 1, MAX_SIZE);
++    p->y1 = MIN((int)ceilf(max_y) + 1, MAX_SIZE);
++    return p->x0 < p->x1 && p->y0 < p->y1;
++}
++
++static void add_primitive(SgxRenderer *r, SgxScene *c, Primitive *p)
++{
++    const Material *m = c->material;
++
++    if (m->clip) {
++        p->x0 = MAX(p->x0, m->clip_x0);
++        p->y0 = MAX(p->y0, m->clip_y0);
++        p->x1 = MIN(p->x1, m->clip_x1);
++        p->y1 = MIN(p->y1, m->clip_y1);
++        if (p->x0 >= p->x1 || p->y0 >= p->y1) {
++            return;
++        }
++    }
++    p->material = m;
++    r->counts.primitives++;
++    g_array_append_val(c->primitives, *p);
++}
++
++static void add_triangle(SgxRenderer *r, SgxScene *c, const Vertex *v0,
++                         const Vertex *v1, const Vertex *v2)
++{
++    const Vertex *v[3] = { v0, v1, v2 };
++    float outline[3][2], area;
++    Primitive p = { 0 };
++    int cull = extract32(c->mte, 0, 2);
++
++    for (int i = 0; i < 3; i++) {
++        outline[i][0] = v[i]->x;
++        outline[i][1] = v[i]->y;
++        p.z[i] = v[i]->z;
++        p.q[i] = v[i]->q;
++        p.varyings[i] = v[i]->varyings;
++    }
++    area = (v1->x - v0->x) * (v2->y - v0->y) -
++           (v2->x - v0->x) * (v1->y - v0->y);
++    p.clockwise = area > 0;
++    if ((cull == 1 && p.clockwise) || (cull == 2 && !p.clockwise) ||
++        !set_edges(&p, outline, 3, NULL)) {
++        return;
++    }
++    area = 1 / area;
++    p.ux = (v2->y - v0->y) * area;
++    p.uy = -(v2->x - v0->x) * area;
++    p.uc = -(p.ux * v0->x + p.uy * v0->y);
++    p.vx = -(v1->y - v0->y) * area;
++    p.vy = (v1->x - v0->x) * area;
++    p.vc = -(p.vx * v0->x + p.vy * v0->y);
++    p.flat_q = p.q[0] == p.q[1] && p.q[1] == p.q[2];
++    add_primitive(r, c, &p);
++}
++
++static void add_line(SgxRenderer *r, SgxScene *c, const Vertex *a,
++                     const Vertex *b)
++{
++    float width = extract32(c->isp[0], 28, 4) + 1;
++    float dx = b->x - a->x, dy = b->y - a->y;
++    bool steep = fabsf(dy) > fabsf(dx);
++    float hx = steep ? width / 2 : 0, hy = steep ? 0 : width / 2;
++    float length = dx * dx + dy * dy;
++    const float outline[4][2] = {
++        { a->x - hx, a->y - hy }, { b->x - hx, b->y - hy },
++        { b->x + hx, b->y + hy }, { a->x + hx, a->y + hy }
++    };
++    Primitive p = {
++        .z = { a->z, b->z, a->z }, .q = { a->q, b->q, a->q },
++        .varyings = { a->varyings, b->varyings, a->varyings },
++        .ux = dx / length, .uy = dy / length,
++        .uc = -(a->x * dx + a->y * dy) / length,
++        .flat_q = a->q == b->q,
++    };
++
++    if (length > 0 && set_edges(&p, outline, 4, NULL)) {
++        add_primitive(r, c, &p);
++    }
++}
++
++static void add_point(SgxRenderer *r, SgxScene *c, const Vertex *v)
++{
++    float half = v->size / 2;
++    const float outline[4][2] = {
++        { v->x - half, v->y - half }, { v->x + half, v->y - half },
++        { v->x + half, v->y + half }, { v->x - half, v->y + half }
++    };
++    Primitive p = {
++        .z = { v->z, v->z, v->z }, .q = { v->q, v->q, v->q },
++        .varyings = { v->varyings, v->varyings, v->varyings },
++        .flat_q = true,
++        .point = extract32(c->isp[0], 15, 4) == 4,
++        .point_x = v->x - half, .point_y = v->y - half,
++        .point_scale = 1 / v->size,
++    };
++
++    if (half > 0 && set_edges(&p, outline, 4, NULL)) {
++        add_primitive(r, c, &p);
++    }
++}
++
++/* Distances to the planes of the visible volume, positive inside */
++static float plane_distance(const SgxScene *scene, const Vertex *v, int plane,
++                            const float *guard)
++{
++    const float *c = v->clip;
++
++    if (scene->mte & 0x10000) {         /* already in pixels */
++        return plane < 3 ? 0 : 4000 + (plane & 1 ? 1 : -1) * c[(plane - 3) / 2];
++    }
++    switch (plane) {
++    case 0:
++        return c[3] - 1e-5f;
++    case 1:
++        return c[3] + c[2];
++    case 2:
++        return c[3] - c[2];
++    case 3: case 4:
++        return c[3] * guard[0] + (plane == 3 ? c[0] : -c[0]);
++    case 5: case 6:
++        return c[3] * guard[1] + (plane == 5 ? c[1] : -c[1]);
++    default:
++        return v->distances[plane - 7];
++    }
++}
++
++#define NUM_PLANES      7
++#define MORE_PLANES     6
++
++static Vertex between(SgxScene *c, const Vertex *a, const Vertex *b, float f,
++                      int varyings)
++{
++    Vertex v;
++    float *out = arena_alloc(&c->arena, varyings * sizeof(float));
++
++    for (int i = 0; i < 4; i++) {
++        v.clip[i] = a->clip[i] + (b->clip[i] - a->clip[i]) * f;
++    }
++    for (int i = 0; i < varyings; i++) {
++        out[i] = a->varyings[i] + (b->varyings[i] - a->varyings[i]) * f;
++    }
++    v.varyings = out;
++    v.size = a->size;
++    v.distances = out + (a->distances - a->varyings);
++    project(c, &v);
++    return v;
++}
++
++static void clip_and_add(SgxRenderer *r, SgxScene *c, const Vertex *const *in,
++                         int corners, int varyings)
++{
++    int planes = NUM_PLANES + ctpop32(c->output & 0x3f);
++    Vertex lists[2][3 + NUM_PLANES + MORE_PLANES];
++    float guard[2];
++    int count = corners, current = 0;
++    unsigned outside = 0, all = ~0u;
++
++    if (c->mte & 0x10000) {
++        planes = NUM_PLANES;
++    }
++    /* Far outside of the picture, so that only huge primitives get cut */
++    guard[0] = 4000 / MAX(fabsf(((const float *)c->view)[1]), 1);
++    guard[1] = 4000 / MAX(fabsf(((const float *)c->view)[3]), 1);
++    for (int i = 0; i < corners; i++) {
++        unsigned out = 0;
++
++        for (int p = 0; p < planes; p++) {
++            out |= !(plane_distance(c, in[i], p, guard) >= 0) << p;
++        }
++        outside |= out;
++        all &= out;
++    }
++    if (all) {
++        return;
++    }
++    if (!outside) {
++        if (corners == 3) {
++            add_triangle(r, c, in[0], in[1], in[2]);
++        } else {
++            add_line(r, c, in[0], in[1]);
++        }
++        return;
++    }
++    for (int i = 0; i < corners; i++) {
++        lists[0][i] = *in[i];
++    }
++    for (int p = 0; p < planes; p++) {
++        Vertex *from = lists[current], *to = lists[!current];
++        int n = 0;
++
++        if (!(outside >> p & 1)) {
++            continue;
++        }
++        for (int i = 0; i < count; i++) {
++            const Vertex *a = &from[i], *b = &from[(i + 1) % count];
++            float da = plane_distance(c, a, p, guard);
++            float db = plane_distance(c, b, p, guard);
++
++            if (da >= 0) {
++                to[n++] = *a;
++            }
++            if ((da >= 0) != (db >= 0) && (corners == 3 || i == 0)) {
++                to[n++] = between(c, a, b, da / (da - db), varyings);
++            }
++        }
++        count = n;
++        current = !current;
++        if (count < corners) {
++            return;
++        }
++    }
++    if (corners == 2) {
++        add_line(r, c, &lists[current][0], &lists[current][1]);
++        return;
++    }
++    for (int i = 1; i + 1 < count; i++) {
++        add_triangle(r, c, &lists[current][0], &lists[current][i],
++                     &lists[current][i + 1]);
++    }
++}
++
++typedef struct VertexBatch {
++    uint32_t index[N];
++    int count;
++} VertexBatch;
++
++static void run_vertices(SgxRenderer *r, SgxScene *c, UsseState *s,
++                         UsseProgram *program, uint32_t pds, int rows,
++                         const uint32_t *index, int count, Vertex *out,
++                         int words)
++{
++    float *varyings = arena_alloc(&c->arena, count * words * sizeof(float));
++    uint8_t offsets[13], sizes[13];
++    int size_at = output_layout(c, offsets, sizes);
++    int distances = MIN(offsets[FROM_FOG] + sizes[FROM_FOG],
++                        words - ctpop32(c->output & 0x3f));
++
++    size_at = MIN(size_at, words - 1);
++    for (int l = 0; l < count; l++) {
++        PdsOutput o[40];
++        int n = pds_run(r, pds, rows, index[l], o, 40, NULL);
++
++        for (int i = 0; i < n; i++) {
++            if (o[i].kind == DOUT_D) {
++                int size = extract32(o[i].w[1], 0, 8) + 1;
++                int to = extract32(o[i].w[1], 8, 7);
++                uint32_t data[256];
++
++                load_words(r, o[i].w[0], data, size);
++                for (int k = 0; k < size && to + k < 128; k++) {
++                    s->pa[to + k][l] = data[k];
++                }
++            } else if (o[i].kind == DOUT_A) {
++                s->pa[extract32(o[i].w[1], 8, 7)][l] = o[i].w[0];
++            }
++        }
++    }
++    usse_start(s);
++    usse_run(s, program);
++    r->counts.unknown += s->unknown;
++    for (int l = 0; l < count; l++) {
++        float *v = varyings + l * words;
++
++        for (int i = 0; i < words; i++) {
++            memcpy(&v[i], &s->o[i][l], 4);
++        }
++        memcpy(out[l].clip, v, 16);
++        out[l].varyings = v;
++        out[l].distances = v + distances;
++        out[l].size = c->output & 0x100 ? v[size_at] : 1;
++        project(c, &out[l]);
++    }
++}
++
++static void draw(SgxRenderer *r, SgxScene *c, UsseState *s, const uint32_t *w)
++{
++    int count = extract32(w[0], 0, 22), kind = extract32(w[0], 26, 2);
++    bool fan = extract32(w[0], 28, 1), wide = extract32(w[2], 24, 1);
++    uint32_t pds = PDS_HEAP + (extract32(w[4], 0, 24) << 4);
++    int rows = extract32(w[5], 0, 7), words = extract32(c->output, 24, 8);
++    g_autofree uint32_t *index = g_new(uint32_t, count + 1);
++    g_autofree uint32_t *slot = NULL, *unique = NULL;
++    g_autofree Vertex *vertices = NULL;
++    uint32_t lowest = ~0u, highest = 0, base, entry, phase2;
++    uint32_t offset = extract32(w[2], 0, 24);
++    int num_unique = 0, n;
++    UsseProgram program;
++    ShaderContext context;
++    PdsOutput out[40];
++
++    r->counts.draws++;
++    if (c->changed || !c->material) {
++        make_material(r, c, s);
++    }
++    if (!count || words < 4 || words > 128) {
++        return;
++    }
++    for (int i = 0; i < count; i++) {
++        uint32_t a = (w[1] & ~1) + i * (wide ? 4 : 2);
++
++        index[i] = wide ? load32(r, a) :
++                   load32(r, a) >> (a & 2) * 8 & 0xffff;
++        index[i] += offset;
++        lowest = MIN(lowest, index[i]);
++        highest = MAX(highest, index[i]);
++    }
++    if (highest - lowest > 1 << 22) {
++        return;
++    }
++    slot = g_new0(uint32_t, highest - lowest + 1);
++    unique = g_new(uint32_t, count);
++    for (int i = 0; i < count; i++) {
++        uint32_t *at = &slot[index[i] - lowest];
++
++        if (!*at) {
++            unique[num_unique++] = index[i];
++            *at = num_unique;
++        }
++        index[i] = *at - 1;
++    }
++    r->counts.vertices += num_unique;
++
++    n = pds_run(r, pds, rows, 0, out, 40, NULL);
++    while (n && out[n - 1].kind != DOUT_U) {
++        n--;
++    }
++    if (!n) {
++        return;
++    }
++    shader_address(r, &out[n - 1], &base, &entry, &phase2);
++    usse_decode(&program, base, entry, phase2, fetch_insn, r);
++    connect_shader(s, &context, r, &c->arena);
++    memcpy(s->sa, c->vertex_sa, sizeof(s->sa));
++    vertices = g_new(Vertex, num_unique);
++    for (int i = 0; i < num_unique; i += N) {
++        run_vertices(r, c, s, &program, pds, rows, unique + i,
++                     MIN(N, num_unique - i), vertices + i, words);
++    }
++    g_free(program.insns);
++
++#define V(i) (&vertices[index[i]])
++#define TRIANGLE(a, b, d) do { \
++        const Vertex *v_[3] = { V(a), V(b), V(d) }; \
++        clip_and_add(r, c, v_, 3, words); \
++    } while (0)
++    if (fan) {
++        for (int i = 2; i < count; i++) {
++            TRIANGLE(0, i - 1, i);
++        }
++    } else if (kind == 0) {
++        for (int i = 0; i + 2 < count; i += 3) {
++            TRIANGLE(i, i + 1, i + 2);
++        }
++    } else if (kind == 3) {
++        for (int i = 0; i + 2 < count; i++) {
++            if (i & 1) {
++                TRIANGLE(i + 1, i, i + 2);
++            } else {
++                TRIANGLE(i, i + 1, i + 2);
++            }
++        }
++    } else if (kind == 1) {
++        for (int i = 0; i + 1 < count; i += 2) {
++            const Vertex *v[2] = { V(i), V(i + 1) };
++
++            clip_and_add(r, c, v, 2, words);
++        }
++    } else {
++        for (int i = 0; i < count; i++) {
++            const float *clip = V(i)->clip;
++            bool visible = clip[3] > 0 && fabsf(clip[2]) <= clip[3];
++
++            for (int k = 0; k < ctpop32(c->output & 0x3f); k++) {
++                visible &= V(i)->distances[k] >= 0;
++            }
++            if (visible) {
++                add_point(r, c, V(i));
++            }
++        }
++    }
++}
++
++void sgx_geometry(SgxRenderer *r, SgxScene *c, uint32_t stream)
++{
++    UsseState *s = &r->workers[0]->usse;
++
++    for (int steps = 0; steps < 1 << 20; steps++) {
++        uint32_t w[6];
++        bool values;
++
++        load_words(r, stream, w, 6);
++        switch (w[0] >> 29) {
++        case 2: case 3:                 /* a program for new state */
++            if (run_once(r, c, s, PDS_HEAP + (extract32(w[0], 0, 24) << 4),
++                         w[1] >> 26, &values)) {
++                if (w[0] >> 29 == 2) {
++                    state_update(c, s);
++                }
++            } else if (values) {
++                for (int i = 0; i < 128; i++) {
++                    c->vertex_sa[i] = s->pa[i][0];
++                }
++            }
++            stream += 8;
++            break;
++        case 4:
++            draw(r, c, s, w);
++            stream += 24;
++            break;
++        case 0:                         /* goes on elsewhere */
++            stream = extract32(w[0], 0, 26) << 2;
++            break;
++        default:
++            r->counts.unknown += w[0] >> 30 != 3;
++            return;
++        }
++    }
++}
++
++/* Pixels */
++
++/* Which pixels of a block are inside; false if none is */
++VECTOR
++static bool cover(const Primitive *p, int x, int y, int x1, int y1,
++                  uint32_t *restrict mask)
++{
++    uint32_t any = 0;
++    int left = MAX(p->x0 - x, 0), right = MIN(x1 - x, BLOCK);
++    int top = MAX(p->y0 - y, 0), bottom = MIN(y1 - y, BLOCK);
++
++    for (int j = 0; j < BLOCK; j++) {
++        for (int i = 0; i < BLOCK; i++) {
++            mask[j * BLOCK + i] = -(uint32_t)(i >= left && i < right &&
++                                              j >= top && j < bottom);
++        }
++    }
++    for (int e = 0; e < p->num_edges; e++) {
++        int32_t a = p->a[e], b = p->b[e];
++        int64_t c = p->c[e] + (int64_t)a * x + (int64_t)b * y;
++        int64_t low = MIN(a, 0) * 7ll + MIN(b, 0) * 7ll;
++        int64_t high = MAX(a, 0) * 7ll + MAX(b, 0) * 7ll;
++        int32_t start;
++
++        if (c + high < 0) {
++            return false;
++        }
++        if (c + low >= 0) {
++            continue;
++        }
++        start = c;                      /* small, as it changes sign here */
++        for (int j = 0; j < BLOCK; j++) {
++            for (int i = 0; i < BLOCK; i++) {
++                int32_t v = start + a * i + b * j;
++
++                mask[j * BLOCK + i] &= ~(uint32_t)(v >> 31);
++            }
++        }
++    }
++    FOR(i) {
++        any |= mask[i];
++    }
++    return any;
++}
++
++static const uint8_t lane_x[N] = {
++#define ROW 0, 1, 2, 3, 4, 5, 6, 7
++    ROW, ROW, ROW, ROW, ROW, ROW, ROW, ROW
++#undef ROW
++};
++
++/* How far each pixel is from the first corner towards the two others */
++VECTOR
++static void weights(const Primitive *p, int x, int y, float *restrict u,
++                    float *restrict v, float *restrict z)
++{
++    float px = x + 0.5f, py = y + 0.5f;
++    float u0 = p->ux * px + p->uy * py + p->uc;
++    float v0 = p->vx * px + p->vy * py + p->vc;
++    float z1 = p->z[1] - p->z[0], z2 = p->z[2] - p->z[0];
++
++    FOR(i) {
++        float dx = lane_x[i], dy = i >> 3;
++
++        u[i] = u0 + p->ux * dx + p->uy * dy;
++        v[i] = v0 + p->vx * dx + p->vy * dy;
++        z[i] = p->z[0] + z1 * u[i] + z2 * v[i];
++    }
++}
++
++/* The same for values that depend on the perspective. Returns 1/w in "q". */
++VECTOR
++static void perspective(const Primitive *p, float *restrict u,
++                        float *restrict v, float *restrict q)
++{
++    FOR(i) {
++        float a = (1 - u[i] - v[i]) * p->q[0];
++        float b = u[i] * p->q[1], c = v[i] * p->q[2];
++        float sum = a + b + c, w = 1 / sum;
++
++        q[i] = sum;
++        u[i] = b * w;
++        v[i] = c * w;
++    }
++}
++
++VECTOR
++static void interpolate(const Primitive *p, int component,
++                        const float *restrict u, const float *restrict v,
++                        float *restrict out)
++{
++    float a = p->varyings[0][component];
++    float b = p->varyings[1][component] - a;
++    float c = p->varyings[2][component] - a;
++
++    FOR(i) {
++        out[i] = a + b * u[i] + c * v[i];
++    }
++}
++
++VECTOR
++static void pack_ten(const float *restrict f, int shift, bool first,
++                     uint32_t *restrict out)
++{
++    FOR(i) {
++        float v = f[i] * 255;
++        uint32_t bits;
++
++        v = v > -512 ? v : -512;
++        v = v < 511 ? v : 511;
++        bits = ((uint32_t)(int32_t)rintf(v) & 0x3ff) << shift;
++        out[i] = first ? bits : out[i] | bits;
++    }
++}
++
++VECTOR
++static void pack_eight(const float *restrict f, int shift, bool first,
++                       uint32_t *restrict out)
++{
++    FOR(i) {
++        float v = f[i] * 255;
++        uint32_t bits;
++
++        v = v > 0 ? v : 0;
++        v = v < 255 ? v : 255;
++        bits = (uint32_t)(int32_t)rintf(v) << shift;
++        out[i] = first ? bits : out[i] | bits;
++    }
++}
++
++VECTOR
++static void pack_half(const float *restrict f, int shift, bool first,
++                      uint32_t *restrict out)
++{
++    union { float f; uint32_t u; } c;
++
++    FOR(i) {
++        uint32_t sign, bits;
++
++        c.f = f[i];
++        sign = c.u >> 16 & 0x8000;
++        c.u &= 0x7fffffff;
++        bits = c.u >= 0x47800000 ? 0x7c00 : 0;
++        c.f *= 0x1p-112f;
++        bits |= (c.u + 0xfff + (c.u >> 13 & 1)) >> 13;
++        bits = (MIN(bits, 0x7c00) | sign) << shift;
++        out[i] = first ? bits : out[i] | bits;
++    }
++}
++
++static void iterate(Worker *w, const Primitive *p, int x, int y,
++                    const uint32_t *mask, const float *z, const float *u,
++                    const float *v)
++{
++    const Material *m = p->material;
++    UsseState *s = &w->usse;
++    float q[N], pu[N], pv[N];
++    bool ready = false;
++
++    for (int k = 0; k < m->num_iterations; k++) {
++        const Iteration *it = &m->iterations[k];
++        float values[4][N];
++        bool need = it->set <= FROM_POSITION || it->sample >= 0;
++
++        if (need && !ready) {
++            memcpy(pu, u, sizeof(pu));
++            memcpy(pv, v, sizeof(pv));
++            if (p->flat_q) {
++                FOR(i) {
++                    q[i] = p->q[0];
++                }
++            } else {
++                perspective(p, pu, pv, q);
++            }
++            ready = true;
++        }
++        if (it->set == FROM_POSITION) {
++            FOR(i) {
++                float at[4] = { x + lane_x[i] + 0.5f, y + (i >> 3) + 0.5f,
++                                z[i], q[i] };
++
++                for (int c = 0; c < it->components; c++) {
++                    memcpy(&s->pa[it->to + c][i], &at[c], 4);
++                }
++            }
++        } else if (it->set < FROM_POSITION) {
++            int offset = m->set_offset[it->set], size = m->set_size[it->set];
++
++            for (int c = 0; c < it->components; c++) {
++                if (p->point && it->set == 0 && c < 2) {
++                    FOR(i) {
++                        values[c][i] = c ?
++                            (y + (i >> 3) + 0.5f - p->point_y) *
++                            p->point_scale :
++                            (x + lane_x[i] + 0.5f - p->point_x) *
++                            p->point_scale;
++                    }
++                } else if (c >= size) {
++                    FOR(i) {
++                        values[c][i] = c == 3;
++                    }
++                } else if (is_colour(it) && it->shading == 2) {
++                    FOR(i) {
++                        values[c][i] = p->varyings[2][offset + c];
++                    }
++                } else {
++                    interpolate(p, offset + c, pu, pv, values[c]);
++                }
++            }
++            for (int c = 0; c < it->components; c++) {
++                if (is_colour(it) && !it->format) {
++                    pack_eight(values[c], c == 3 ? 24 : 16 - c * 8, !c,
++                               s->pa[it->to]);
++                } else if (it->format == 1) {
++                    pack_ten(values[c], c == 3 ? 0 : 20 - c * 10,
++                             c == 0 || c == 3, s->pa[it->to + c / 3]);
++                } else if (it->format == 2) {
++                    pack_half(values[c], (c & 1) * 16, !(c & 1),
++                              s->pa[it->to + c / 2]);
++                } else {
++                    memcpy(s->pa[it->to + c], values[c], sizeof(values[c]));
++                }
++            }
++        }
++        if (it->sample >= 0 && it->texture) {
++            int offset = it->sample < 10 ? m->set_offset[it->sample] : 4;
++            int size = it->sample < 10 ? m->set_size[it->sample] : 2;
++
++            for (int c = 0; c < MIN(size, 4); c++) {
++                if (p->point && it->sample == 0 && c < 2) {
++                    FOR(i) {
++                        values[c][i] = c ?
++                            (y + (i >> 3) + 0.5f - p->point_y) *
++                            p->point_scale :
++                            (x + lane_x[i] + 0.5f - p->point_x) *
++                            p->point_scale;
++                    }
++                } else {
++                    interpolate(p, offset + c, pu, pv, values[c]);
++                }
++            }
++            if (it->dim == 2) {                 /* projected */
++                float *by = values[size == 4 ? 3 : 2];
++
++                FOR(i) {
++                    values[0][i] /= by[i];
++                    values[1][i] /= by[i];
++                }
++            }
++            sample_texture(w->renderer, it->texture, it->dim == 3 ? 3 : 2,
++                           (const float (*)[N])values, 0, NULL, mask,
++                           s->pa[it->sample_to]);
++        }
++    }
++}
++
++static inline bool compare(int function, float a, float b)
++{
++    return (a < b && function & 1) || (a == b && function & 2) ||
++           (a > b && function & 4);
++}
++
++static uint8_t stencil_op(int op, uint8_t old, uint8_t reference)
++{
++    switch (op) {
++    case 0: return old;
++    case 1: return 0;
++    case 2: return reference;
++    case 3:
++        return old == 255 ? 255 : old + 1;
++    case 4:
++        return old ? old - 1 : 0;
++    case 5: return ~old;
++    case 6: return old + 1;
++    default: return old - 1;
++    }
++}
++
++/* Depth and stencil tests. Takes away pixels that fail from the mask. */
++static bool test_pixels(Worker *w, const Primitive *p, int at,
++                        const float *z, uint32_t *mask)
++{
++    const Material *m = p->material;
++    const uint32_t *isp = m->two_sided && !p->clockwise ? m->isp + 3 : m->isp;
++    int function = extract32(isp[0], 22, 3);
++    bool write = !extract32(isp[0], 20, 1), stencil = isp[0] & 0x100;
++    uint32_t any = 0;
++
++    if (stencil && isp[2] == 0x0e000000) {
++        stencil = false;                        /* always, and keeps it */
++    }
++    for (int j = 0; j < BLOCK; j++) {
++        float *depth = &w->depth[at + j * TILE];
++        uint8_t *old = &w->stencil[at + j * TILE];
++
++        for (int i = 0; i < BLOCK; i++) {
++            int l = j * BLOCK + i;
++            bool pass;
++
++            if (!mask[l]) {
++                continue;
++            }
++            pass = function == 7 || compare(function, z[l], depth[i]);
++            if (stencil) {
++                uint8_t reference = isp[0], bits = isp[2] >> 8;
++                uint8_t writable = isp[2];
++                bool ok = compare(extract32(isp[2], 25, 3), reference & bits,
++                                  old[i] & bits);
++                int op = extract32(isp[2], !ok ? 22 : pass ? 16 : 19, 3);
++
++                old[i] = (old[i] & ~writable) |
++                         (stencil_op(op, old[i], reference) & writable);
++                pass &= ok;
++            }
++            if (!pass) {
++                mask[l] = 0;
++                continue;
++            }
++            if (write) {
++                depth[i] = z[l];
++            }
++            any = 1;
++        }
++    }
++    return any;
++}
++
++static void shade_block(Worker *w, const Primitive *p, int x, int y, int at,
++                        uint32_t *mask)
++{
++    const Material *m = p->material;
++    UsseState *s = &w->usse;
++    float u[N], v[N], z[N];
++    int pass = extract32(m->isp[0], 25, 3);
++
++    weights(p, x, y, u, v, z);
++    if (pass == 3) {                    /* chooses visible pixels */
++        uint8_t set = !(m->isp[0] & 0x100) || extract32(m->isp[2], 25, 3);
++
++        FOR(i) {
++            if (mask[i]) {
++                w->visible[at + (i >> 3) * TILE + lane_x[i]] = set;
++            }
++        }
++        return;
++    }
++    for (int j = 0; j < BLOCK; j++) {
++        for (int i = 0; i < BLOCK; i++) {
++            mask[j * BLOCK + i] &= -(uint32_t)w->visible[at + j * TILE + i];
++        }
++    }
++    if (extract32(m->isp[1], 8, 1) || m->isp[1] >> 15) {
++        /* Polygon offset: 15 and below are negative in both fields */
++        int factor = extract32(m->isp[1], 20, 5) - 15;
++        int units = extract32(m->isp[1], 15, 5) - 15;
++        float dx = p->ux * (p->z[1] - p->z[0]) + p->vx * (p->z[2] - p->z[0]);
++        float dy = p->uy * (p->z[1] - p->z[0]) + p->vy * (p->z[2] - p->z[0]);
++        float slope = MAX(fabsf(dx), fabsf(dy));
++
++        factor -= factor <= 0;
++        units -= units <= 0;
++        FOR(i) {
++            z[i] += slope * factor + units * 0x1p-22f;
++        }
++    }
++    if (!m->late && !test_pixels(w, p, at, z, mask)) {
++        return;
++    }
++    if (m->has_program) {
++        FOR(i) {
++            s->o[0][i] = w->colour[at + (i >> 3) * TILE + lane_x[i]];
++            s->facing[i] = !p->clockwise;
++        }
++        iterate(w, p, x, y, m->late ? NULL : mask, z, u, v);
++        usse_start(s);
++        usse_run(s, &m->program);
++        w->unknown += s->unknown;
++    }
++    if (m->late) {
++        FOR(i) {
++            mask[i] &= s->live[i];
++        }
++        if (s->wrote_depth) {
++            memcpy(z, s->depth, sizeof(z));
++        }
++        if (!test_pixels(w, p, at, z, mask)) {
++            return;
++        }
++    }
++    if (!m->has_program) {
++        return;
++    }
++    FOR(i) {
++        if (mask[i]) {
++            w->colour[at + (i >> 3) * TILE + lane_x[i]] = s->o[0][i];
++        }
++    }
++    w->pixels += N;
++}
++
++static void draw_in_tile(Worker *w, const Primitive *p, int tx, int ty)
++{
++    int x0 = MAX(p->x0, tx) & ~(BLOCK - 1), y0 = MAX(p->y0, ty) & ~(BLOCK - 1);
++    int x1 = MIN(p->x1, tx + TILE), y1 = MIN(p->y1, ty + TILE);
++    uint32_t mask[N];
++
++    if (p->material->has_program) {
++        memcpy(w->usse.sa, p->material->sa, sizeof(w->usse.sa));
++    }
++    for (int y = y0; y < y1; y += BLOCK) {
++        for (int x = x0; x < x1; x += BLOCK) {
++            if (cover(p, x, y, x1, y1, mask)) {
++                shade_block(w, p, x, y, (y - ty) * TILE + x - tx, mask);
++            }
++        }
++    }
++}
++
++/* From eight bits to "max" as the highest value */
++static inline uint32_t narrow(uint32_t v, uint32_t max)
++{
++    return ((v & 0xff) * max + 127) / 255;
++}
++
++/* Results go to memory in one of a few formats */
++static void store_tile(Worker *w, int tx, int ty)
++{
++    SgxRenderer *r = w->renderer;
++    const Output *o = &r->output;
++
++    for (int y = ty; y < MIN(ty + TILE, o->y1 + 1); y++) {
++        const uint32_t *c = &w->colour[(y - ty) * TILE];
++        uint32_t row = o->address + o->y[y] * o->size;
++
++        for (int x = tx; x < MIN(tx + TILE, o->x1 + 1); x++) {
++            void *p = pointer(r, row + o->x[x] * o->size);
++            uint32_t v = c[x - tx];
++
++            if (!p) {
++                continue;
++            }
++            switch (o->format) {
++            case 1:
++                *(uint32_t *)p = (v & 0xff00ff00) | (v >> 16 & 0xff) |
++                                 (v & 0xff) << 16;
++                break;
++            case 3:
++                *(uint16_t *)p = narrow(v >> 16, 31) << 11 |
++                                 narrow(v >> 8, 63) << 5 | narrow(v, 31);
++                break;
++            case 4:
++                *(uint16_t *)p = (v >> 31) << 15 | narrow(v >> 16, 31) << 10 |
++                                 narrow(v >> 8, 31) << 5 | narrow(v, 31);
++                break;
++            case 5:
++                *(uint16_t *)p = narrow(v >> 24, 15) << 12 |
++                                 narrow(v >> 16, 15) << 8 |
++                                 narrow(v >> 8, 15) << 4 | narrow(v, 15);
++                break;
++            default:
++                *(uint32_t *)p = v;
++            }
++        }
++    }
++}
++
++static void move_depth(Worker *w, int tx, int ty, bool store)
++{
++    SgxRenderer *r = w->renderer;
++    const SgxTarget *t = r->target;
++
++    for (int y = ty; y < MIN(ty + TILE, t->height); y++) {
++        for (int x = tx; x < MIN(tx + TILE, t->width); x++) {
++            int at = (y - ty) * TILE + x - tx;
++            float *depth = t->depth ?
++                pointer(r, t->depth + (y * t->width + x) * 4) : NULL;
++            uint8_t *stencil = t->stencil ?
++                pointer(r, t->stencil + y * t->width + x) : NULL;
++
++            if (store) {
++                if (depth) {
++                    *depth = w->depth[at];
++                }
++                if (stencil) {
++                    *stencil = w->stencil[at];
++                }
++            } else {
++                w->depth[at] = depth ? *depth : t->clear_depth;
++                w->stencil[at] = stencil ? *stencil : 0;
++            }
++        }
++    }
++}
++
++static bool fills(const Primitive *p, int tx, int ty)
++{
++    const Material *m = p->material;
++    uint32_t mask[N];
++
++    if (m->late || extract32(m->isp[0], 25, 3) || !m->has_program ||
++        extract32(m->isp[0], 22, 3) != 7 || extract32(m->isp[1], 4, 4) != 15 ||
++        p->x0 > tx || p->y0 > ty || p->x1 < tx + TILE || p->y1 < ty + TILE) {
++        return false;
++    }
++    for (int i = 0; i < 4; i++) {
++        int x = tx + (i & 1 ? TILE - BLOCK : 0);
++        int y = ty + (i & 2 ? TILE - BLOCK : 0);
++        uint32_t all = ~0u;
++
++        if (!cover(p, x, y, p->x1, p->y1, mask)) {
++            return false;
++        }
++        FOR(l) {
++            all &= mask[l];
++        }
++        if (!all) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void draw_tile(Worker *w, int index)
++{
++    SgxRenderer *r = w->renderer;
++    const SgxTarget *t = r->target;
++    int tx = index % r->tiles_x * TILE, ty = index / r->tiles_x * TILE;
++    GArray *bin = r->num_bins ? r->bins[index] : NULL;
++    const Primitive *all = r->scene ?
++        (const Primitive *)r->scene->primitives->data : NULL;
++    int first = 0, count = bin ? bin->len : 0;
++
++    /* Nothing below the last primitive that fills the tile is visible */
++    if (t->load_depth) {
++        move_depth(w, tx, ty, false);
++    } else {
++        for (int i = 0; i < TILE * TILE; i++) {
++            w->depth[i] = t->clear_depth;
++        }
++        memset(w->stencil, 0, sizeof(w->stencil));
++    }
++    memset(w->visible, 1, sizeof(w->visible));
++    if (!count || !fills(&all[g_array_index(bin, uint32_t, 0)], tx, ty)) {
++        if (r->has_background) {
++            draw_in_tile(w, &r->background, tx, ty);
++        } else {
++            memset(w->colour, 0, sizeof(w->colour));
++        }
++    }
++    for (int i = first; i < count; i++) {
++        draw_in_tile(w, &all[g_array_index(bin, uint32_t, i)], tx, ty);
++    }
++    store_tile(w, tx, ty);
++    if (t->store_depth) {
++        move_depth(w, tx, ty, true);
++    }
++}
++
++static void draw_tiles(Worker *w)
++{
++    SgxRenderer *r = w->renderer;
++    Arena arena = { 0 };
++    ShaderContext context;
++
++    connect_shader(&w->usse, &context, r, &arena);
++    for (;;) {
++        int tile = g_atomic_int_add(&r->next_tile, 1);
++
++        if (tile >= r->tiles_x * r->tiles_y) {
++            break;
++        }
++        draw_tile(w, tile);
++    }
++    arena_reset(&arena);
++}
++
++static void *worker_thread(void *opaque)
++{
++    Worker *w = opaque;
++    SgxRenderer *r = w->renderer;
++    unsigned job = 0;
++
++    for (;;) {
++        g_mutex_lock(&r->lock);
++        while (r->job == job) {
++            g_cond_wait(&r->start, &r->lock);
++        }
++        job = r->job;
++        g_mutex_unlock(&r->lock);
++
++        draw_tiles(w);
++
++        g_mutex_lock(&r->lock);
++        if (--r->running == 0) {
++            g_cond_signal(&r->done);
++        }
++        g_mutex_unlock(&r->lock);
++    }
++    return NULL;
++}
++
++/*
++ * The object that every tile starts with: usually the old contents of the
++ * target, or for copies their source. It has three corners with positions and
++ * texture coordinates.
++ */
++static void make_background(SgxRenderer *r, SgxScene *scene,
++                            const SgxTarget *t)
++{
++    UsseState *s = &r->workers[0]->usse;
++    uint32_t words[16];
++    float *varyings = arena_alloc(&scene->arena, 3 * 8 * sizeof(float));
++    Primitive *p = &r->background;
++    Material *m = new_material(scene);
++    float x[3], y[3], area;
++
++    memset(p, 0, sizeof(*p));
++    load_words(r, t->background, words, 16);
++    for (int i = 0; i < 3; i++) {
++        uint32_t at = words[11 + i * 2];
++        float *v = varyings + i * 8;
++
++        x[i] = ((int)(at >> 16) - 0x4000) / 16.0f;
++        y[i] = ((int)(at & 0xffff) - 0x4000) / 16.0f;
++        memset(v, 0, 8 * sizeof(float));
++        memcpy(&v[4], &words[3 + i * 2], 8);
++        p->varyings[i] = v;
++        p->z[i] = t->clear_depth;
++        p->q[i] = 1;
++    }
++    setup_pixels(r, scene, s, m, t->background_pds);
++    m->isp[0] = 7 << 22 | 1 << 20;
++    m->isp[1] = 0xf0;
++    for (int i = 0; i < 10; i++) {
++        m->set_offset[i] = 4;
++        m->set_size[i] = 2;
++    }
++    p->material = m;
++    p->flat_q = true;
++    p->x1 = r->output.x1 + 1;
++    p->y1 = r->output.y1 + 1;
++    area = (x[1] - x[0]) * (y[2] - y[0]) - (x[2] - x[0]) * (y[1] - y[0]);
++    if (!area) {
++        return;
++    }
++    area = 1 / area;
++    p->ux = (y[2] - y[0]) * area;
++    p->uy = -(x[2] - x[0]) * area;
++    p->uc = -(p->ux * x[0] + p->uy * y[0]);
++    p->vx = -(y[1] - y[0]) * area;
++    p->vy = (x[1] - x[0]) * area;
++    p->vc = -(p->vx * x[0] + p->vy * y[0]);
++    r->has_background = m->has_program;
++}
++
++static bool setup_output(SgxRenderer *r, Arena *arena, const SgxTarget *t)
++{
++    UsseState *s = &r->workers[0]->usse;
++    PdsOutput u = { .w = { t->end_of_tile } };
++    uint32_t base, entry, phase2, format;
++    Output *o = &r->output;
++    UsseProgram p;
++
++    /* A shader that hands over four words about the target */
++    shader_address(r, &u, &base, &entry, &phase2);
++    usse_decode(&p, base, entry, 0, fetch_insn, r);
++    usse_start(s);
++    usse_run(s, &p);
++    g_free(p.insns);
++    if (s->emits < 2) {
++        return false;
++    }
++    o->x1 = extract32(s->emit[0][1], 0, 12);
++    o->y1 = extract32(s->emit[0][1], 12, 12);
++    format = s->emit[1][0];
++    o->address = s->emit[1][1] & ~3;
++    o->pitch = (extract32(format, 16, 10) + 1) * 2;
++    o->tiled = extract32(format, 26, 1);
++    o->twiddled = extract32(format, 27, 1);
++    o->format = format >> 28;
++    o->size = o->format >= 3 && o->format <= 5 ? 2 : 4;
++    o->width = MAX(o->x1 + 1, o->pitch);
++    o->height = o->y1 + 1;
++    if (o->twiddled) {
++        o->width = 1 << (32 - clz32(o->x1 | 1) - (o->x1 == 0));
++        o->height = 1 << (32 - clz32(o->y1 | 1) - (o->y1 == 0));
++    }
++    o->x = arena_alloc(arena, (o->width + 1) * 4);
++    o->y = arena_alloc(arena, (o->height + 1) * 4);
++    fill_order(o->x, o->y, o->width, o->height, o->pitch, o->twiddled,
++               o->tiled);
++    r->written[0] = o->address;
++    r->written[1] = o->address + ROUND_UP(o->pitch, 32) *
++                    ROUND_UP(o->height, 32) * o->size;
++    return true;
++}
++
++void sgx_render(SgxRenderer *r, SgxScene *scene, const SgxTarget *t)
++{
++    g_autoptr(GArray) unused = NULL;
++    SgxScene *own = NULL;
++    int tiles;
++
++    if (!scene) {
++        scene = own = sgx_scene_new();
++    }
++    r->has_background = false;
++    r->written[0] = r->written[1] = 0;
++    if (!setup_output(r, &scene->arena, t)) {
++        goto out;
++    }
++    make_background(r, scene, t);
++
++    r->scene = scene;
++    r->target = t;
++    r->tiles_x = DIV_ROUND_UP(MIN(r->output.x1 + 1, MAX_SIZE), TILE);
++    r->tiles_y = DIV_ROUND_UP(MIN(r->output.y1 + 1, MAX_SIZE), TILE);
++    tiles = r->tiles_x * r->tiles_y;
++    if (tiles > r->num_bins) {
++        r->bins = g_renew(GArray *, r->bins, tiles);
++        while (r->num_bins < tiles) {
++            r->bins[r->num_bins++] = g_array_new(false, false, 4);
++        }
++    }
++    for (int i = 0; i < tiles; i++) {
++        g_array_set_size(r->bins[i], 0);
++    }
++    for (uint32_t i = 0; i < scene->primitives->len; i++) {
++        const Primitive *p = &g_array_index(scene->primitives, Primitive, i);
++
++        for (int y = p->y0 / TILE; y < MIN((p->y1 + TILE - 1) / TILE,
++                                           r->tiles_y); y++) {
++            for (int x = p->x0 / TILE; x < MIN((p->x1 + TILE - 1) / TILE,
++                                               r->tiles_x); x++) {
++                g_array_append_val(r->bins[y * r->tiles_x + x], i);
++            }
++        }
++    }
++
++    r->next_tile = 0;
++    if (r->num_workers > 1 && tiles > 1) {
++        g_mutex_lock(&r->lock);
++        r->running = r->num_workers - 1;
++        r->job++;
++        g_cond_broadcast(&r->start);
++        g_mutex_unlock(&r->lock);
++        draw_tiles(r->workers[0]);
++        g_mutex_lock(&r->lock);
++        while (r->running) {
++            g_cond_wait(&r->done, &r->lock);
++        }
++        g_mutex_unlock(&r->lock);
++    } else {
++        draw_tiles(r->workers[0]);
++    }
++    for (int i = 0; i < r->num_workers; i++) {
++        r->counts.pixels += r->workers[i]->pixels;
++        r->counts.unknown += r->workers[i]->unknown;
++        r->workers[i]->pixels = r->workers[i]->unknown = 0;
++    }
++out:
++    r->scene = NULL;
++    g_ptr_array_set_size(scene->materials, 0);
++    g_array_set_size(scene->primitives, 0);
++    arena_reset(&scene->arena);
++    scene->material = NULL;
++    if (own) {
++        sgx_scene_free(own);
++    }
++}
++
++void sgx_written(SgxRenderer *r, uint32_t *start, uint32_t *end)
++{
++    *start = r->written[0];
++    *end = r->written[1];
++}
++
++const SgxCounts *sgx_counts(SgxRenderer *r)
++{
++    return &r->counts;
++}
++
++SgxScene *sgx_scene_new(void)
++{
++    SgxScene *c = g_new0(SgxScene, 1);
++
++    c->materials = g_ptr_array_new_with_free_func(free_material);
++    c->primitives = g_array_new(false, false, sizeof(Primitive));
++    c->changed = true;
++    return c;
++}
++
++void sgx_scene_free(SgxScene *c)
++{
++    g_ptr_array_free(c->materials, true);
++    g_array_free(c->primitives, true);
++    arena_reset(&c->arena);
++    g_free(c);
++}
++
++void sgx_renderer_set_memory(SgxRenderer *r, uint8_t *const *pages,
++                             const uint32_t *code_bases)
++{
++    r->pages = pages;
++    memcpy(r->code_bases, code_bases, sizeof(r->code_bases));
++}
++
++SgxRenderer *sgx_renderer_new(int threads)
++{
++    SgxRenderer *r = g_new0(SgxRenderer, 1);
++
++    g_mutex_init(&r->lock);
++    g_mutex_init(&r->compressed_lock);
++    g_cond_init(&r->start);
++    g_cond_init(&r->done);
++    r->compressed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
++                                          g_atomic_rc_box_release);
++    r->num_workers = threads;
++    r->workers = g_new0(Worker *, threads);
++    for (int i = 0; i < threads; i++) {
++        r->workers[i] = g_new0(Worker, 1);
++        r->workers[i]->renderer = r;
++        usse_init(&r->workers[i]->usse);
++    }
++    for (int i = 1; i < threads; i++) {
++        g_thread_unref(g_thread_new("sgx", worker_thread, r->workers[i]));
++    }
++    return r;
++}
+diff --git a/hw/arm/sgx530_render.h b/hw/arm/sgx530_render.h
+new file mode 100644
+index 0000000..8baaa57
+--- /dev/null
++++ b/hw/arm/sgx530_render.h
+@@ -0,0 +1,55 @@
++/*
++ * Drawing for the PowerVR SGX530: from the streams that the driver leaves in
++ * memory to pictures
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_SGX530_RENDER_H
++#define HW_ARM_SGX530_RENDER_H
++
++#define SGX_PAGES       (1 << 16)       /* 4 KiB each, 256 MiB together */
++
++typedef struct SgxRenderer SgxRenderer;
++typedef struct SgxScene SgxScene;
++
++/* What ends up in memory */
++typedef struct SgxTarget {
++    uint32_t end_of_tile;       /* word for the program that has the format */
++    uint32_t background;        /* object that fills the target first */
++    uint32_t background_pds[3];
++    int width, height;          /* limits from the job, in pixels */
++    float clear_depth;
++    /* Depth and stencil in memory, or 0 */
++    uint32_t depth, stencil;
++    bool load_depth, store_depth;
++} SgxTarget;
++
++SgxRenderer *sgx_renderer_new(int threads);
++
++/*
++ * Before each job: the pages that the GPU sees, with NULL for those that are
++ * not there, and the bases of shader programs (USE_CODE_BASE)
++ */
++void sgx_renderer_set_memory(SgxRenderer *r, uint8_t *const *pages,
++                             const uint32_t *code_bases);
++
++SgxScene *sgx_scene_new(void);
++void sgx_scene_free(SgxScene *scene);
++
++/* Add what a stream of the vertex data master draws */
++void sgx_geometry(SgxRenderer *r, SgxScene *scene, uint32_t stream);
++
++/* Draw the scene, which is then empty. "scene" may be NULL. */
++void sgx_render(SgxRenderer *r, SgxScene *scene, const SgxTarget *target);
++
++/* The range of addresses that the last picture went to */
++void sgx_written(SgxRenderer *r, uint32_t *start, uint32_t *end);
++
++typedef struct SgxCounts {
++    unsigned draws, vertices, primitives, pixels, unknown;
++} SgxCounts;
++
++const SgxCounts *sgx_counts(SgxRenderer *r);
++
++#endif
+diff --git a/hw/arm/sgx530_usse.c b/hw/arm/sgx530_usse.c
+new file mode 100644
+index 0000000..986260d
+--- /dev/null
++++ b/hw/arm/sgx530_usse.c
+@@ -0,0 +1,2110 @@
++/*
++ * The PowerVR SGX530's shader processor (USSE)
++ *
++ * Every instruction runs for a whole group of vertices or pixels before the
++ * next one, in loops that the compiler turns into vector code.
++ *
++ * Imagination never published the instruction set. This is written from the
++ * documentation that the powervr_sgx project (MIT licence, by Joseph Telaak)
++ * has of the SGX545, docs/ISA.md, and from comparing programs that Nokia's
++ * compiler makes for the SGX530 with the shaders they came from. The SGX530
++ * differs in the repeat fields of the float instructions, in the wiring of
++ * "efo", in the width of branches and in how programs have phases.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bitops.h"
++#include "sgx530_usse.h"
++#include <math.h>
++
++#if defined(__GNUC__) && !defined(__clang__)
++#pragma GCC optimize ("O3", "no-math-errno", "no-trapping-math")
++#endif
++#if defined(__x86_64__) && defined(__GLIBC__) && !defined(__clang__)
++#define VECTOR __attribute__((target_clones("avx2", "default")))
++#else
++#define VECTOR
++#endif
++
++#define N USSE_LANES
++#define FOR(i) for (int i = 0; i < N; i++)
++
++typedef float Floats[N];
++typedef int32_t Colour[4][N];
++
++enum { SLOT_D, SLOT_0, SLOT_1, SLOT_2 };
++
++static const uint32_t constants[64] = {
++    [3] = 0x3f800000,
++    /* 2, 4, ... 1024 */
++    0x40000000, 0x40800000, 0x41000000, 0x41800000, 0x42000000, 0x42800000,
++    0x43000000, 0x43800000, 0x44000000, 0x44800000,
++    /* 1/2, 1/4, ... 2^-14 */
++    0x3f000000, 0x3e800000, 0x3e000000, 0x3d800000, 0x3d000000, 0x3c800000,
++    0x3c000000, 0x3b800000, 0x3b000000, 0x3a800000, 0x3a000000, 0x39800000,
++    0x39000000, 0x38800000,
++    /* e, 1/e, sqrt(2), its inverse, pi/4, pi/2, pi, 1/pi, 2/pi, 4/pi, 2 pi */
++    0x402df854, 0x3ebc5ab2, 0x3fb504f3, 0x3f3504f3, 0x3f490fdb, 0x3fc90fdb,
++    0x40490fdb, 0x3ea2f983, 0x3f22f983, 0x3fa2f983, 0x40c90fdb,
++    0x37800000,
++    /* 1/9!, ... for sine and cosine */
++    0x35d00d01, 0x37b60b61, 0x39888889, 0x3b2aaaab, 0x3caaaaab,
++    0x3c003c00, 0x3c003c00, 0x3c003c00,
++    0, 0, 0, 0,
++    0x3f800000, 0x3f800000, 0x3f800000, 0x3f800000,
++    0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff,
++    0x7fff7fff, 0x7fff7fff, 0x7fff7fff, 0x7fff7fff,
++};
++
++static inline float as_float(uint32_t v)
++{
++    union { uint32_t u; float f; } c = { .u = v };
++
++    return c.f;
++}
++
++static inline uint32_t as_bits(float v)
++{
++    union { float f; uint32_t u; } c = { .f = v };
++
++    return c.u;
++}
++
++static inline float from_half(uint32_t h)
++{
++    uint32_t m = h & 0x7fff;
++    uint32_t v = as_bits(as_float(m << 13) * 0x1p112f);
++
++    v |= m >= 0x7c00 ? 0x7f800000 : 0;
++    return as_float(v | (h & 0x8000) << 16);
++}
++
++/* "nearest" is 0 to round towards zero or 1 for to the nearest */
++static inline uint32_t to_half(uint32_t f, uint32_t nearest)
++{
++    uint32_t a = f & 0x7fffffff;
++    uint32_t small = as_bits(as_float(a) * 0x1p-112f);
++    uint32_t h = (small + nearest * (0xfff + (small >> 13 & 1))) >> 13;
++
++    h = a >= 0x47800000 ? 0x7c00 | (a > 0x7f800000 ? 0x200 : 0) : h;
++    return h | (f >> 16 & 0x8000);
++}
++
++float usse_from_half(uint32_t half)
++{
++    return from_half(half);
++}
++
++uint32_t usse_to_half(float value)
++{
++    return to_half(as_bits(value), 0);
++}
++
++/* Registers */
++
++static int operand_offset(const UsseState *s, int slot, int n)
++{
++    int k = s->swizzled[slot] ? s->swizzle[slot][n & 3] : s->step[slot] * n;
++
++    return k + s->offset[slot];
++}
++
++static uint32_t *bank(UsseState *s, int b, int n)
++{
++    n &= 127;
++    switch (b) {
++    case USSE_R:
++        return n >= 124 ? s->i[n - 124] : s->r[n];
++    case USSE_O:
++        return s->o[n];
++    case USSE_PA:
++        return s->pa[n];
++    case USSE_I:
++        return s->i[n & 3];
++    case USSE_IDX:
++        return s->idx[(n - 1) & 1];
++    }
++    return NULL;
++}
++
++/* Bits of a register, or of "tmp" where they first have to be collected */
++VECTOR
++static const uint32_t *fetch(UsseState *s, const UsseOperand *o, int n,
++                             uint32_t *restrict tmp)
++{
++    uint32_t v;
++
++    if (o->index) {
++        const uint32_t *idx = s->idx[o->index - 1];
++
++        FOR(i) {
++            int k = (n + (int16_t)idx[i]) & 127;
++
++            tmp[i] = o->bank == USSE_SA ? s->sa[k] : bank(s, o->bank, k)[i];
++        }
++        return tmp;
++    }
++    switch (o->bank) {
++    case USSE_SA:
++        v = s->sa[n & 127];
++        break;
++    case USSE_CONST:
++        v = constants[n & 63];
++        break;
++    case USSE_IMM:
++        v = n & 127;
++        break;
++    case USSE_SPECIAL:
++        if (n == 16) {
++            return s->facing;
++        }
++        if (n == 17) {                  /* which of the parallel instances */
++            FOR(i) {
++                tmp[i] = i;
++            }
++            return tmp;
++        }
++        v = 0;
++        break;
++    default:
++        return bank(s, o->bank, n);
++    }
++    FOR(i) {
++        tmp[i] = v;
++    }
++    return tmp;
++}
++
++static const uint32_t *fetch_slot(UsseState *s, const UsseInsn *in, int k,
++                                  int n, uint32_t *tmp)
++{
++    return fetch(s, &in->s[k],
++                 in->s[k].num + operand_offset(s, SLOT_0 + k, n), tmp);
++}
++
++/* A source as floats, with its modifiers */
++VECTOR
++static void fetch_float(UsseState *s, const UsseInsn *in, int k, int n,
++                        float *restrict out)
++{
++    const UsseOperand *o = &in->s[k];
++    int off = operand_offset(s, SLOT_0 + k, n);
++    uint32_t and = in->abs >> k & 1 ? 0x7fffffff : 0xffffffff;
++    uint32_t xor = in->neg >> k & 1 ? 0x80000000 : 0;
++    const uint32_t *v;
++    UsseLanes tmp;
++
++    if (o->half) {
++        int h = o->num * 2 + o->half - 2, shift;
++
++        if (o->bank <= USSE_SA && !o->index) {
++            h += off;
++        }
++        v = fetch(s, o, o->index ? o->num + off : h >> 1, tmp);
++        shift = (h & 1) * 16;
++        FOR(i) {
++            uint32_t f = as_bits(from_half(v[i] >> shift & 0xffff));
++
++            out[i] = as_float((f & and) ^ xor);
++        }
++        return;
++    }
++    v = fetch(s, o, o->num + off, tmp);
++    FOR(i) {
++        out[i] = as_float((v[i] & and) ^ xor);
++    }
++}
++
++VECTOR
++static void put(uint32_t *restrict d, const uint32_t *restrict v,
++                const uint32_t *restrict m)
++{
++    if (!m) {
++        memcpy(d, v, sizeof(UsseLanes));
++        return;
++    }
++    FOR(i) {
++        d[i] = (d[i] & ~m[i]) | (v[i] & m[i]);
++    }
++}
++
++/* Only some bits of the destination */
++VECTOR
++static void put_bits(uint32_t *restrict d, const uint32_t *restrict v,
++                     uint32_t bits, const uint32_t *restrict m)
++{
++    FOR(i) {
++        uint32_t k = bits & (m ? m[i] : ~0u);
++
++        d[i] = (d[i] & ~k) | (v[i] & k);
++    }
++}
++
++static uint32_t *destination(UsseState *s, const UsseInsn *in, int n)
++{
++    static __thread UsseLanes nowhere;
++    uint32_t *d = bank(s, in->d.bank, in->d.num + operand_offset(s, SLOT_D, n));
++
++    return d ? d : nowhere;
++}
++
++static void store(UsseState *s, const UsseInsn *in, int n, const uint32_t *v,
++                  const uint32_t *m)
++{
++    if (in->d.index) {
++        const uint32_t *idx = s->idx[in->d.index - 1];
++        int base = in->d.num + operand_offset(s, SLOT_D, n);
++
++        FOR(i) {
++            uint32_t *d = bank(s, in->d.bank, base + (int16_t)idx[i]);
++
++            if (d && (!m || m[i])) {
++                d[i] = v[i];
++            }
++        }
++        return;
++    }
++    if (in->d.bank == USSE_SA) {
++        s->sa[(in->d.num + operand_offset(s, SLOT_D, n)) & 127] = v[0];
++        return;
++    }
++    put(destination(s, in, n), v, m);
++}
++
++#define EACH(n) for (int n = 0; n < in->count; n++) \
++                    if (in->repeat || (in->mask >> n & 1))
++
++/* Registers with four channels of ten bits. Only internal ones have the last. */
++
++static int32_t channel10(uint32_t v, uint32_t alpha, int chan)
++{
++    return chan == 3 ? sextract32(alpha, 0, 10) : sextract32(v, chan * 10, 10);
++}
++
++static const uint32_t *alpha_of(UsseState *s, const UsseOperand *o, int n)
++{
++    if (o->bank == USSE_I) {
++        return s->i_alpha[n & 3];
++    }
++    if (o->bank == USSE_R && n >= 124) {
++        return s->i_alpha[n - 124];
++    }
++    return NULL;
++}
++
++/* Float instructions */
++
++#define LOOP(expression) \
++    FOR(i) { \
++        out[i] = expression; \
++    } \
++    break
++
++VECTOR
++static void alu3(int op, const float *restrict a, const float *restrict b,
++                 const float *restrict c, float *restrict out)
++{
++    switch (op) {
++    case 0x00:
++        FOR(i) {
++            float t = a[i] * b[i];      /* rounded before the addition */
++
++            out[i] = t + c[i];
++        }
++        break;
++    case 0x01: LOOP((a[i] + b[i]) * c[i]);
++    case 0x02:
++        FOR(i) {
++            float t = a[i] * a[i], u = b[i] * c[i];
++
++            out[i] = t + u;
++        }
++        break;
++    case 0x03: LOOP(b[i] - floorf(c[i]));
++    case 0x30: LOOP(b[i] < c[i] ? b[i] : c[i]);
++    case 0x31: LOOP(b[i] > c[i] ? b[i] : c[i]);
++    }
++}
++
++VECTOR
++static void alu1(int op, const float *restrict a, float *restrict out)
++{
++    switch (op) {
++    case 0: LOOP(1.0f / a[i]);
++    case 1: LOOP(1.0f / sqrtf(a[i]));
++    case 2: LOOP(log2f(a[i]));
++    case 3: LOOP(exp2f(a[i]));
++    case 4: LOOP(sqrtf(a[i]));
++    case 5: LOOP(sinf(a[i] * 1.57079632679f));
++    case 6: LOOP(cosf(a[i] * 1.57079632679f));
++    }
++}
++
++static void do_float(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    Floats a, b, c, out;
++    int op = in->op << 4 | extract32(in->hi, 9, in->op == 3 ? 1 : 2);
++
++    EACH(n) {
++        if (op < 0x03) {
++            fetch_float(s, in, 0, n, a);
++        }
++        fetch_float(s, in, 1, n, b);
++        fetch_float(s, in, 2, n, c);
++        alu3(op, a, b, c, out);
++        store(s, in, n, (uint32_t *)out, m);
++    }
++}
++
++static void do_scalar(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    int op = extract32(in->hi, 9, 2) | extract32(in->hi, 16, 1) << 2;
++    int chan = extract32(in->hi, 3, 2);
++    bool f16 = extract32(in->hi, 7, 1), c10 = extract32(in->hi, 8, 1);
++    bool same = extract32(in->hi, 2, 1);        /* format for the result */
++    Floats a, out;
++    UsseLanes tmp;
++
++    EACH(n) {
++        uint32_t *bits = (uint32_t *)out;
++
++        if (f16 || c10) {
++            const uint32_t *v = fetch_slot(s, in, 1, n, tmp);
++            const uint32_t *alpha = alpha_of(s, &in->s[1], in->s[1].num);
++            uint32_t and = in->abs & 2 ? 0x7fffffff : 0xffffffff;
++            uint32_t xor = in->neg & 2 ? 0x80000000 : 0;
++
++            FOR(i) {
++                float f = f16 ? from_half(v[i] >> (chan & 1) * 16 & 0xffff) :
++                          channel10(v[i], alpha ? alpha[i] : v[i] >> 30,
++                                    chan) / 255.0f;
++
++                a[i] = as_float((as_bits(f) & and) ^ xor);
++            }
++        } else {
++            fetch_float(s, in, 1, n, a);
++        }
++        alu1(op, a, out);
++        if (f16 && same) {
++            FOR(i) {
++                bits[i] = to_half(bits[i], 1) << (chan & 1) * 16;
++            }
++        } else if (c10 && same) {
++            FOR(i) {
++                float f = out[i] * 255;
++
++                f = f > -512 ? f : -512;
++                f = f < 511 ? f : 511;
++                bits[i] = ((uint32_t)(int32_t)rintf(f) & 0x3ff) <<
++                          (chan == 3 ? 0 : chan * 10);
++            }
++            if (chan == 3 && in->d.bank == USSE_I) {
++                put(s->i_alpha[in->d.num & 3], bits, m);
++                continue;
++            }
++        }
++        store(s, in, n, bits, m);
++    }
++}
++
++/* Dot products: one, or two that share a factor */
++VECTOR
++static void dot_step(const float *restrict a, const float *restrict b,
++                     float *restrict sum)
++{
++    FOR(i) {
++        float t = a[i] * b[i];
++
++        sum[i] += t;
++    }
++}
++
++static void do_dot(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    bool two = extract32(in->hi, 9, 2) == 1;
++    Floats a, b, c, sum = { 0 }, second = { 0 };
++    int last = 0;
++
++    EACH(n) {
++        fetch_float(s, in, 1, n, b);
++        fetch_float(s, in, 2, n, c);
++        if (two) {
++            fetch_float(s, in, 0, n, a);
++            dot_step(a, b, sum);
++            dot_step(a, c, second);
++        } else {
++            dot_step(b, c, sum);
++        }
++        last = n;
++    }
++    store(s, in, last, (uint32_t *)sum, m);
++    if (two) {
++        put(s->i[extract32(in->hi, 19, 1)], (uint32_t *)second, m);
++    }
++}
++
++/* Differences within each 2x2 pixels */
++static void do_derivative(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    bool y = extract32(in->hi, 9, 1);
++    Floats a, b, out;
++
++    EACH(n) {
++        fetch_float(s, in, 1, n, a);
++        fetch_float(s, in, 2, n, b);
++        FOR(i) {
++            int first = i & ~(y ? 8 : 1);
++
++            out[i] = a[first + (y ? 8 : 1)] - b[first];
++        }
++        store(s, in, n, (uint32_t *)out, m);
++    }
++}
++
++static void do_fmad16(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    static const uint8_t lanes[4][2] = { { 0, 1 }, { 0, 0 }, { 1, 1 }, };
++    /* The SGX545 has one for the third source where the repeat flag is here */
++    int swizzle[3] = { extract32(in->hi, 9, 2), 0, 0 };
++    Floats f[3][2];
++    UsseLanes tmp, out;
++
++    EACH(n) {
++        for (int k = 0; k < 3; k++) {
++            const uint32_t *v = fetch_slot(s, in, k, n, tmp);
++            uint32_t and = in->abs >> k & 1 ? 0x7fffffff : 0xffffffff;
++            uint32_t xor = in->neg >> k & 1 ? 0x80000000 : 0;
++
++            for (int l = 0; l < 2; l++) {
++                int shift = lanes[swizzle[k]][l] * 16;
++
++                if (swizzle[k] == 3) {
++                    FOR(i) {
++                        f[k][l][i] = from_half(to_half((v[i] & and) ^ xor, 1));
++                    }
++                } else {
++                    FOR(i) {
++                        uint32_t t = as_bits(from_half(v[i] >> shift & 0xffff));
++
++                        f[k][l][i] = as_float((t & and) ^ xor);
++                    }
++                }
++            }
++        }
++        FOR(i) {
++            float lo = f[0][0][i] * f[1][0][i] + f[2][0][i];
++            float hi = f[0][1][i] * f[1][1][i] + f[2][1][i];
++
++            out[i] = to_half(as_bits(lo), 1) | to_half(as_bits(hi), 1) << 16;
++        }
++        store(s, in, n, out, m);
++    }
++}
++
++static void do_efo(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    uint32_t hi = in->hi;
++    /* Signs of what goes into the additions */
++    float l0 = extract32(hi, 5, 1) ? -1 : 1, r0 = extract32(hi, 3, 1) ? -1 : 1;
++    float l1 = extract32(hi, 22, 1) ? -1 : 1, r1 = extract32(hi, 4, 1) ? -1 : 1;
++    Floats src[3], m0, m1, a0, a1, old[2];
++    const uint32_t *d;
++
++    EACH(n) {
++        for (int k = 0; k < 3; k++) {
++            fetch_float(s, in, k, n, src[k]);
++        }
++        memcpy(old, s->i, sizeof(old));
++        FOR(i) {
++            float s0 = src[0][i], s1 = src[1][i], s2 = src[2][i];
++            float i0 = old[0][i], i1 = old[1][i];
++
++            switch (extract32(hi, 14, 2)) {
++            case 0: m0[i] = s0 * s1; m1[i] = s0 * s2; break;
++            case 1: m0[i] = s0 * s1; m1[i] = s0 * s0; break;
++            case 2: m0[i] = s1 * s2; m1[i] = s0 * s0; break;
++            case 3: m0[i] = s1 * i0; m1[i] = s0 * i1; break;
++            }
++            switch (extract32(hi, 16, 2)) {
++            case 0:
++                a0[i] = l0 * m0[i] + r0 * m1[i];
++                a1[i] = l1 * i1 + r1 * i0;
++                break;
++            case 1:
++                a0[i] = l0 * m0[i] + r0 * s2;
++                a1[i] = l1 * i1 + r1 * i0;
++                break;
++            case 2:
++                a0[i] = l0 * m0[i] + r0 * i0;
++                a1[i] = l1 * i1 + r1 * m1[i];
++                break;
++            case 3:
++                a0[i] = l0 * s0 + r0 * s1;
++                a1[i] = l1 * s0 + r1 * s2;
++                break;
++            }
++        }
++        switch (extract32(hi, 20, 2)) {
++        case 0: d = (uint32_t *)old[0]; break;
++        case 1: d = (uint32_t *)old[1]; break;
++        case 2: d = (uint32_t *)a0; break;
++        default: d = (uint32_t *)a1; break;
++        }
++        if (extract32(hi, 10, 1)) {
++            int k = extract32(hi, 18, 2);
++
++            put(s->i[0], (uint32_t *)(k == 1 ? a1 : k == 2 ? m0 : a0), m);
++        }
++        if (extract32(hi, 9, 1)) {
++            int k = extract32(hi, 18, 2);
++
++            put(s->i[1], (uint32_t *)(k == 0 ? a1 : k == 1 ? a0 : m1), m);
++        }
++        store(s, in, n, d, m);
++    }
++}
++
++/* Moves and conversions */
++
++static void do_mov(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    int type = extract32(in->hi, 8, 3);
++    int cond = extract32(in->hi, 7, 1) | extract32(in->hi, 22, 1) << 1;
++    UsseLanes t0, t1, t2, out;
++
++    EACH(n) {
++        const uint32_t *a, *b, *c;
++
++        b = fetch_slot(s, in, 1, n, t1);
++        if (type == 0) {
++            const uint32_t *alpha = alpha_of(s, &in->s[1], in->s[1].num);
++
++            if (alpha && in->d.bank == USSE_I) {
++                memcpy(t2, alpha, sizeof(t2));
++                put(s->i_alpha[in->d.num & 3], t2, m);
++            }
++            memcpy(out, b, sizeof(out));
++            store(s, in, n, out, m);
++            continue;
++        }
++        if (type > 5) {
++            s->unknown++;
++            return;
++        }
++        a = fetch_slot(s, in, 0, n, t0);
++        c = fetch_slot(s, in, 2, n, t2);
++#define TRUE_FOR(v) (cond == 0 ? (v) == 0 : cond == 1 ? (v) != 0 : \
++                     cond == 2 ? (v) < 0 : (v) >= 0)
++        FOR(i) {
++            uint32_t k = 0;
++
++            switch (type) {
++            case 1:
++                for (int j = 0; j < 4; j++) {
++                    int8_t v = a[i] >> j * 8;
++
++                    k |= TRUE_FOR(v) ? 0xffu << j * 8 : 0;
++                }
++                break;
++            case 2:
++                for (int j = 0; j < 2; j++) {
++                    int16_t v = a[i] >> j * 16;
++
++                    k |= TRUE_FOR(v) ? 0xffffu << j * 16 : 0;
++                }
++                break;
++            case 3:
++                k = TRUE_FOR((int32_t)a[i]) ? ~0u : 0;
++                break;
++            case 4:
++                k = TRUE_FOR(as_float(a[i])) ? ~0u : 0;
++                break;
++            case 5:
++                for (int j = 0; j < 3; j++) {
++                    int32_t v = channel10(a[i], 0, j);
++
++                    k |= TRUE_FOR(v) ? 0x3ffu << j * 10 : 0;
++                }
++                break;
++            }
++            out[i] = (b[i] & k) | (c[i] & ~k);
++        }
++        if (type == 5 && in->d.bank == USSE_I) {
++            const uint32_t *x = alpha_of(s, &in->s[0], in->s[0].num);
++            const uint32_t *y = alpha_of(s, &in->s[1], in->s[1].num);
++            const uint32_t *z = alpha_of(s, &in->s[2], in->s[2].num);
++            UsseLanes alpha;
++
++            FOR(i) {
++                int32_t v = sextract32(x ? x[i] : a[i], 0, 10);
++
++                alpha[i] = TRUE_FOR(v) ? (y ? y[i] : b[i]) & 0x3ff :
++                                         (z ? z[i] : c[i]) & 0x3ff;
++            }
++            put(s->i_alpha[in->d.num & 3], alpha, m);
++        }
++        store(s, in, n, out, m);
++    }
++}
++
++enum { F_U8, F_S8, F_O8, F_U16, F_S16, F_F16, F_F32, F_C10 };
++
++static const float format_scale[8] = { 255, 127, 127, 65535, 32767, 1, 1, 255 };
++static const float format_min[8] = { 0, -128, -128, 0, -32768, 0, 0, -512 };
++static const float format_max[8] = { 255, 127, 127, 65535, 32767, 0, 0, 511 };
++
++VECTOR
++static void unpack(const uint32_t *restrict v, int format, int lane,
++                   float scale, float *restrict out)
++{
++    int shift = lane * 8;
++
++    switch (format) {
++    case F_U8: LOOP((v[i] >> shift & 0xff) * scale);
++    case F_S8: LOOP((int8_t)(v[i] >> shift) * scale);
++    case F_O8: LOOP(((int)(v[i] >> shift & 0xff) - 128) * scale);
++    case F_U16: LOOP((v[i] >> (lane & 2) * 8 & 0xffff) * scale);
++    case F_S16: LOOP((int16_t)(v[i] >> (lane & 2) * 8) * scale);
++    case F_F16: LOOP(from_half(v[i] >> (lane & 2) * 8 & 0xffff));
++    case F_F32: LOOP(as_float(v[i]));
++    case F_C10:
++        shift = 22 - MIN(lane, 2) * 10;
++        FOR(i) {
++            out[i] = ((int32_t)(v[i] << shift) >> 22) * scale;
++        }
++        break;
++    }
++}
++
++VECTOR
++static void pack_int(const float *restrict f, float scale, float lo, float hi,
++                     uint32_t bits, int shift, uint32_t *restrict out)
++{
++    FOR(i) {
++        float v = f[i] * scale;
++
++        v = v > lo ? v : lo;            /* also for NaN */
++        v = v < hi ? v : hi;
++        /* To the nearest, ties to even */
++        out[i] |= ((uint32_t)(int32_t)(rintf(v)) & bits) << shift;
++    }
++}
++
++static void do_pack(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    int from = extract32(in->hi, 9, 3), to = extract32(in->hi, 6, 3);
++    int lane[2] = { extract32(in->lo, 16, 2), extract32(in->lo, 14, 2) };
++    int parts = extract32(in->hi, 2, 4);
++    bool scale = extract32(in->lo, 18, 1);
++    int round = extract32(in->lo, 19, 2);
++    bool from_float = from == F_F16 || from == F_F32;
++    bool to_float = to == F_F16 || to == F_F32;
++
++    EACH(n) {
++        float in_scale = scale && !from_float && to_float ?
++                         1 / format_scale[from] : 1;
++        float out_scale = scale && from_float && !to_float ?
++                          format_scale[to] : 1;
++        uint32_t written = 0;
++        UsseLanes tmp, out = { 0 }, alpha = { 0 };
++        Floats f[2];
++        int next = 0;
++
++        for (int k = 0; k < 2; k++) {
++            const UsseOperand *o = &in->s[1 + k];
++            const uint32_t *v = fetch_slot(s, in, 1 + k, n, tmp);
++            const uint32_t *a;
++
++            if (from == F_C10 && lane[k] == 3 &&
++                (a = alpha_of(s, o, o->num)) != NULL) {
++                unpack(a, F_C10, 0, in_scale, f[k]);
++            } else {
++                unpack(v, from, lane[k], in_scale, f[k]);
++            }
++            if (scale && from_float && to_float) {
++                FOR(i) {
++                    f[k][i] = round == 0 ? rintf(f[k][i]) :
++                              round == 1 ? floorf(f[k][i]) :
++                              round == 2 ? ceilf(f[k][i]) : truncf(f[k][i]);
++                }
++            }
++        }
++        if (from == F_C10 && to == F_C10 && scale && parts == 15) {
++            /* Three channels of one register and the first of another */
++            for (int c = 0; c < 3; c++) {
++                unpack(fetch_slot(s, in, 1, n, tmp), F_C10, c, 1, f[0]);
++                pack_int(f[0], 1, -512, 511, 0x3ff, c * 10, out);
++            }
++            pack_int(f[1], 1, -512, 511, 0x3ff, 0, alpha);
++            if (in->d.bank == USSE_I) {
++                put(s->i_alpha[in->d.num & 3], alpha, m);
++            }
++            put_bits(destination(s, in, n), out, 0x3fffffff, m);
++            continue;
++        }
++        switch (to) {
++        case F_F32:
++            store(s, in, n, (uint32_t *)f[0], m);
++            continue;
++        case F_F16: case F_U16: case F_S16:
++            for (int h = 0; h < 2; h++) {
++                if (!(parts >> h * 2 & 3)) {
++                    continue;
++                }
++                if (to == F_F16) {
++                    uint32_t *v = (uint32_t *)f[next++ & 1];
++
++                    FOR(i) {
++                        out[i] |= to_half(v[i], 0) << h * 16;
++                    }
++                } else {
++                    pack_int(f[next++ & 1], out_scale, format_min[to],
++                             format_max[to], 0xffff, h * 16, out);
++                }
++                written |= 0xffffu << h * 16;
++            }
++            break;
++        case F_C10:
++            for (int c = 0; c < 4; c++) {
++                if (!(parts >> c & 1)) {
++                    continue;
++                }
++                pack_int(f[next++ & 1], out_scale, format_min[to],
++                         format_max[to], 0x3ff, c == 3 ? 0 : c * 10,
++                         c == 3 ? alpha : out);
++                written |= c == 3 ? 0 : 0x3ffu << c * 10;
++            }
++            if (parts & 8) {
++                if (in->d.bank == USSE_I) {
++                    put(s->i_alpha[in->d.num & 3], alpha, m);
++                } else if (!written) {
++                    put_bits(destination(s, in, n), alpha, 0x3ff, m);
++                }
++            }
++            break;
++        default:
++            for (int c = 0; c < 4; c++) {
++                if (parts >> c & 1) {
++                    pack_int(f[next++ & 1], out_scale, format_min[to],
++                             format_max[to], 0xff, c * 8, out);
++                    written |= 0xffu << c * 8;
++                }
++            }
++            break;
++        }
++        if (in->d.bank == USSE_IDX) {
++            written = ~0u;
++        }
++        if (written == ~0u || in->d.index || in->d.bank == USSE_SA) {
++            store(s, in, n, out, m);
++        } else if (written) {
++            put_bits(destination(s, in, n), out, written, m);
++        }
++    }
++}
++
++/* Comparisons */
++
++static bool condition(uint32_t hi, bool negative, bool zero)
++{
++    int sign = extract32(hi, 10, 2), nought = extract32(hi, 8, 2);
++    bool and = extract32(hi, 7, 1);
++    bool a = sign == 0 ? and : sign == 1 ? negative : !negative;
++    bool b = nought == 0 ? and : nought == 1 ? zero : !zero;
++
++    return and ? a && b : a || b;
++}
++
++static void do_test(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    int alu = extract32(in->lo, 14, 6);
++    bool to_mask = in->op == 15;
++    int chan = extract32(in->hi, 4, 3), type = extract32(in->hi, 4, 2);
++    int target = extract32(in->hi, 2, 2);
++    UsseLanes t1, t2, out, result;
++    Floats a, b, r, sum = { 0 };
++
++    EACH(n) {
++        if (alu < 0x10) {
++            fetch_float(s, in, 1, n, a);
++            fetch_float(s, in, 2, n, b);
++            FOR(i) {
++                switch (alu) {
++                case 0x00: r[i] = a[i] + b[i]; break;
++                case 0x03: r[i] = a[i] - floorf(b[i]); break;
++                case 0x04: r[i] = 1 / a[i]; break;
++                case 0x05: r[i] = 1 / sqrtf(a[i]); break;
++                case 0x06: r[i] = log2f(a[i]); break;
++                case 0x07: r[i] = exp2f(a[i]); break;
++                case 0x08: r[i] = sum[i] += a[i] * b[i]; break;
++                case 0x09: r[i] = a[i] < b[i] ? a[i] : b[i]; break;
++                case 0x0a: r[i] = a[i] > b[i] ? a[i] : b[i]; break;
++                case 0x0d: r[i] = a[i] * b[i]; break;
++                default: r[i] = a[i] - b[i]; break;
++                }
++                result[i] = condition(in->hi, r[i] < 0, r[i] == 0) ? ~0u : 0;
++            }
++            memcpy(out, r, sizeof(out));
++        } else {
++            const uint32_t *x = fetch_slot(s, in, 1, n, t1);
++            const uint32_t *y = fetch_slot(s, in, 2, n, t2);
++            const uint32_t *xa = alpha_of(s, &in->s[1], in->s[1].num);
++            const uint32_t *ya = alpha_of(s, &in->s[2], in->s[2].num);
++
++            FOR(i) {
++                uint32_t p = x[i], q = y[i], v;
++
++                if (alu == 0x27 || alu == 0x28) {
++                    uint32_t passed = 0, sums = 0;
++                    static const uint8_t any[8] = {
++                        1, 2, 4, 8, 0, 7, 0, 5
++                    };
++
++                    for (int c = 0; c < 4; c++) {
++                        int32_t e = in->s[1].c10 ?
++                            channel10(p, xa ? xa[i] : p, c) :
++                            (int)extract32(p, c * 8, 8);
++                        int32_t f = in->s[2].c10 ?
++                            channel10(q, ya ? ya[i] : q, c) :
++                            (int)extract32(q, c * 8, 8);
++                        int32_t d = alu == 0x27 ? e + f : e - f;
++
++                        passed |= condition(in->hi, d < 0, d == 0) << c;
++                        sums |= (d & 0xff) << c * 8;
++                    }
++                    if (to_mask && type == 0) {
++                        result[i] = (passed & 1 ? 0xff : 0) |
++                                    (passed & 2 ? 0xff00 : 0) |
++                                    (passed & 4 ? 0xff0000 : 0) |
++                                    (passed & 8 ? 0xff000000 : 0);
++                    } else {
++                        result[i] = chan == 6 ? -((passed & 7) == 7) :
++                                    passed & any[chan] ? ~0u : 0;
++                    }
++                    out[i] = sums;
++                    continue;
++                }
++                switch (alu) {
++                case 0x16: case 0x19: v = (int16_t)(p + q); break;
++                case 0x17: case 0x1a: v = (int16_t)(p - q); break;
++                case 0x18: case 0x1b: v = (int16_t)(p * q); break;
++                case 0x1c: case 0x1d: v = p + q; break;
++                case 0x30: v = p & q; break;
++                case 0x31: v = p | q; break;
++                case 0x32: v = p ^ q; break;
++                case 0x33: v = q > 31 ? 0 : p << q; break;
++                case 0x34: v = q > 31 ? 0 : p >> q; break;
++                case 0x35: v = rol32(p, q & 31); break;
++                case 0x37: v = (int32_t)p >> MIN(q, 31); break;
++                default: v = 0; s->unknown++; break;
++                }
++                out[i] = v;
++                result[i] = condition(in->hi, (int32_t)v < 0, v == 0) ?
++                            ~0u : 0;
++            }
++        }
++        if (to_mask) {
++            if (type == 1 || (type == 0 && alu < 0x20)) {
++                FOR(i) {
++                    result[i] &= type ? 0xffff : 0xff;
++                }
++            }
++            store(s, in, n, result, m);
++        } else {
++            put(s->p[(target + n) & 3], result, m);
++            if (extract32(in->lo, 20, 1)) {
++                store(s, in, n, out, m);
++            }
++        }
++    }
++}
++
++static void do_bits(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    bool second = extract32(in->hi, 3, 1);
++    UsseLanes t1, t2, out;
++
++    EACH(n) {
++        const uint32_t *a = fetch_slot(s, in, 1, n, t1), *b;
++
++        if (in->s[2].bank == USSE_IMM) {
++            uint32_t v = extract32(in->lo, 0, 7) |
++                         extract32(in->lo, 14, 7) << 7 |
++                         extract32(in->hi, 4, 2) << 14;
++
++            v = rol32(v, extract32(in->hi, 6, 5));
++            FOR(i) {
++                t2[i] = v;
++            }
++            b = t2;
++        } else {
++            b = fetch_slot(s, in, 2, n, t2);
++        }
++        if (extract32(in->hi, 11, 1)) {
++            FOR(i) {
++                t2[i] = ~b[i];
++            }
++            b = t2;
++        }
++        FOR(i) {
++            uint32_t x = a[i], y = b[i];
++
++            switch (in->op << 1 | second) {
++            case 0x14: out[i] = x & y; break;
++            case 0x15: out[i] = x | y; break;
++            case 0x16: out[i] = x ^ y; break;
++            case 0x18: out[i] = y > 31 ? 0 : x << y; break;
++            case 0x19: out[i] = rol32(x, y & 31); break;
++            case 0x1a: out[i] = y > 31 ? 0 : x >> y; break;
++            case 0x1b: out[i] = (int32_t)x >> MIN(y, 31); break;
++            default: out[i] = 0; s->unknown++; break;
++            }
++        }
++        store(s, in, n, out, m);
++    }
++}
++
++/* Instructions for colours: four channels where 255 is 1.0 */
++
++VECTOR
++static void split8(const uint32_t *restrict v, Colour out)
++{
++    for (int c = 0; c < 4; c++) {
++        FOR(i) {
++            out[c][i] = v[i] >> c * 8 & 0xff;
++        }
++    }
++}
++
++static void fetch_colour(UsseState *s, const UsseInsn *in, int k, int n,
++                         Colour out)
++{
++    const UsseOperand *o = &in->s[k];
++    int num = o->num + (n ? operand_offset(s, SLOT_0 + k, n) : 0);
++    const uint32_t *alpha;
++    UsseLanes tmp;
++    const uint32_t *v = fetch(s, o, num, tmp);
++
++    alpha = alpha_of(s, o, num);
++    if (!o->c10 && !alpha) {
++        split8(v, out);
++        return;
++    }
++    FOR(i) {
++        for (int c = 0; c < 3; c++) {
++            out[c][i] = sextract32(v[i], c * 10, 10);
++        }
++        /* Registers of 32 bits have an alpha of their own in the first */
++        out[3][i] = alpha ? sextract32(alpha[i], 0, 10) : out[0][i];
++    }
++}
++
++/* "mask" has a bit for each channel */
++VECTOR
++static void join8(const Colour v, uint32_t *restrict out)
++{
++    FOR(i) {
++        uint32_t r = 0;
++
++        for (int c = 0; c < 4; c++) {
++            int32_t t = v[c][i];
++
++            t = t < 0 ? 0 : t > 255 ? 255 : t;
++            r |= (uint32_t)t << c * 8;
++        }
++        out[i] = r;
++    }
++}
++
++static void store_colour(UsseState *s, const UsseInsn *in, int n,
++                         const Colour v, int mask, const uint32_t *m)
++{
++    const int32_t low = -512, high = 511;
++    uint32_t bits = 0;
++    UsseLanes out;
++    uint32_t *d;
++
++    /* Internal registers always have ten bits for each channel */
++    if (!in->d.c10 && in->d.bank != USSE_I) {
++        join8(v, out);
++        for (int c = 0; c < 4; c++) {
++            bits |= mask >> c & 1 ? 0xffu << c * 8 : 0;
++        }
++        if (bits == ~0u) {
++            store(s, in, n, out, m);
++            return;
++        }
++        d = destination(s, in, n);
++        put_bits(d, out, bits, m);
++        return;
++    }
++    d = destination(s, in, n);
++    FOR(i) {
++        out[i] = 0;
++        for (int c = 0; c < 3; c++) {
++            out[i] |= (MIN(MAX(v[c][i], low), high) & 0x3ff) << c * 10;
++        }
++    }
++    for (int c = 0; c < 3; c++) {
++        bits |= mask >> c & 1 ? 0x3ffu << c * 10 : 0;
++    }
++    put_bits(d, out, bits, m);
++    if (mask & 8) {
++        FOR(i) {
++            out[i] = MIN(MAX(v[3][i], low), high) & 0x3ff;
++        }
++        if (in->d.bank == USSE_I) {
++            put(s->i_alpha[in->d.num & 3], out, m);
++        } else if (mask == 8) {
++            put_bits(d, out, 0x3ff, m);
++        }
++    }
++}
++
++static inline int32_t times(int32_t a, int32_t b)
++{
++    int32_t v = a * b + 128;
++
++    return (v + (v >> 8)) >> 8;
++}
++
++enum { K_ZERO, K_S0, K_S1, K_S2, K_S0A, K_S1A, K_S2A, K_SAT };
++
++/* One channel of a factor */
++VECTOR
++static void factor(const Colour *restrict src, int select, bool complement,
++                   int c, int32_t *restrict out)
++{
++    const int32_t *v = NULL;
++
++    switch (select) {
++    case K_S0: case K_S1: case K_S2:
++        v = src[select - K_S0][c];
++        break;
++    case K_S0A: case K_S1A: case K_S2A:
++        v = src[select - K_S0A][3];
++        break;
++    case K_SAT:
++        FOR(i) {
++            int32_t a = src[1][3][i], b = 255 - src[2][3][i];
++
++            out[i] = a < b ? a : b;
++        }
++        v = out;
++        break;
++    }
++    if (!v) {
++        FOR(i) {
++            out[i] = complement ? 255 : 0;
++        }
++    } else {
++        FOR(i) {
++            int32_t t = v[i];
++
++            out[i] = complement ? 255 - t : t;
++        }
++    }
++}
++
++VECTOR
++static void combine(const int32_t *restrict a, const int32_t *restrict fa,
++                    const int32_t *restrict b, const int32_t *restrict fb,
++                    int op, int32_t *restrict out)
++{
++    switch (op) {
++    case 0: LOOP(times(a[i], fa[i]) + times(b[i], fb[i]));
++    case 1: LOOP(times(a[i], fa[i]) - times(b[i], fb[i]));
++    /* These do not use the factors */
++    case 2: LOOP(a[i] < b[i] ? a[i] : b[i]);
++    case 3: LOOP(a[i] > b[i] ? a[i] : b[i]);
++    }
++}
++
++/* The usual blending, for opaque and translucent textures */
++VECTOR
++static void blend_over(const uint32_t *restrict a, const uint32_t *restrict b,
++                       bool premultiplied, uint32_t *restrict out)
++{
++    FOR(i) {
++        uint32_t alpha = a[i] >> 24, inverse = 255 - alpha;
++        uint32_t fa = premultiplied ? 255 : alpha;
++        uint32_t v = 0;
++
++        for (int c = 0; c < 32; c += 8) {
++            uint32_t x = (a[i] >> c & 0xff) * fa + 128;
++            uint32_t y = (b[i] >> c & 0xff) * inverse + 128;
++            uint32_t t = ((x + (x >> 8)) >> 8) + ((y + (y >> 8)) >> 8);
++
++            v |= (t > 255 ? 255 : t) << c;
++        }
++        out[i] = v;
++    }
++}
++
++static void do_sop2(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    static const uint8_t colour[8] = {
++        K_ZERO, K_S1, K_S2, K_S1A, K_S2A, K_SAT, K_ZERO, K_ZERO
++    };
++    static const uint8_t alpha[4] = { K_ZERO, K_S1A, K_S2A, K_ZERO };
++    uint32_t hi = in->hi, lo = in->lo;
++    bool plain = !in->s[1].c10 && !in->s[2].c10 && !in->d.c10 &&
++                 !extract32(lo, 14, 7) && in->count == 1;
++
++    for (int n = 0; n < in->count; n++) {
++        Colour src[3], out;
++        UsseLanes t1, t2, result;
++        UsseLanes fa, fb;
++
++        if (plain && extract32(hi, 3, 3) == 3 && extract32(hi, 15, 1) &&
++            extract32(hi, 9, 2) == 1 && extract32(hi, 2, 1)) {
++            /* The target times (1 - alpha of the first) */
++            int c1 = extract32(hi, 6, 3) | extract32(hi, 24, 1) << 3;
++            int a1 = extract32(hi, 20, 2) | extract32(hi, 11, 1) << 2;
++            bool over = c1 == 3 && a1 == 1, premultiplied = c1 == 8 && a1 == 4;
++
++            if (over || premultiplied) {
++                blend_over(fetch_slot(s, in, 1, 0, t1),
++                           fetch_slot(s, in, 2, 0, t2), premultiplied, result);
++                store(s, in, 0, result, m);
++                return;
++            }
++        }
++        fetch_colour(s, in, 1, n, src[1]);
++        fetch_colour(s, in, 2, n, src[2]);
++        if (extract32(lo, 20, 1)) {
++            for (int c = 0; c < 3; c++) {
++                FOR(i) {
++                    src[1][c][i] = 255 - src[1][c][i];
++                }
++            }
++        }
++        if (extract32(lo, 15, 1)) {
++            FOR(i) {
++                src[1][3][i] = 255 - src[1][3][i];
++            }
++        }
++        /* For the sum of two signed colours: the second one minus a half */
++        for (int c = 0; c < 4; c++) {
++            if (c < 3 ? extract32(hi, 3, 3) == 6 && extract32(hi, 15, 1) :
++                extract32(hi, 9, 2) == 3 && extract32(hi, 2, 1)) {
++                FOR(i) {
++                    src[2][c][i] -= 128;
++                }
++            }
++        }
++        for (int c = 0; c < 4; c++) {
++            if (c < 3) {
++                factor(src, colour[extract32(hi, 6, 3)],
++                       extract32(hi, 24, 1), c, (int32_t *)fa);
++                factor(src, colour[extract32(hi, 3, 3)],
++                       extract32(hi, 15, 1), c, (int32_t *)fb);
++            } else {
++                factor(src, alpha[extract32(hi, 20, 2)],
++                       extract32(hi, 11, 1), c, (int32_t *)fa);
++                factor(src, alpha[extract32(hi, 9, 2)],
++                       extract32(hi, 2, 1), c, (int32_t *)fb);
++            }
++            combine(src[1][c], (int32_t *)fa, src[2][c], (int32_t *)fb,
++                    c < 3 ? extract32(lo, 18, 2) : extract32(lo, 16, 2),
++                    out[c]);
++        }
++        if (extract32(lo, 14, 1)) {
++            FOR(i) {
++                out[3][i] = -out[3][i];
++            }
++        }
++        store_colour(s, in, n, out, 15, m);
++    }
++}
++
++static const uint8_t sopwm_selects[8] = {
++    K_ZERO, K_SAT, K_S1, K_S1A, K_ZERO, K_ZERO, K_S2, K_S2A
++};
++static const uint8_t sop3_selects[8] = {
++    K_ZERO, K_SAT, K_S1, K_S1A, K_S0, K_S0A, K_S2, K_S2A
++};
++
++static void do_sopwm(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    uint32_t hi = in->hi;
++    int mask = extract32(hi, 12, 3) | extract32(hi, 11, 1) << 3;
++    Colour src[3], out = { 0 };
++    UsseLanes fa, fb;
++
++    fetch_colour(s, in, 1, 0, src[1]);
++    fetch_colour(s, in, 2, 0, src[2]);
++    for (int c = 0; c < 4; c++) {
++        if (mask >> c & 1) {
++            factor(src, sopwm_selects[extract32(hi, 6, 3)],
++                   extract32(hi, 24, 1), c, (int32_t *)fa);
++            factor(src, sopwm_selects[extract32(hi, 3, 3)],
++                   extract32(hi, 15, 1), c, (int32_t *)fb);
++            combine(src[1][c], (int32_t *)fa, src[2][c], (int32_t *)fb,
++                    c < 3 ? extract32(hi, 20, 2) : extract32(hi, 9, 2),
++                    out[c]);
++        }
++    }
++    store_colour(s, in, 0, out, mask, m);
++}
++
++static void do_sop3(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    static const uint8_t alpha[4] = { K_ZERO, K_S0A, K_S1A, K_S2A };
++    uint32_t hi = in->hi;
++    bool lerp = extract32(hi, 21, 1), alpha_lerp = extract32(hi, 10, 1);
++    int c1 = sop3_selects[extract32(hi, 6, 3)];
++    int c2 = sop3_selects[extract32(hi, 3, 3)];
++    bool not1 = extract32(hi, 24, 1), not2 = extract32(hi, 15, 1);
++    Colour src[3], out;
++    UsseLanes f1, f2;
++    int32_t *fa = (int32_t *)f1, *fb = (int32_t *)f2;
++
++    for (int k = 0; k < 3; k++) {
++        fetch_colour(s, in, k, 0, src[k]);
++    }
++    for (int c = 0; c < 3; c++) {
++        if (lerp && !alpha_lerp) {
++            factor(src, extract32(hi, 13, 1) ? K_S1 : K_ZERO,
++                   extract32(hi, 20, 1), c, fa);
++            factor(src, extract32(hi, 12, 1) ? K_S2 : K_ZERO,
++                   extract32(hi, 14, 1), c, fb);
++            FOR(i) {
++                int32_t t = src[0][extract32(hi, 11, 1) ? 3 : c][i];
++
++                out[c][i] = times(fa[i], 255 - t) + times(fb[i], t);
++            }
++            continue;
++        }
++        factor(src, c1, not1, c, fa);
++        factor(src, c2, not2, c, fb);
++        combine(src[1][c], fa, src[2][c], fb, extract32(hi, 20, 1), out[c]);
++        if (!lerp && alpha_lerp && extract32(hi, 11, 1)) {
++            FOR(i) {
++                out[c][i] = -out[c][i];
++            }
++        }
++    }
++    if (alpha_lerp) {
++        factor(src, extract32(hi, 13, 1) ? K_S1A : K_ZERO,
++               extract32(hi, 9, 1), 3, fa);
++        factor(src, extract32(hi, 12, 1) ? K_S2A : K_ZERO,
++               extract32(hi, 14, 1), 3, fb);
++        FOR(i) {
++            int32_t t = src[0][3][i];
++
++            out[3][i] = times(fa[i], 255 - t) + times(fb[i], t);
++        }
++    } else {
++        if (lerp) {
++            factor(src, c1, not1, 3, fa);
++        } else {
++            factor(src, alpha[extract32(hi, 12, 2)], extract32(hi, 14, 1), 3,
++                   fa);
++        }
++        factor(src, c2, not2, 3, fb);
++        combine(src[1][3], fa, src[2][3], fb, extract32(hi, 9, 1), out[3]);
++        if (!lerp && extract32(hi, 11, 1)) {
++            FOR(i) {
++                out[3][i] = -out[3][i];
++            }
++        }
++    }
++    store_colour(s, in, 0, out, 15, m);
++}
++
++/* Multiply and add, for 8-bit integers (op 19) and colours (op 25) */
++static void do_fpma(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    static const uint8_t c0[4] = { K_S0, K_S1, K_S0A, K_S1A };
++    uint32_t hi = in->hi;
++    bool colours = in->op == 25;
++    Colour src[3], out;
++    UsseLanes f0, f1, f2;
++    int32_t *a = (int32_t *)f0, *b = (int32_t *)f1, *c = (int32_t *)f2;
++
++    for (int n = 0; n < in->count; n++) {
++        for (int k = 0; k < 3; k++) {
++            fetch_colour(s, in, k, n, src[k]);
++        }
++        for (int j = 0; j < 4; j++) {
++            if (j < 3) {
++                factor(src, c0[extract32(hi, 20, 2)], extract32(hi, 10, 1), j,
++                       a);
++                factor(src, extract32(hi, 5, 1) ? K_S1A : K_S1,
++                       extract32(hi, 24, 1), j, b);
++                factor(src, extract32(hi, 4, 1) ? K_S2A : K_S2,
++                       extract32(hi, 15, 1), j, c);
++            } else {
++                factor(src, extract32(hi, 9, 1) ? K_S1A : K_S0A,
++                       extract32(hi, 6, 1), j, a);
++                factor(src, K_S1A, extract32(hi, 7, 1), j, b);
++                factor(src, K_S2A, extract32(hi, 8, 1), j, c);
++            }
++            FOR(i) {
++                int32_t p = extract32(hi, 3, 1) ? -a[i] : a[i];
++
++                out[j][i] = p + (colours ? times(b[i], c[i]) : b[i] * c[i]);
++            }
++        }
++        store_colour(s, in, n, out, 15, m);
++    }
++}
++
++static void do_dot8(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    uint32_t hi = in->hi;
++    int channels = extract32(hi, 24, 1) ? 4 : 3;
++    int shift = extract32(hi, 7, 2);
++    Colour a, b, out;
++
++    fetch_colour(s, in, 1, 0, a);
++    fetch_colour(s, in, 2, 0, b);
++    FOR(i) {
++        int32_t sum = 0;
++
++        for (int c = 0; c < channels; c++) {
++            int32_t x = a[c][i], y = b[c][i];
++
++            x = extract32(hi, 11, 1) ? 255 - x : x;
++            y = extract32(hi, 15, 1) ? 255 - y : y;
++            if (extract32(hi, 6, 1)) {          /* 0.5 stands for nothing */
++                sum += (2 * x - 255) * (2 * y - 255);
++            } else {
++                sum += 4 * x * y;
++            }
++        }
++        sum = lrintf(sum * (1 << shift) / 1020.0f);
++        for (int c = 0; c < 4; c++) {
++            out[c][i] = sum;
++        }
++    }
++    store_colour(s, in, 0, out, 15, m);
++}
++
++/* Integers, mostly for addresses */
++static void do_integer(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    uint32_t hi = in->hi;
++    UsseLanes t0, t1, t2, out;
++
++    for (int n = 0; n < in->count; n++) {
++        const uint32_t *a = fetch_slot(s, in, 0, n, t0);
++        const uint32_t *b = fetch_slot(s, in, 1, n, t1);
++        const uint32_t *c = fetch_slot(s, in, 2, n, t2);
++        bool sign = extract32(hi, in->op == 26 ? 9 : 11, 1);
++
++        FOR(i) {
++            uint32_t x = a[i], y = b[i], z = c[i];
++
++            if (in->op == 26) {
++                x = extract32(hi, 8, 1) ? -x : x;
++                z = extract32(hi, 7, 1) ? -z : z;
++                out[i] = x * y + z;
++                continue;
++            }
++            if (in->op == 21) {
++                x >>= extract32(hi, 24, 1) * 16;
++                if (in->s[1].bank != USSE_IMM) {
++                    y >>= extract32(hi, 21, 1) * 16;
++                }
++                if (extract32(hi, 6, 2) != 2) {
++                    z >>= extract32(hi, 20, 1) * 16;
++                    z = extract32(hi, 6, 2) ? (int16_t)z : z & 0xffff;
++                } else if (in->s[2].bank == USSE_IMM) {
++                    z = sextract32(z, 0, 7);
++                }
++            }
++            x = sign ? (int16_t)x : x & 0xffff;
++            y = sign ? (int16_t)y : y & 0xffff;
++            if (in->op == 20) {
++                z = extract32(hi, 21, 1) ? -z : z;
++                out[i] = (int16_t)(x * y + z);
++            } else {
++                out[i] = x * y + z;
++            }
++        }
++        store(s, in, n, out, m);
++    }
++}
++
++/* Textures and memory */
++
++static void do_sample(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    int dim = extract32(in->hi, 10, 2) + 1, mode = extract32(in->hi, 8, 2);
++    uint32_t state[4];
++    Floats coords[3], lod;
++    UsseLanes tmp, texels;
++
++    for (int k = 0; k < 4; k++) {
++        state[k] = fetch(s, &in->s[1], in->s[1].num + k, tmp)[0];
++    }
++    for (int k = 0; k < MIN(dim, 3); k++) {
++        const uint32_t *v;
++
++        if (extract32(in->hi, 3, 1)) {
++            v = fetch(s, &in->s[0], in->s[0].num + k / 2, tmp);
++            unpack(v, F_F16, (k & 1) * 2, 1, coords[k]);
++        } else if (extract32(in->hi, 4, 1)) {
++            v = fetch(s, &in->s[0], in->s[0].num, tmp);
++            unpack(v, F_C10, k, 1 / 255.0f, coords[k]);
++        } else {
++            v = fetch(s, &in->s[0], in->s[0].num + k, tmp);
++            memcpy(coords[k], v, sizeof(coords[k]));
++        }
++    }
++    if (mode == 1 || mode == 2) {
++        memcpy(lod, fetch(s, &in->s[2], in->s[2].num, tmp), sizeof(lod));
++    }
++    s->sample(s->opaque, s, dim, mode, state, (const float (*)[N])coords, lod,
++              texels);
++    put(bank(s, in->d.bank, in->d.num), texels, m);
++}
++
++static void do_memory(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    bool load = in->op == 29;
++    /* These move the address in its register along */
++    bool before = extract32(in->hi, 8, 1), after = extract32(in->hi, 9, 1);
++    int size = extract32(in->hi, 4, 2) == 1 ? 2 :
++               extract32(in->hi, 4, 2) == 2 ? 1 : 4;
++    UsseLanes t0, t1, t2, at, out;
++
++    for (int n = 0; n < in->count; n++) {
++        const uint32_t *base = fetch(s, &in->s[0], in->s[0].num, t0);
++        const uint32_t *off = fetch(s, &in->s[1], in->s[1].num, t1);
++        const uint32_t *data = fetch(s, &in->s[2], in->s[2].num + n, t2);
++
++        if (before || after) {
++            bool words = in->s[1].bank == USSE_IMM;
++            UsseLanes next;
++
++            FOR(i) {
++                next[i] = base[i] + (words ? off[i] * size : off[i]);
++                at[i] = (before ? next[i] : base[i]) + size;
++            }
++            put(bank(s, in->s[0].bank, in->s[0].num), next, m);
++        } else if (in->s[1].bank == USSE_IMM) {
++            FOR(i) {
++                at[i] = base[i] + (n + off[i] + 1) * size;
++            }
++        } else {
++            FOR(i) {
++                at[i] = base[i] + n * size + off[i];
++            }
++        }
++        FOR(i) {
++            uint32_t addr = at[i], word;
++
++            if (m && !m[i]) {
++                continue;
++            }
++            if (load) {
++                word = s->load(s->opaque, addr & ~3) >> (addr & 3) * 8;
++                out[i] = size == 4 ? word : word & (size == 2 ? 0xffff : 0xff);
++            } else if (size == 4) {
++                s->store(s->opaque, addr & ~3, data[i]);
++            }
++        }
++        if (load) {
++            put(bank(s, in->d.bank, in->d.num + n), out, m);
++        }
++    }
++}
++
++/* Decoding */
++
++static UsseOperand decode_indexed(int num, bool format, bool half)
++{
++    static const uint8_t banks[4] = { USSE_R, USSE_O, USSE_PA, USSE_SA };
++    int w = format ? 6 : 7;
++
++    return (UsseOperand) {
++        .bank = banks[extract32(num, w - 2, 2)],
++        .index = 1 + extract32(num, w - 3, 1),
++        .num = extract32(num, 0, w - 3),
++        .half = half ? 2 : 0,
++    };
++}
++
++/* Mark 16-bit or 10-bit operands of instructions that can have them */
++static void decode_format(UsseOperand *o, bool f16, bool c10)
++{
++    bool flag = o->num & 0x40;
++
++    if (!f16 && !c10) {
++        return;
++    }
++    if (o->bank > USSE_I) {
++        if (f16 && o->bank == USSE_CONST && flag) {
++            o->half = 2;
++        }
++        if (f16) {
++            o->num &= 63;
++        }
++        return;
++    }
++    if (o->bank == USSE_I) {
++        o->c10 = c10 && flag;
++        o->half = f16 && flag ? 2 : 0;
++        o->num &= 3;
++        return;
++    }
++    o->num &= 63;
++    if (o->bank == USSE_R && o->num >= 60 && (c10 || !flag)) {
++        o->bank = USSE_I;
++        o->num -= 60;
++        o->c10 = c10 && flag;
++        return;
++    }
++    if (flag && f16) {
++        o->half = 2 + (o->num & 1);
++        o->num >>= 1;
++    }
++    o->c10 = c10 && flag;
++}
++
++static UsseOperand decode_source(int bank2, int ext, int num, bool f16,
++                                 bool c10)
++{
++    static const uint8_t banks[8] = {
++        USSE_R, USSE_O, USSE_PA, USSE_SA, 0, USSE_CONST, USSE_IMM, USSE_I
++    };
++    UsseOperand o = { .bank = banks[bank2 | ext << 2], .num = num };
++
++    if (ext && !bank2) {
++        return decode_indexed(num, f16, f16 && num & 0x40);
++    }
++    if (o.bank == USSE_CONST && !f16 && num & 0x40) {
++        o.bank = USSE_SPECIAL;
++        o.num &= 63;
++        return o;
++    }
++    decode_format(&o, f16, c10);
++    return o;
++}
++
++static UsseOperand decode_first(int bank2, int num, bool f16, bool c10)
++{
++    static const uint8_t banks[4] = { USSE_R, USSE_PA, USSE_O, USSE_SA };
++    UsseOperand o = { .bank = banks[bank2], .num = num };
++
++    decode_format(&o, f16, c10);
++    return o;
++}
++
++static UsseOperand decode_dest(uint32_t lo, uint32_t hi, bool ext, bool f16,
++                               bool c10)
++{
++    static const uint8_t banks[8] = {
++        USSE_R, USSE_O, USSE_PA, 0, USSE_SA, USSE_SPECIAL, USSE_IDX, USSE_I
++    };
++    int k = extract32(hi, 0, 2) | (ext ? extract32(hi, 19, 1) << 2 : 0);
++    int num = extract32(lo, 21, 7);
++    UsseOperand o = { .bank = banks[k], .num = num };
++
++    if (k == 3) {
++        return decode_indexed(num, f16, false);
++    }
++    decode_format(&o, f16, c10);
++    return o;
++}
++
++static void decode(UsseInsn *in, uint32_t lo, uint32_t hi, bool colours,
++                   bool efo_f16)
++{
++    int op = hi >> 27;
++    bool f16 = false, c10 = false, ext0 = false;
++
++    memset(in, 0, sizeof(*in));
++    in->lo = lo;
++    in->hi = hi;
++    in->op = op;
++    in->pred = extract32(hi, 24, 3);
++    in->count = 1;
++    in->repeat = true;
++    in->end = extract32(hi, 18, 1);
++
++    if (op <= 6 || (op >= 8 && op <= 14) || op == 9 || op == 15) {
++        in->repeat = extract32(hi, 21, 1) && op != 9 && op != 15;
++        in->mask = extract32(hi, 12, 4);
++        in->count = in->repeat ? in->mask + 1 :
++                    in->mask ? 32 - clz32(in->mask) : 0;
++    }
++    switch (op) {
++    case 0: case 2: case 3: case 4:
++        f16 = extract32(hi, 22, 1);
++        /* fall through */
++    case 6:
++        /* The SGX545 has no negation for the first source */
++        in->abs = extract32(hi, 8, 1) | extract32(hi, 6, 1) << 1 |
++                  extract32(hi, 4, 1) << 2;
++        in->neg = extract32(hi, 7, 1) | extract32(hi, 5, 1) << 1 |
++                  extract32(hi, 3, 1) << 2;
++        if (op == 6) {
++            in->end = false;
++        }
++        break;
++    case 1:
++        in->abs = extract32(hi, 6, 1) << 1;
++        in->neg = extract32(hi, 5, 1) << 1;
++        break;
++    case 5: case 8: case 10: case 11: case 12: case 13: case 14:
++        break;
++    case 7:
++        in->count = extract32(hi, 12, 2) + 1;
++        in->pred = (const uint8_t[]) { 0, 1, 2, 5 }[extract32(hi, 24, 2)];
++        in->end = false;
++        f16 = efo_f16;
++        in->d = decode_dest(lo, hi, false, f16, false);
++        in->s[0] = decode_first(extract32(hi, 2, 1) |
++                                extract32(hi, 6, 1) << 1,
++                                extract32(lo, 14, 7), f16, false);
++        in->s[1] = decode_source(extract32(lo, 30, 2), 0,
++                                 extract32(lo, 7, 7), f16, false);
++        in->s[2] = decode_source(extract32(lo, 28, 2), extract32(hi, 7, 1),
++                                 extract32(lo, 0, 7), f16, false);
++        return;
++    case 9: case 15: {
++        int alu = extract32(lo, 14, 6);
++        bool format = extract32(hi, 18, 1);
++
++        f16 = format && alu < 0x10;
++        c10 = format && alu >= 0x10;
++        in->end = false;
++        break;
++    }
++    case 16: case 17: case 18: case 19: case 24: case 25:
++        c10 = colours;
++        /* fall through */
++    case 20: case 21: case 22: case 23: case 26:
++        in->pred = (const uint8_t[]) { 0, 1, 2, 5 }[extract32(hi, 25, 2)];
++        in->count = op == 17 || op == 18 ? 1 : extract32(hi, 12, 3) + 1;
++        ext0 = op == 26 && extract32(hi, 15, 1);
++        break;
++    case 28:
++        in->end = false;
++        in->d = (UsseOperand) {
++            .bank = extract32(hi, 7, 1) ? USSE_PA : USSE_R,
++            .num = extract32(lo, 21, 7)
++        };
++        in->s[0] = decode_first(extract32(hi, 2, 1) |
++                                extract32(hi, 18, 1) << 1,
++                                extract32(lo, 14, 7), false, false);
++        in->s[1] = decode_source(extract32(lo, 30, 2), extract32(hi, 17, 1),
++                                 extract32(lo, 7, 7), false, false);
++        in->s[2] = decode_source(extract32(lo, 28, 2), extract32(hi, 16, 1),
++                                 extract32(lo, 0, 7), false, false);
++        return;
++    case 29: case 30:
++        in->count = extract32(hi, 12, 4) + 1;
++        in->end = false;
++        in->d = (UsseOperand) {
++            .bank = extract32(hi, 7, 1) ? USSE_PA : USSE_R,
++            .num = extract32(lo, 21, 7)
++        };
++        in->s[0] = decode_first(extract32(hi, 2, 1) |
++                                extract32(hi, 18, 1) << 1,
++                                extract32(lo, 14, 7), false, false);
++        in->s[1] = decode_source(extract32(lo, 30, 2), extract32(hi, 17, 1),
++                                 extract32(lo, 7, 7), false, false);
++        in->s[2] = decode_source(extract32(lo, 28, 2), extract32(hi, 16, 1),
++                                 extract32(lo, 0, 7), false, false);
++        return;
++    case 31:
++        in->pred = extract32(hi, 20, 3) == 0 && extract32(hi, 6, 3) < 5 ?
++                   in->pred : 0;
++        if (extract32(hi, 20, 2) == 2 && extract32(hi, 24, 3) == 4) {
++            in->pred = extract32(hi, 9, 3);             /* limm */
++        } else if (extract32(hi, 20, 2) == 3 && extract32(hi, 24, 3) < 4) {
++            in->pred = (const uint8_t[]) { 0, 1, 2, 5 }[extract32(hi, 9, 2)];
++        }
++        ext0 = extract32(hi, 19, 1);
++        switch (extract32(hi, 20, 3)) {
++        case 0:
++            in->end &= extract32(hi, 6, 3) == 5;
++            break;
++        case 2: case 6:
++            in->end &= extract32(hi, 24, 3) == 3 || extract32(hi, 24, 3) == 4;
++            break;
++        case 3: case 7:
++            break;
++        default:
++            in->end = false;
++        }
++        break;
++    default:
++        break;
++    }
++    in->d = decode_dest(lo, hi, op == 2 ? !extract32(hi, 9, 2) :
++                        op != 31 || extract32(hi, 20, 2) != 3, false, c10);
++    in->s[0] = decode_first(extract32(hi, 2, 1) | ext0 << 1,
++                            extract32(lo, 14, 7), f16, c10);
++    in->s[1] = decode_source(extract32(lo, 30, 2), extract32(hi, 17, 1),
++                             extract32(lo, 7, 7), f16, c10);
++    in->s[2] = decode_source(extract32(lo, 28, 2), extract32(hi, 16, 1),
++                             extract32(lo, 0, 7), f16, c10);
++}
++
++/*
++ * Passes on a colour if its alpha is as a word from the driver demands. Other
++ * pixels are invisible.
++ */
++static void alpha_test(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    UsseLanes t0, t2, colour, passed;
++    uint32_t word = fetch(s, &in->s[2], in->s[2].num, t2)[0];
++    uint32_t function = extract32(word, 13, 3), reference = word >> 24;
++
++    memcpy(colour, fetch(s, &in->s[0], in->s[0].num, t0), sizeof(colour));
++    FOR(i) {
++        uint32_t alpha = colour[i] >> 24;
++        bool pass = (alpha < reference && function & 1) ||
++                    (alpha == reference && function & 2) ||
++                    (alpha > reference && function & 4);
++
++        passed[i] = pass ? ~0u : 0;
++        s->live[i] &= passed[i] | (m ? ~m[i] : 0);
++    }
++    if (extract32(in->hi, 6, 1)) {
++        put(s->p[extract32(in->hi, 7, 2)], passed, m);
++    }
++    store(s, in, 0, colour, m);
++}
++
++/* The rest: addressing, constants, output and what decides on visibility */
++static void do_special(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    uint32_t lo = in->lo, hi = in->hi;
++    int group = extract32(hi, 20, 3), op = extract32(hi, 24, 3);
++    UsseLanes tmp;
++
++    if (group == 1) {
++        int values[4] = {
++            extract32(hi, 4, 12), extract32(lo, 24, 8) |
++            extract32(hi, 0, 4) << 8, extract32(lo, 12, 12),
++            extract32(lo, 0, 12)
++        };
++
++        switch (op) {
++        case 2:
++            for (int k = 0; k < 4; k++) {
++                uint8_t v = lo >> (24 - k * 8);
++
++                s->swizzled[k] = hi >> (3 - k) & 1;
++                s->step[k] = v;
++                for (int j = 0; j < 4; j++) {
++                    s->swizzle[k][j] = v >> j * 2 & 3;
++                }
++            }
++            break;
++        case 3: case 4:
++            for (int k = 0; k < 4; k++) {
++                s->offset[k] = op == 3 ? values[k] : s->offset[k] +
++                               sextract32(values[k], 0, 12);
++            }
++            break;
++        case 5:
++            break;                      /* see usse_decode() */
++        default:
++            s->unknown++;
++        }
++        return;
++    }
++    if (group == 2 || group == 6) {
++        switch (op) {
++        case 3:
++            if (s->emits < 4) {
++                uint32_t *e = s->emit[s->emits++];
++
++                for (int k = 0; k < 3; k++) {
++                    e[k] = fetch(s, &in->s[k], in->s[k].num, tmp)[0];
++                }
++                e[3] = extract32(lo, 22, 6) | extract32(hi, 3, 6) << 6 |
++                       extract32(hi, 22, 2) << 12;
++            }
++            break;
++        case 4: {
++            uint32_t v = extract32(lo, 0, 21) | extract32(hi, 4, 5) << 21 |
++                         extract32(hi, 12, 6) << 26;
++
++            FOR(i) {
++                tmp[i] = v;
++            }
++            store(s, in, 0, tmp, m);
++            break;
++        }
++        case 0: case 1: case 2: case 7:
++            break;                      /* only waits */
++        default:
++            s->unknown++;
++        }
++        return;
++    }
++    if (group == 3 || group == 7) {
++        switch (op) {
++        case 0:
++            break;                      /* hands over the depth plane */
++        case 1: case 3:
++            /* Pixels without the predicate are invisible */
++            if (m) {
++                FOR(i) {
++                    s->live[i] &= m[i] | (s->active ? ~s->active[i] : 0);
++                }
++            }
++            if (op == 1) {
++                alpha_test(s, in, m);
++            } else {
++                memcpy(s->depth, fetch(s, &in->s[0], in->s[0].num, tmp),
++                       sizeof(s->depth));
++                s->wrote_depth = true;
++            }
++            break;
++        default:
++            s->unknown++;
++        }
++        return;
++    }
++    s->unknown++;
++}
++
++static void execute(UsseState *s, const UsseInsn *in, const uint32_t *m)
++{
++    switch (in->op) {
++    case 0: case 3:
++        do_float(s, in, m);
++        break;
++    case 1:
++        do_scalar(s, in, m);
++        break;
++    case 2:
++        do_dot(s, in, m);
++        break;
++    case 4:
++        do_derivative(s, in, m);
++        break;
++    case 5:
++        do_mov(s, in, m);
++        break;
++    case 6:
++        do_fmad16(s, in, m);
++        break;
++    case 7:
++        do_efo(s, in, m);
++        break;
++    case 8:
++        do_pack(s, in, m);
++        break;
++    case 9: case 15:
++        do_test(s, in, m);
++        break;
++    case 10: case 11: case 12: case 13:
++        do_bits(s, in, m);
++        break;
++    case 16:
++        do_sop2(s, in, m);
++        break;
++    case 17:
++        do_sop3(s, in, m);
++        break;
++    case 18:
++        do_sopwm(s, in, m);
++        break;
++    case 19: case 25:
++        do_fpma(s, in, m);
++        break;
++    case 20: case 21: case 26:
++        do_integer(s, in, m);
++        break;
++    case 24:
++        do_dot8(s, in, m);
++        break;
++    case 28:
++        do_sample(s, in, m);
++        break;
++    case 29: case 30:
++        do_memory(s, in, m);
++        break;
++    case 31:
++        do_special(s, in, m);
++        break;
++    default:
++        s->unknown++;
++    }
++}
++
++void usse_init(UsseState *s)
++{
++    memset(s, 0, sizeof(*s));
++    usse_start(s);
++}
++
++void usse_start(UsseState *s)
++{
++    for (int k = 0; k < 4; k++) {
++        s->step[k] = 1;
++        s->swizzled[k] = false;
++        s->offset[k] = 0;
++    }
++    s->active = NULL;
++    s->emits = 0;
++    s->wrote_depth = false;
++    s->unknown = 0;
++    memset(s->live, 0xff, sizeof(s->live));
++}
++
++#define MAX_INSNS 4096
++
++void usse_decode(UsseProgram *p, uint32_t base, uint32_t entry,
++                 uint32_t phase2,
++                 const uint32_t *(*fetch)(void *opaque, uint32_t addr),
++                 void *opaque)
++{
++    bool colours = true, efo_f16 = false;
++    int size = 32, needed;
++
++    p->base = base;
++    p->entry = entry;
++    p->phase2 = phase2 > entry ? (phase2 - entry) / 8 : 0;
++    p->insns = g_new(UsseInsn, size);
++    needed = p->phase2;                 /* at least up to here */
++    for (p->count = 0; p->count < MAX_INSNS; ) {
++        const uint32_t *w = fetch(opaque, entry + p->count * 8);
++        int at = p->count++;
++
++        if (p->count > size) {
++            size *= 2;
++            p->insns = g_renew(UsseInsn, p->insns, size);
++        }
++        decode(&p->insns[at], w[0], w[1], colours, efo_f16);
++        if (w[1] >> 20 == 0xfd1) {                      /* setfc */
++            efo_f16 = w[0] & 1;
++            colours = w[0] >> 8 & 1;
++        } else if (w[1] >> 27 == 31 && !extract32(w[1], 20, 3) &&
++                   extract32(w[1], 6, 3) == 1) {        /* br */
++            needed = MAX(needed, at + sextract32(w[0], 0, 12));
++        }
++        if (p->insns[at].end && at >= needed) {
++            break;
++        }
++    }
++}
++
++#define FINISHED INT32_MAX
++
++void usse_run(UsseState *s, const UsseProgram *p)
++{
++    int32_t where[N], link[N];
++    UsseLanes active, mask;
++    bool together = true;       /* all lanes at the same instruction */
++    int pc = 0;
++
++    s->active = NULL;
++    for (int steps = 0; steps < 200000; steps++) {
++        const uint32_t *m = NULL;
++        int next = pc + 1;
++        const UsseInsn *in;
++
++        if (pc < 0 || pc >= p->count) {
++            s->unknown++;
++            return;
++        }
++        in = &p->insns[pc];
++        if (in->pred) {
++            static const int8_t which[8] = { 0, 1, 2, 3, 4, -1, -2, 1 };
++            int k = which[in->pred];
++            const uint32_t *v = s->p[ABS(k) - 1];
++            uint32_t invert = k < 0 ? ~0u : 0;
++
++            FOR(i) {
++                mask[i] = v[i] ^ invert;
++            }
++            if (!together) {
++                FOR(i) {
++                    mask[i] &= active[i];
++                }
++            }
++            m = mask;
++        } else if (!together) {
++            m = active;
++        }
++
++        if (in->op == 31 && extract32(in->hi, 20, 3) == 0) {
++            int kind = extract32(in->hi, 6, 3), taken = 0, all = 0, target;
++
++            if (kind > 2) {             /* nop, or not used by shaders */
++                s->unknown += kind != 5;
++                goto done;
++            }
++            target = kind == 1 ? pc + sextract32(in->lo, 0, 12) :
++                     kind == 0 ? ((int)(p->base + extract32(in->lo, 0, 12) * 8)
++                                  - (int)p->entry) / 8 : 0;
++            FOR(i) {
++                bool here = together || active[i];
++
++                all += here;
++                taken += here && (!m || m[i]);
++            }
++            if (!taken) {
++                goto done;
++            }
++            FOR(i) {
++                bool here = together || active[i];
++
++                if (!here) {
++                    continue;
++                }
++                if (!m || m[i]) {
++                    where[i] = kind == 2 ? link[i] : target;
++                    if (extract32(in->hi, 9, 1) && kind != 2) {
++                        link[i] = next;
++                    }
++                } else {
++                    where[i] = next;
++                }
++            }
++            if (together && taken == all && kind != 2) {
++                pc = target;
++                continue;
++            }
++            together = false;
++            goto choose;
++        }
++        execute(s, in, m);
++done:
++        if (in->end) {
++            next = pc < p->phase2 ? p->phase2 : FINISHED;
++        }
++        if (together) {
++            if (next == FINISHED) {
++                return;
++            }
++            pc = next;
++            continue;
++        }
++        FOR(i) {
++            if (active[i]) {
++                where[i] = next;
++            }
++        }
++choose:
++        /* Go on with those that are furthest behind */
++        pc = FINISHED;
++        FOR(i) {
++            pc = MIN(pc, where[i]);
++        }
++        if (pc == FINISHED) {
++            return;
++        }
++        together = true;
++        FOR(i) {
++            active[i] = where[i] == pc ? ~0u : 0;
++            together &= active[i] != 0;
++        }
++        s->active = together ? NULL : active;
++    }
++    s->unknown++;
++}
+diff --git a/hw/arm/sgx530_usse.h b/hw/arm/sgx530_usse.h
+new file mode 100644
+index 0000000..af93358
+--- /dev/null
++++ b/hw/arm/sgx530_usse.h
+@@ -0,0 +1,96 @@
++/*
++ * The PowerVR SGX530's shader processor (USSE): programs run for a group of
++ * vertices or pixels at a time
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_SGX530_USSE_H
++#define HW_ARM_SGX530_USSE_H
++
++#define USSE_LANES      64      /* 8x8 pixels, in rows */
++
++typedef uint32_t UsseLanes[USSE_LANES];
++
++typedef struct UsseOperand {
++    uint8_t bank;               /* USSE_x */
++    uint8_t num;
++    uint8_t half;               /* 16-bit operands: 2 + which half, or 0 */
++    uint8_t c10;
++    uint8_t index;              /* 1 + index register, or 0 */
++} UsseOperand;
++
++enum {
++    USSE_R, USSE_O, USSE_PA, USSE_SA, USSE_I, USSE_CONST, USSE_SPECIAL,
++    USSE_IMM, USSE_IDX,
++};
++
++typedef struct UsseInsn {
++    uint32_t lo, hi;
++    uint8_t op;
++    uint8_t pred;               /* 0, 1 + p, 5 + (not p), 7 per instance */
++    uint8_t count;              /* repeats, or the last one in "mask" */
++    uint8_t mask;
++    bool repeat;                /* a count, not a mask */
++    bool end;
++    UsseOperand d, s[3];
++    uint8_t neg, abs;           /* a bit for each source */
++} UsseInsn;
++
++typedef struct UsseProgram {
++    uint32_t base;              /* where absolute branches count from */
++    uint32_t entry;
++    int phase2;                 /* instruction, or 0 */
++    int count;
++    UsseInsn *insns;            /* from g_malloc */
++} UsseProgram;
++
++typedef struct UsseState {
++    UsseLanes r[128], pa[128], o[128];
++    UsseLanes i[4];
++    UsseLanes i_alpha[4];       /* the fourth channel, when these hold C10 */
++    UsseLanes idx[2];
++    UsseLanes p[4];             /* 0 or ~0 */
++    UsseLanes facing;           /* 1: clockwise in memory */
++    UsseLanes live;             /* not discarded */
++    UsseLanes depth;            /* of depthf */
++    bool wrote_depth;
++    uint32_t sa[128];
++
++    /* Addressing state for repeats: step or swizzle, and offset */
++    int8_t step[4];
++    bool swizzled[4];
++    uint8_t swizzle[4][4];
++    int16_t offset[4];
++    bool c10, efo_f16;
++
++    /* What "emit" passed on */
++    unsigned emits;
++    uint32_t emit[4][4];
++
++    /* Callbacks for memory and textures */
++    void *opaque;
++    void (*sample)(void *opaque, struct UsseState *s, int dim, int lod_mode,
++                   const uint32_t *state, const float (*coords)[USSE_LANES],
++                   const float *lod, uint32_t *texels);
++    uint32_t (*load)(void *opaque, uint32_t addr);
++    void (*store)(void *opaque, uint32_t addr, uint32_t value);
++    const uint32_t *active;     /* lanes at this instruction, NULL: all */
++    unsigned unknown;           /* instructions that were not understood */
++} UsseState;
++
++void usse_init(UsseState *s);
++/* Forget the addressing state of the previous program */
++void usse_start(UsseState *s);
++/* "fetch" returns the two words at an address */
++void usse_decode(UsseProgram *p, uint32_t base, uint32_t entry,
++                 uint32_t phase2,
++                 const uint32_t *(*fetch)(void *opaque, uint32_t addr),
++                 void *opaque);
++void usse_run(UsseState *s, const UsseProgram *p);
++
++/* Conversions */
++float usse_from_half(uint32_t half);
++uint32_t usse_to_half(float value);     /* towards zero */
++
++#endif
+diff --git a/hw/arm/trace-events b/hw/arm/trace-events
+index 8735435..ba5bb79 100644
+--- a/hw/arm/trace-events
++++ b/hw/arm/trace-events
+@@ -101,3 +101,8 @@ bcm2838_gic_set_irq(int irq, int level) "gic irq:%d lvl:%d"
+ n900_gles_call(uint32_t ctx, const char *name, const char *args, uint32_t ret, const char *note) "[%u] %s(%s) = 0x%x%s"
+ n900_gles_frame(uint32_t ctx) "[%u] end of frame"
+ n900_gles_shader(uint32_t shader, int line, const char *source) "shader %u:%d: %s"
++
++# sgx530.c
++sgx530_transfer(uint32_t ctx, uint32_t cmd) "context 0x%08x command 0x%08x"
++sgx530_raster(uint32_t ctx, uint32_t cmd, uint32_t flags, uint32_t target) "context 0x%08x command 0x%08x flags 0x%x target 0x%08x"
++sgx530_counts(uint32_t draws, uint32_t vertices, uint32_t primitives, uint64_t pixels, uint32_t unknown) "so far %u draws, %u vertices, %u primitives, %" PRIu64 " pixels, %u unknown instructions or formats"
+diff --git a/include/hw/arm/omap3.h b/include/hw/arm/omap3.h
+index b7a884e..ccf49ee 100644
+--- a/include/hw/arm/omap3.h
++++ b/include/hw/arm/omap3.h
+@@ -28,6 +28,7 @@
+ #define TYPE_OMAP3_DSS      "omap3-dss"
+ #define TYPE_OMAP3_PRCM     "omap3-prcm"
+ #define TYPE_OMAP3_REGBANK  "omap3-regbank"
++#define TYPE_SGX530        "sgx530"
+ #define TYPE_OMAP3_SOC      "omap3430"
+ 
+ #define OMAP3_NUM_IRQS      96
+@@ -76,6 +77,7 @@ struct Omap3State {
+     DeviceState *sdma;
+     DeviceState *gpmc;
+     DeviceState *dss;
++    DeviceState *sgx;
+     DeviceState *mcspi[OMAP3_NUM_MCSPIS];
+     DeviceState *mmc[OMAP3_NUM_MMCS];
+     DeviceState *mcbsp[OMAP3_NUM_MCBSPS];

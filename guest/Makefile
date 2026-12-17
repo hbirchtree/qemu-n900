@@ -101,7 +101,8 @@ LIBS := libpvr2d.so libIMGegl.so libEGL.so libGLESv2.so \
         libGLES_CM.so libicd_network_ethernet.so libn900-devices.so
 
 # Always made anew: sources.list is optional and may come or go
-initramfs.cpio: init true nomodem keyboard-layout https-ca-job ../https/ca.pem gconf-tree.xml gconf-path \
+initramfs.cpio: init true nomodem keyboard-layout https-ca-job ../https/ca.pem gconf-tree.xml \
+                 gconf-tree-wifi.xml gconf-path \
                  dnsmasq.conf $(LIBS) mkinitramfs.py FORCE
 	$(PYTHON) mkinitramfs.py $@
 

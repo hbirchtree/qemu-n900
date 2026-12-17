@@ -93,11 +93,13 @@ def main():
 
     s = take(settings or {}, {
         "memory": 256, "cpu_speed": "full", "images": {}, "kernel": {},
-        "share": {}, "root_shell": False, "ssh": {}, "qemu_options": []})
+        "real_drivers": {}, "share": {}, "root_shell": False, "ssh": {}, "qemu_options": []})
     images = take(s["images"], {"flash": "", "emmc": "", "changes": ""},
                   "images.")
     kernel = take(s["kernel"], {"image": "", "initrd": "", "options": []},
                   "kernel.")
+    real = take(s["real_drivers"], {"gpu": False, "wifi": False},
+                "real_drivers.")
     share = take(s["share"], {"directory": "", "read_only": False}, "share.")
     ssh = take(s["ssh"], {"port": "", "keys": []}, "ssh.")
 
@@ -131,6 +133,8 @@ def main():
         "kernel": kernel["image"],
         "initrd": kernel["initrd"],
         "kernel_options": kernel_options(kernel["options"]),
+        "real_gpu": flag(real["gpu"], "real_drivers.gpu"),
+        "real_wifi": flag(real["wifi"], "real_drivers.wifi"),
         "share": directory,
         "share_read_only": flag(share["read_only"], "share.read_only"),
         "root_shell": flag(s["root_shell"], "root_shell"),

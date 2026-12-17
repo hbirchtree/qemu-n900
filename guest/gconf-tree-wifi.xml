@@ -1,0 +1,27 @@
+<?xml version="1.0"?>
+<!-- Default settings for the wireless network of the emulated chip -->
+<gconf>
+  <dir name="system">
+    <dir name="osso">
+      <dir name="connectivity">
+        <dir name="IAP">
+          <dir name="QEMU">
+            <entry name="type" mtime="1" type="string"><stringvalue>WLAN_INFRA</stringvalue></entry>
+            <entry name="name" mtime="1" type="string"><stringvalue>QEMU</stringvalue></entry>
+            <entry name="wlan_ssid" mtime="1" type="list" ltype="int"><li type="int" value="81"/><li type="int" value="69"/><li type="int" value="77"/><li type="int" value="85"/></entry>
+            <entry name="wlan_security" mtime="1" type="string"><stringvalue>NONE</stringvalue></entry>
+            <entry name="wlan_hidden" mtime="1" type="bool" value="false"/>
+            <entry name="ipv4_type" mtime="1" type="string"><stringvalue>AUTO</stringvalue></entry>
+            <!-- For HTTPS only, see https/https_proxy.py -->
+            <entry name="proxytype" mtime="1" type="string"><stringvalue>MANUAL</stringvalue></entry>
+            <entry name="proxy_https" mtime="1" type="string"><stringvalue>10.0.2.100</stringvalue></entry>
+            <entry name="proxy_https_port" mtime="1" type="int" value="8080"/>
+          </dir>
+        </dir>
+        <dir name="network_type">
+          <entry name="auto_connect" mtime="1" type="list" ltype="string"><li type="string"><stringvalue>WLAN_INFRA</stringvalue></li></entry>
+        </dir>
+      </dir>
+    </dir>
+  </dir>
+</gconf>

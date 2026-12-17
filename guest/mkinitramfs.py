@@ -4,7 +4,8 @@ import os
 import sys
 from xml.sax.saxutils import escape
 
-# file here: path it covers in Maemo's root filesystem
+# file here: path it covers in Maemo's root filesystem, with a sign in front
+# for special cases, see apply_overlay in init.c
 OVERLAY = {
     "libpvr2d.so": "/usr/lib/libpvr2d.so",
     "libIMGegl.so": "/usr/lib/libIMGegl.so",
@@ -19,6 +20,7 @@ OVERLAY = {
     # Ethernet as a network for Maemo's connectivity daemon
     "libicd_network_ethernet.so": "+/usr/lib/icd2/libicd_network_ethernet.so",
     "gconf-tree.xml": "+/srv/%gconf-tree.xml",
+    "gconf-tree-wifi.xml": "+/srv/%gconf-tree.xml",
     # Answers for a few devices in every program, see preload_list in init.c
     "libn900-devices.so": "+/srv/libn900-devices.so",
     # Today's HTTPS sites, see https/https_proxy.py
@@ -27,6 +29,20 @@ OVERLAY = {
     "dnsmasq.conf": "/etc/dnsmasq.conf",
     # In place of the job for the video DSP
     "https-ca-job": "/etc/event.d/dsp",
+}
+
+# Files that depend on which of Maemo's own drivers are in use: G and W are for
+# the GPU and Wi-Fi, small letters for our replacements
+CONDITIONS = {
+    "libpvr2d.so": "g",
+    "libIMGegl.so": "g",
+    "libEGL.so": "g",
+    "libGLESv2.so": "g",
+    "libGLES_CM.so": "g",
+    "/usr/sbin/pvrsrvinit": "g",
+    "libicd_network_ethernet.so": "w",
+    "gconf-tree.xml": "w",
+    "gconf-tree-wifi.xml": "W",
 }
 
 # Programs replaced by one that just succeeds
@@ -133,7 +149,7 @@ def main():
             name = os.path.basename(path)
             with open(os.path.join(here, path), "rb") as f:
                 cpio.add(f"overlay/{name}", 0o100755, f.read())
-            listing += f"/overlay/{name} {dest}\n"
+            listing += f"{CONDITIONS.get(path, '')}/overlay/{name} {dest}\n"
         cpio.add("overlay/ld.so.preload", 0o100644,
                  b"/srv/libn900-devices.so\n")
         listing += "/overlay/ld.so.preload +/srv/ld.so.preload\n"
@@ -146,7 +162,7 @@ def main():
         with open(os.path.join(here, "true"), "rb") as f:
             cpio.add("overlay/true", 0o100755, f.read())
         for dest in SKIP:
-            listing += f"/overlay/true {dest}\n"
+            listing += f"{CONDITIONS.get(dest, '')}/overlay/true {dest}\n"
         if os.path.isdir(os.path.join(here, "opt")):
             cpio.add("opt.list", 0o100644, opt_files(cpio, here).encode())
         cpio.add("overlay.list", 0o100644, listing.encode())

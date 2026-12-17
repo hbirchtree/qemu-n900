@@ -226,19 +226,37 @@ the other. Otherwise, programs see a test picture.
 
 | Directory | Contents |
 |---|---|
-| `patches/qemu/` | OMAP3430 and N900 models, and three general fixes |
+| `patches/qemu/` | OMAP3430 and N900 models with GPU and Wi-Fi chip, and a few general fixes |
 | `guest/` | Overlay for Maemo: OpenGL ES, camera, video, keyboard, Ethernet, "no SIM card" |
 | `https/` | Proxy that lets Maemo's browser open today's HTTPS sites |
 | `share/` | Server for the shared directory |
 | `webrtc/` | Access from a web browser |
 | `tools/` | Firmware unpacker, makers of disk images, C++ examples |
 
-**Graphics.** The SGX530 GPU is not emulated. Maemo's EGL and OpenGL ES
+**Graphics.** By default, the SGX530 GPU is not used. Maemo's EGL and OpenGL ES
 libraries are replaced by ones that pass each call to the host's OpenGL ES
 driver. That renders off-screen and needs no display server. Both ends are
 generated from `guest/gles_api.py`. For Android, the same code makes one library
 with EGL and both versions of OpenGL ES; `setprop debug.egl.hw 0`, then `stop`
 and `start` in a root shell switch to Android's software renderer.
+
+**Nokia's own drivers.** Without any replacements for graphics or the network,
+start with `REAL_GPU=1` and `REAL_WIFI=1`, or use `real_drivers` in the settings:
+
+- GPU: Nokia's kernel driver, shader compiler and OpenGL ES libraries run as they
+  are, on an emulated SGX530 that draws on this computer's processor. The chip's
+  firmware is loaded but not run: QEMU reads its command queues instead. Bounce
+  Evolution runs at 30 to 60 pictures per second on a fast desktop computer.
+  Depth and stencil values are lost between renders of the same picture, which
+  happens when a program reads pixels back halfway. Maemo only. Test scenes mostly
+  look the same as with the replacement libraries, but neither is a reference for
+  the real chip's exact pixels or timing.
+- Wi-Fi: Nokia's `wl12xx` driver and network daemons use an emulated WL1251, which
+  sees one open network, "QEMU". Encrypted and ad hoc networks are not emulated.
+
+The GPU would not have been possible without the documentation in
+[powervr_sgx](https://github.com/The1TrueJoe/powervr_sgx) by Joseph Telaak (MIT
+license), which is about the closely related SGX545. No code is from there.
 
 **Camera.** The image processor is not emulated either. A small library
 (`guest/devices.c`, `guest/camera.c`), loaded into every program, answers for
@@ -263,8 +281,8 @@ driver for the same Ethernet chip that Maemo uses, and `guest/wpa_supplicant.c`
 take the places of the Wi-Fi driver and `wpa_supplicant` and report a wireless
 network.
 
-**Not emulated:** modem (reported as "no SIM card"), Wi-Fi, Bluetooth and
-recording video.
+**Not emulated:** modem (reported as "no SIM card"), Bluetooth and recording
+video.
 
 ## Changing QEMU
 
