@@ -136,7 +136,7 @@ if [ -n "$share$ssh" ]; then
 fi
 
 if [ -n "$config_initrd" ]; then
-    command_line=
+    command_line=${REAL_WIFI:+ N900_REAL_WIFI=1}    # for NITDroid
 else
     command_line=" ubi.mtd=rootfs${N900_SHELL:+ N900_SHELL=1}$share_option$ssh_option"
     command_line="$command_line${REAL_GPU:+ N900_REAL_GPU=1}${REAL_WIFI:+ N900_REAL_WIFI=1}"

@@ -32,7 +32,8 @@ kernel:
   options: []           # for example [ignore_loglevel, printk.time=1]
 
 # Use Nokia's own drivers and libraries with an emulated chip, instead of our
-# replacements. Maemo only, and takes effect at the next start.
+# replacements. Takes effect at the next start. NITDroid can use wifi, but not
+# gpu.
 #   gpu    OpenGL ES is drawn by this computer's processor, not its GPU
 #   wifi   a Wi-Fi chip that sees one open network, "QEMU", instead of Ethernet
 real_drivers:

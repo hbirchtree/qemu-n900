@@ -1,0 +1,235 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Thu, 17 Dec 2026 14:47:43 +0100
+Subject: [PATCH] hw/ssi/omap3_mcspi: Add the FIFO and the word count
+
+Current Linux versions use both for DMA transfers, and waited for them in
+vain with the wireless LAN controller. Received words of a burst need a
+place until DMA takes them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/ssi/omap3_mcspi.c | 96 +++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 78 insertions(+), 18 deletions(-)
+
+diff --git a/hw/ssi/omap3_mcspi.c b/hw/ssi/omap3_mcspi.c
+index 2f97aba..3e30260 100644
+--- a/hw/ssi/omap3_mcspi.c
++++ b/hw/ssi/omap3_mcspi.c
+@@ -23,19 +23,29 @@ OBJECT_DECLARE_SIMPLE_TYPE(Omap3McspiState, OMAP3_MCSPI)
+ #define CHCONF_DMAW         (1 << 14)
+ #define CHCONF_DMAR         (1 << 15)
+ #define CHCONF_FORCE        (1 << 20)
++#define CHCONF_FFER         (1 << 28)
+ #define CHCONF_TRM_RX_ONLY  1
+ #define CHCONF_TRM_TX_ONLY  2
+ 
+ #define CHSTAT_RXS          (1 << 0)
+ #define CHSTAT_TXS          (1 << 1)
+ #define CHSTAT_EOT          (1 << 2)
++#define CHSTAT_TXFFE        (1 << 3)
++#define CHSTAT_RXFFE        (1 << 5)
++#define CHSTAT_RXFFF        (1 << 6)
++
++#define IRQ_EOW             (1 << 17)
++
++#define FIFO_SIZE           64          /* bytes */
+ 
+ typedef struct McspiChannel {
+     uint32_t conf;
+     uint32_t ctrl;
+     uint32_t tx;
+-    uint32_t rx;
+-    bool rx_full;
++    uint32_t rx[FIFO_SIZE];             /* one word, unless the FIFO is on */
++    uint32_t rx_first;
++    uint32_t rx_count;
++    uint32_t sent;                      /* words, for the word count */
+ } McspiChannel;
+ 
+ struct Omap3McspiState {
+@@ -55,6 +65,7 @@ struct Omap3McspiState {
+     uint32_t wakeupenable;
+     uint32_t syst;
+     uint32_t modulctrl;
++    uint32_t xferlevel;
+     McspiChannel ch[MAX_CHANNELS];
+ };
+ 
+@@ -63,6 +74,27 @@ static int mcspi_mode(const McspiChannel *c)
+     return extract32(c->conf, 12, 2);
+ }
+ 
++/* In the FIFO, a word takes 1, 2 or 4 bytes */
++static int mcspi_word_bytes(const McspiChannel *c)
++{
++    int bits = extract32(c->conf, 7, 5) + 1;
++
++    return bits > 16 ? 4 : bits > 8 ? 2 : 1;
++}
++
++static int mcspi_rx_space(const McspiChannel *c)
++{
++    return c->conf & CHCONF_FFER ? FIFO_SIZE / mcspi_word_bytes(c) : 1;
++}
++
++/* Received words that are worth a DMA request */
++static int mcspi_rx_level(Omap3McspiState *s, const McspiChannel *c)
++{
++    int level = (extract32(s->xferlevel, 8, 8) + 1) / mcspi_word_bytes(c);
++
++    return c->conf & CHCONF_FFER ? MAX(level, 1) : 1;
++}
++
+ static void mcspi_update(Omap3McspiState *s)
+ {
+     for (int i = 0; i < s->num_channels; i++) {
+@@ -71,9 +103,9 @@ static void mcspi_update(Omap3McspiState *s)
+ 
+         /* Do not ask for more to send while a received word is waiting */
+         qemu_set_irq(s->tx_req[i], on && (c->conf & CHCONF_DMAW) &&
+-                     !((c->conf & CHCONF_DMAR) && c->rx_full));
++                     !((c->conf & CHCONF_DMAR) && c->rx_count));
+         qemu_set_irq(s->rx_req[i], on && (c->conf & CHCONF_DMAR) &&
+-                     c->rx_full);
++                     c->rx_count >= mcspi_rx_level(s, c));
+     }
+     qemu_set_irq(s->irq, !!(s->irqstatus & s->irqenable));
+ }
+@@ -86,10 +118,16 @@ static void mcspi_transfer(Omap3McspiState *s, int n)
+ 
+     s->irqstatus |= 1 << (n * 4); /* TX empty */
+     if (mcspi_mode(c) != CHCONF_TRM_TX_ONLY) {
+-        c->rx = extract32(rx, 0, bits);
+-        c->rx_full = true;
++        if (c->rx_count == mcspi_rx_space(c)) {
++            c->rx_count--;              /* overrun: the last word is lost */
++        }
++        c->rx[(c->rx_first + c->rx_count++) % FIFO_SIZE] =
++            extract32(rx, 0, bits);
+         s->irqstatus |= 4 << (n * 4); /* RX full */
+     }
++    if (++c->sent == extract32(s->xferlevel, 16, 16)) {
++        s->irqstatus |= IRQ_EOW;
++    }
+ }
+ 
+ /*
+@@ -100,7 +138,11 @@ static void mcspi_receive(Omap3McspiState *s, int n)
+ {
+     McspiChannel *c = &s->ch[n];
+ 
+-    if ((c->ctrl & 1) && mcspi_mode(c) == CHCONF_TRM_RX_ONLY && !c->rx_full) {
++    int count = extract32(s->xferlevel, 16, 16);
++
++    while ((c->ctrl & 1) && mcspi_mode(c) == CHCONF_TRM_RX_ONLY &&
++           c->rx_count < mcspi_rx_space(c) &&
++           !((c->conf & CHCONF_FFER) && count && c->sent >= count)) {
+         c->tx = 0;
+         mcspi_transfer(s, n);
+     }
+@@ -121,6 +163,7 @@ static void mcspi_reset(DeviceState *dev)
+     s->wakeupenable = 0;
+     s->syst = 0;
+     s->modulctrl = 4;
++    s->xferlevel = 0;
+     mcspi_update(s);
+ }
+ 
+@@ -137,14 +180,22 @@ static uint64_t mcspi_read(void *opaque, hwaddr addr, unsigned size)
+         case 0x00: /* CHCONF */
+             return c->conf;
+         case 0x04: /* CHSTAT */
+-            return CHSTAT_TXS | CHSTAT_EOT | (c->rx_full ? CHSTAT_RXS : 0);
++            return CHSTAT_TXS | CHSTAT_EOT | CHSTAT_TXFFE |
++                   (c->rx_count ? CHSTAT_RXS : CHSTAT_RXFFE) |
++                   (c->rx_count == mcspi_rx_space(c) ? CHSTAT_RXFFF : 0);
+         case 0x08: /* CHCTRL */
+             return c->ctrl;
+         case 0x0c: /* TX */
+             return c->tx;
+         case 0x10: /* RX */
+-            value = c->rx;
+-            c->rx_full = false;
++            value = c->rx[c->rx_first];
++            if (c->rx_count) {
++                c->rx_count--;
++                /* The last word can be read again */
++                if (c->rx_count) {
++                    c->rx_first = (c->rx_first + 1) % FIFO_SIZE;
++                }
++            }
+             mcspi_receive(s, n);
+             mcspi_update(s);
+             return value;
+@@ -167,6 +218,8 @@ static uint64_t mcspi_read(void *opaque, hwaddr addr, unsigned size)
+         return s->syst;
+     case 0x28: /* MODULCTRL */
+         return s->modulctrl;
++    case 0x7c: /* XFERLEVEL */
++        return s->xferlevel;
+     }
+     qemu_log_mask(LOG_GUEST_ERROR, "omap3-mcspi: bad read at 0x%" HWADDR_PRIx
+                   "\n", addr);
+@@ -189,7 +242,8 @@ static void mcspi_write(void *opaque, hwaddr addr, uint64_t value,
+             break;
+         case 0x08: /* CHCTRL */
+             if ((value & 1) && !(c->ctrl & 1)) {
+-                c->rx_full = false;
++                c->rx_count = 0;
++                c->sent = 0;
+             }
+             c->ctrl = value & 1;
+             break;
+@@ -227,6 +281,9 @@ static void mcspi_write(void *opaque, hwaddr addr, uint64_t value,
+     case 0x28: /* MODULCTRL */
+         s->modulctrl = value & 0xf;
+         return;
++    case 0x7c: /* XFERLEVEL */
++        s->xferlevel = value;
++        return;
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR, "omap3-mcspi: bad write at 0x%"
+                       HWADDR_PRIx "\n", addr);
+@@ -246,22 +303,24 @@ static const MemoryRegionOps mcspi_ops = {
+ 
+ static const VMStateDescription vmstate_mcspi_channel = {
+     .name = "omap3-mcspi-channel",
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(conf, McspiChannel),
+         VMSTATE_UINT32(ctrl, McspiChannel),
+         VMSTATE_UINT32(tx, McspiChannel),
+-        VMSTATE_UINT32(rx, McspiChannel),
+-        VMSTATE_BOOL(rx_full, McspiChannel),
++        VMSTATE_UINT32_ARRAY(rx, McspiChannel, FIFO_SIZE),
++        VMSTATE_UINT32(rx_first, McspiChannel),
++        VMSTATE_UINT32(rx_count, McspiChannel),
++        VMSTATE_UINT32(sent, McspiChannel),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+ 
+ static const VMStateDescription vmstate_mcspi = {
+     .name = TYPE_OMAP3_MCSPI,
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(sysconfig, Omap3McspiState),
+         VMSTATE_UINT32(irqstatus, Omap3McspiState),
+@@ -269,7 +328,8 @@ static const VMStateDescription vmstate_mcspi = {
+         VMSTATE_UINT32(wakeupenable, Omap3McspiState),
+         VMSTATE_UINT32(syst, Omap3McspiState),
+         VMSTATE_UINT32(modulctrl, Omap3McspiState),
+-        VMSTATE_STRUCT_ARRAY(ch, Omap3McspiState, MAX_CHANNELS, 1,
++        VMSTATE_UINT32(xferlevel, Omap3McspiState),
++        VMSTATE_STRUCT_ARRAY(ch, Omap3McspiState, MAX_CHANNELS, 2,
+                              vmstate_mcspi_channel, McspiChannel),
+         VMSTATE_END_OF_LIST()
+     }

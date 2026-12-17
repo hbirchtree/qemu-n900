@@ -248,11 +248,14 @@ start with `REAL_GPU=1` and `REAL_WIFI=1`, or use `real_drivers` in the settings
   firmware is loaded but not run: QEMU reads its command queues instead. Bounce
   Evolution runs at 30 to 60 pictures per second on a fast desktop computer.
   Depth and stencil values are lost between renders of the same picture, which
-  happens when a program reads pixels back halfway. Maemo only. Test scenes mostly
-  look the same as with the replacement libraries, but neither is a reference for
-  the real chip's exact pixels or timing.
+  happens when a program reads pixels back halfway. Only for Maemo: NITDroid and
+  Maemo Leste have other versions of the driver, which do not start. Test scenes
+  mostly look the same as with the replacement libraries, but neither is a
+  reference for the real chip's exact pixels or timing.
 - Wi-Fi: Nokia's `wl12xx` driver and network daemons use an emulated WL1251, which
   sees one open network, "QEMU". Encrypted and ad hoc networks are not emulated.
+  This also works for NITDroid, where Wi-Fi then has to be told once to use
+  "QEMU", and with the driver of current Linux versions.
 
 The GPU would not have been possible without the documentation in
 [powervr_sgx](https://github.com/The1TrueJoe/powervr_sgx) by Joseph Telaak (MIT

@@ -9,6 +9,8 @@
  *
  * Kernel command line:
  *   N900_SHELL=1   root shell on the first UART (QEMU's second -serial)
+ *   N900_REAL_WIFI=1
+ *                  leave Android's own Wi-Fi driver alone
  */
 
 #include "sys.h"
@@ -123,7 +125,7 @@ static void bind(const char *source, const char *dest)
  * Cover files and directories of Android. This goes through a tmpfs because
  * files of the initramfs itself cannot be mounted elsewhere.
  */
-static void cover(void)
+static void cover(int real_wifi)
 {
     SYS(mount, "tmpfs", "/stage", "tmpfs", 0, "mode=755");
 
@@ -136,13 +138,15 @@ static void cover(void)
     bind("/stage/egl", "/root/system/lib/egl");
 
     /* The network, as if it were wireless; Android loads the driver */
-    copy("/cover/android_net.ko", "/stage/android_net.ko");
-    bind("/stage/android_net.ko",
-         "/root/system/lib/modules/2.6.28.NIT.07/wl12xx.ko");
-    copy("/cover/wpa_supplicant", "/stage/wpa_supplicant");
-    bind("/stage/wpa_supplicant", "/root/system/bin/wpa_supplicant");
-    copy("/cover/wifi", "/stage/wifi");
-    bind("/stage/wifi", "/root/system/maemo/bin/wifi");
+    if (!real_wifi) {
+        copy("/cover/android_net.ko", "/stage/android_net.ko");
+        bind("/stage/android_net.ko",
+             "/root/system/lib/modules/2.6.28.NIT.07/wl12xx.ko");
+        copy("/cover/wpa_supplicant", "/stage/wpa_supplicant");
+        bind("/stage/wpa_supplicant", "/root/system/bin/wpa_supplicant");
+        copy("/cover/wifi", "/stage/wifi");
+        bind("/stage/wifi", "/root/system/maemo/bin/wifi");
+    }
     copy("/cover/cacerts.bks", "/stage/cacerts.bks");
     bind("/stage/cacerts.bks", "/root/system/etc/security/cacerts.bks");
 }
@@ -186,13 +190,17 @@ __attribute__((used)) void start(long *sp)
 {
     static char *const argv[] = { "/init", 0 };
     char **envp = (char **)sp + 1 + sp[0] + 1;
+    int real_wifi = 0;
 
+    for (char **e = envp; *e; e++) {
+        real_wifi |= is(*e, "N900_REAL_WIFI=1");
+    }
     load_modules();
     stay_awake();
     mount("/dev/mmcblk0p2", "/root", "ext3", "");
     mount("ubi0:rootfs", "/root/mnt/initfs", "ubifs",
           "bulk_read,no_chk_data_crc");
-    cover();
+    cover(real_wifi);
     SYS(chdir, "/root", 0, 0, 0, 0);
     SYS(mount, ".", "/", 0, MS_MOVE, 0);
     SYS(chroot, ".", 0, 0, 0, 0);
