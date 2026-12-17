@@ -89,7 +89,8 @@ static void install(const char *src, const char *dst, long mode)
 
 static void start_sshd(char **envp)
 {
-    static char *const argv[] = { SSHD, "-D", 0 };
+    /* Maemo's own server, if installed, has port 22. See run.sh. */
+    static char *const argv[] = { SSHD, "-D", "-p", "2222", 0 };
 
     if (SYS(chroot, ".", 0, 0, 0, 0)) {
         return;

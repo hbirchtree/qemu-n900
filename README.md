@@ -128,7 +128,9 @@ From the next start on, it answers once the phone's network is connected, for
     scp -P 2222 FILE user@127.0.0.1:MyDocs/
 
 The port is only open on 127.0.0.1, also when the web page is open to your
-network. Passwords are not accepted, because Maemo's are widely known.
+network. Passwords are not accepted, because Maemo's are widely known. If
+Maemo's own OpenSSH is installed, it can stay: this one has another port inside
+the phone.
 
 The emulator copies everything in `guest/opt/` to `/opt` on the phone's large
 storage at each start, so other programs can be added there, too, followed by

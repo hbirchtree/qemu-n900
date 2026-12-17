@@ -125,7 +125,7 @@ if [ -n "$SSH_PORT" ]; then
         exit 1
     fi
     ssh_option=" N900_SSH=1"
-    ssh=,hostfwd=tcp:127.0.0.1:$SSH_PORT-:22
+    ssh=,hostfwd=tcp:127.0.0.1:$SSH_PORT-:2222
 fi
 
 # Network, if QEMU was built with libslirp, with a proxy for HTTPS sites that
