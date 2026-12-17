@@ -83,7 +83,7 @@ def module_list(directory):
 def make_initramfs(path, module_directory):
     with open(path, "wb") as out:
         cpio = Cpio(out)
-        for d in ("dev", "root", "lib"):
+        for d in ("dev", "root", "sys", "lib"):
             cpio.add(d, 0o40755)
         cpio.add("dev/console", 0o20600, rdev=(5, 1))
         cpio.add("dev/mmcblk0p2", 0o60600, rdev=(179, 2))

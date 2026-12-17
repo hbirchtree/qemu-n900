@@ -102,6 +102,22 @@ static void mount(const char *source, const char *dir, const char *type,
     report(source, err);
 }
 
+/*
+ * Keep the kernel from suspending when the screen is off. The driver for the
+ * DSP, which is not emulated, takes forever then, and the kernel panics.
+ */
+static void stay_awake(void)
+{
+    static const char name[] = "emulator";
+    long fd, err;
+
+    SYS(mount, "sysfs", "/sys", "sysfs", 0, 0);
+    fd = SYS(open, "/sys/power/wake_lock", O_WRONLY, 0, 0, 0);
+    err = SYS(write, fd, name, sizeof(name) - 1, 0, 0);
+    SYS(close, fd, 0, 0, 0, 0);
+    report("wake lock", err);
+}
+
 static void debug_shell(char **envp)
 {
     static char *const argv[] = { "/system/bin/sh", "-i", 0 };
@@ -127,6 +143,7 @@ __attribute__((used)) void start(long *sp)
     char **envp = (char **)sp + 1 + sp[0] + 1;
 
     load_modules();
+    stay_awake();
     mount("/dev/mmcblk0p2", "/root", "ext3", "");
     mount("ubi0:rootfs", "/root/mnt/initfs", "ubifs",
           "bulk_read,no_chk_data_crc");
