@@ -67,9 +67,7 @@ With `cpu_speed: 500` the phone is about as slow as a real N900. That counts
 instructions and knows nothing of caches or of how slow the N900's processor is
 at some of them, so take it as the best case. The graphics chip keeps the speed
 of your computer, unless the system's own GPU driver is used with
-`real_drivers.gpu_speed: beaglebone`: then each picture takes as long as on the
-same kind of chip in a BeagleBone Black, which is still faster than the N900's
-(see [docs/sgx530.md](docs/sgx530.md)).
+`real_drivers.gpu_speed: beaglebone` (see "GPU speed" below).
 
 ## Keyboard and buttons
 
@@ -274,14 +272,48 @@ settings:
   Depth and stencil values are lost between renders of the same picture, which
   happens when a program reads pixels back halfway. Test scenes mostly look the
   same as with the replacement libraries, but neither is a reference for the real
-  chip's exact pixels or timing.
+  chip's exact pixels. For its speed, see below.
 - Wi-Fi: Nokia's `wl12xx` driver and network daemons use an emulated WL1251, which
   sees one open network, "QEMU". Encrypted and ad hoc networks are not emulated.
   This also works for NITDroid, where Wi-Fi then has to be told once to use
   "QEMU", and with the driver of current Linux versions.
 
-[docs/sgx530.md](docs/sgx530.md) compares the emulated GPU with a real one, and
-has two traps of Nokia's driver for those who port programs to the N900.
+**GPU speed.** By default the emulated GPU is as fast as this computer can
+draw, usually far faster than a phone's. To see how a program would run on a real
+chip, set the speed in the settings, or `GPU_SPEED=beaglebone` for `run.sh`:
+
+```yaml
+cpu_speed: 500                  # the processor about as slow as the N900's
+real_drivers:
+  gpu: true
+  gpu_speed: beaglebone
+```
+
+The emulator then counts what the chip would do for each picture: shader
+instructions, values for the shaders, texture reads and cache misses, pixels,
+vertices and triangles. The driver is told that the picture is done only when a
+real chip would have finished it, by the phone's clock. The phone's processor
+goes on meanwhile, as on a real phone, so a program that waits for the GPU gets
+fewer pictures per second, and one that does not keeps going.
+
+- Only for `real_drivers.gpu`. The replacement libraries are not affected.
+- The numbers come from the same chip, an SGX530, in a BeagleBone Black (200
+  MHz, faster memory). The N900's chip is slower, so this is still the best case.
+  A profile for the N900 itself needs measurements on a phone.
+- Measured against the BeagleBone, half of the test cases are within 16 %, and a
+  scene of 7200 small textured triangles takes 7.4 ms instead of 9.0. Trilinear
+  filtering comes out up to 1.5 times too slow, very small pictures too fast.
+- It goes well with `cpu_speed`: then the phone's clock follows the emulated
+  instructions, and when this computer emulates the processor slower than a
+  real one, the GPU gets more time to draw as well. A picture that this computer
+  draws slower than the chip would is late anyway, which can happen with scenes
+  of many small triangles.
+- `-trace sgx530_time` shows for each part of the work how long the chip would
+  take and when the emulation finished it.
+
+[docs/sgx530.md](docs/sgx530.md) compares the emulated GPU with a real one, lists
+the measured times, and has two traps of Nokia's driver for those who port
+programs to the N900.
 
 The GPU would not have been possible without the documentation in
 [powervr_sgx](https://github.com/The1TrueJoe/powervr_sgx) by Joseph Telaak (MIT
