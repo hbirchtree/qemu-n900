@@ -24,7 +24,16 @@ desk, what would go wrong on the phone:
   done, as Nokia's driver does (see `docs/sgx530.md`).
 - **Frame time,** with `--speed beaglebone`: frames take as long as the SGX530
   would need for them, from the emulator's cost model (`gpu_speed: beaglebone`).
-- **PVRTC** textures work; the libraries decode them for the host.
+- **Versions.** Contexts of OpenGL ES 3 are refused with `EGL_BAD_MATCH`, so
+  programs that try the highest version first end up with 2.0, as on the
+  phone. `EGL_KHR_create_context` is offered, unlike Nokia's, because SDL
+  asks for no version without it.
+- **Shaders as Nokia's compiler sees them.** Conditions on the macros of
+  extensions that the driver lacks, such as `#ifdef
+  GL_OES_standard_derivatives`, are false, so the host compiles the same
+  branch that the phone would.
+- **PVRTC** textures work; the libraries decode them for the host. Like the
+  phone, they take `glCompressedTexSubImage2D` only for a whole level.
 
 At the end, a line says how many frames there were, the most GPU memory in
 use, and how often a buffer change had to wait.
@@ -40,15 +49,17 @@ tools/pvr-personality/pvr-run --speed beaglebone ./program
 The program must use OpenGL ES 2 through EGL, as on the N900: either linked
 with `-lEGL -lGLESv2`, or through SDL 2 or GLFW set to OpenGL ES over EGL.
 `pvr-run` puts the libraries first in `LD_LIBRARY_PATH`, which works for both,
-and sets SDL's hints for OpenGL ES. Desktop OpenGL (GLX, `libGL`) does not pass
-through them.
+and sets SDL's hints for OpenGL ES (SDL 3 as well). Desktop OpenGL (GLX,
+`libGL`) does not pass through them. The two libraries need each other, so
+that whichever a program opens first brings ours in before the host's, which
+have the same names.
 
 | Setting | |
 |---|---|
 | `--speed beaglebone` or `PVR_GPU_SPEED=beaglebone` | Frames take as long as on the chip |
 | `--cpu N` or `PVR_CPU_SLOWDOWN=N` | The program's own work between frames takes N times as long; a rough stand-in for the N900's processor |
 | `PVR_MEMORY_MB=N` | A different memory limit |
-| `PVR_VERBOSE=1` | Says where the program waits for the GPU and why programs are refused; 2 adds what each shader is estimated to cost, 3 each scene's time and each allocation |
+| `PVR_VERBOSE=1` | Says where the program waits for the GPU, why programs are refused and which context versions are refused; 2 adds what each shader is estimated to cost, 3 each scene's time and each allocation, 4 the uniforms counted for each program |
 | `PVR_QUIET=1` | No line at the end |
 | `PVR_HOST_EGL`, `PVR_HOST_GLES` | Paths of the host's libraries, if they are not found |
 

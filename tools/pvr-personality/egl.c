@@ -18,6 +18,21 @@ static const char *nokia_extensions[] = {
     NULL,
 };
 
+static __thread EGLint pvr_egl_error;
+
+EGLint eglGetError(void)
+{
+    EGLint e = pvr_egl_error;
+
+    pvr_load();
+    if (e) {
+        pvr_egl_error = 0;
+        host.eglGetError();
+        return e;
+    }
+    return host.eglGetError();
+}
+
 static bool has(const char *all, const char *name)
 {
     size_t n = strlen(name);
@@ -49,6 +64,11 @@ const char *eglQueryString(EGLDisplay dpy, EGLint name)
             return NULL;
         }
         extensions[0] = 0;
+        /* Not Nokia's, but SDL will not ask for any version without it;
+           eglCreateContext refuses all but 2.0 */
+        if (has(theirs, "EGL_KHR_create_context")) {
+            strcat(extensions, "EGL_KHR_create_context ");
+        }
         for (int i = 0; nokia_extensions[i]; i++) {
             if (has(theirs, nokia_extensions[i]) ||
                 (!strcmp(nokia_extensions[i], "EGL_KHR_image") &&
@@ -174,9 +194,34 @@ EGLContext eglCreateContext(EGLDisplay dpy, EGLConfig config,
                             EGLContext share, const EGLint *attribs)
 {
     EGLContext c;
+    EGLint mine[32];
+    int n = 0;
 
     pvr_load();
-    c = host.eglCreateContext(dpy, config, share, attribs);
+    /* OpenGL ES 2 is all there is: Nokia's EGL refuses other versions, and
+       programs then ask again for less */
+    for (int i = 0; attribs && attribs[i] != EGL_NONE && n < 28; i += 2) {
+        if ((attribs[i] == EGL_CONTEXT_CLIENT_VERSION && attribs[i + 1] != 2) ||
+            (attribs[i] == 0x30FB /* EGL_CONTEXT_MINOR_VERSION */ &&
+             attribs[i + 1] != 0)) {
+            if (pvr_verbose) {
+                pvr_log("eglCreateContext: OpenGL ES %d.x refused; the "
+                        "SGX530 has 2.0", attribs[i] == 0x30FB ? 2
+                                                                : attribs[i + 1]);
+            }
+            host.eglGetError();
+            pvr_egl_error = EGL_BAD_MATCH;
+            return EGL_NO_CONTEXT;
+        }
+        if (attribs[i] == 0x30FC /* EGL_CONTEXT_FLAGS_KHR */ ||
+            attribs[i] == 0x30FD /* EGL_CONTEXT_OPENGL_PROFILE_MASK */) {
+            continue;
+        }
+        mine[n++] = attribs[i];
+        mine[n++] = attribs[i + 1];
+    }
+    mine[n] = EGL_NONE;
+    c = host.eglCreateContext(dpy, config, share, mine);
     if (c != EGL_NO_CONTEXT) {
         pvr_context_made(c, share);
     }

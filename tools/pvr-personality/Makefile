@@ -13,14 +13,22 @@ all: $(OUT)/libGLESv2.so.2 $(OUT)/libEGL.so.1
 $(OUT)/%.o: %.c pvr.h state.h gl_calls.h egl_calls.h | $(OUT)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-$(OUT)/libGLESv2.so.2: $(addprefix $(OUT)/,$(GLES_OBJS))
-	$(CC) -shared -Wl,-soname,libGLESv2.so.2 -o $@ $^ -ldl -lpthread
+# Each library needs the other, so that loading either loads both of ours
+# before the host's, which have the same names: a later dlopen() by name,
+# as SDL does, would otherwise get the host's library that ours opened.
+$(OUT)/libEGL.so.1: $(addprefix $(OUT)/,$(EGL_OBJS)) $(OUT)/libGLESv2-first.so
+	$(CC) -shared -Wl,-soname,libEGL.so.1 -o $@ $(addprefix $(OUT)/,$(EGL_OBJS)) \
+		-Wl,--no-as-needed $(OUT)/libGLESv2-first.so -Wl,-rpath,'$$ORIGIN' -ldl
+	ln -sf libEGL.so.1 $(OUT)/libEGL.so
+
+$(OUT)/libGLESv2.so.2: $(addprefix $(OUT)/,$(GLES_OBJS)) $(OUT)/libEGL.so.1
+	$(CC) -shared -Wl,-soname,libGLESv2.so.2 -o $@ $(addprefix $(OUT)/,$(GLES_OBJS)) \
+		-Wl,--no-as-needed $(OUT)/libEGL.so.1 -Wl,-rpath,'$$ORIGIN' -ldl -lpthread
 	ln -sf libGLESv2.so.2 $(OUT)/libGLESv2.so
 
-$(OUT)/libEGL.so.1: $(addprefix $(OUT)/,$(EGL_OBJS)) $(OUT)/libGLESv2.so.2
-	$(CC) -shared -Wl,-soname,libEGL.so.1 -o $@ $(addprefix $(OUT)/,$(EGL_OBJS)) \
-		-L$(OUT) -l:libGLESv2.so.2 -Wl,-rpath,'$$ORIGIN' -ldl
-	ln -sf libEGL.so.1 $(OUT)/libEGL.so
+# libGLESv2 once without libEGL, for libEGL to name
+$(OUT)/libGLESv2-first.so: $(addprefix $(OUT)/,$(GLES_OBJS))
+	$(CC) -shared -Wl,-soname,libGLESv2.so.2 -o $@ $^ -ldl -lpthread
 
 $(OUT):
 	mkdir -p $@

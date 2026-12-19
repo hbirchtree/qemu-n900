@@ -7,6 +7,7 @@
  */
 #define _GNU_SOURCE
 #include "state.h"
+#include <ctype.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -645,8 +646,14 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum format,
     }
     if (bpp) {
         /* The host cannot read PVRTC, so it gets the pixels */
-        uint32_t *pixels = malloc((size_t)width * height * 4);
+        uint32_t *pixels;
 
+        if (!data) {
+            host.glTexImage2D(target, level, GL_RGBA, width, height, 0,
+                              GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            return;
+        }
+        pixels = malloc((size_t)width * height * 4);
         pvrtc_decode(data, width, height, bpp, pixels);
         host.glTexImage2D(target, level, GL_RGBA, width, height, 0, GL_RGBA,
                           GL_UNSIGNED_BYTE, pixels);
@@ -660,12 +667,36 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum format,
                                 size, data);
 }
 
+/* PVRTC may be replaced a whole level at a time, ETC1 not at all */
 void glCompressedTexSubImage2D(GLenum target, GLint level, GLint x, GLint y,
                                GLsizei width, GLsizei height, GLenum format,
                                GLsizei size, const void *data)
 {
-    /* neither PVRTC nor ETC1 can be changed in part */
-    pvr_error(GL_INVALID_OPERATION);
+    Texture *t = texture_for(target);
+    int bpp = pvrtc_bpp(format);
+    int w, h;
+    uint32_t *pixels;
+
+    if (!bpp || !t || level < 0 || level > 13) {
+        pvr_error(GL_INVALID_OPERATION);
+        return;
+    }
+    w = t->width >> level ? t->width >> level : 1;
+    h = t->height >> level ? t->height >> level : 1;
+    if (x || y || width != w || height != h) {
+        pvr_error(GL_INVALID_OPERATION);
+        return;
+    }
+    if (size != pvrtc_bytes(width, height, bpp) || !data) {
+        pvr_error(GL_INVALID_VALUE);
+        return;
+    }
+    texture_copied(t);
+    pixels = malloc((size_t)width * height * 4);
+    pvrtc_decode(data, width, height, bpp, pixels);
+    host.glTexSubImage2D(target, level, 0, 0, width, height, GL_RGBA,
+                         GL_UNSIGNED_BYTE, pixels);
+    free(pixels);
 }
 
 void glGenerateMipmap(GLenum target)
@@ -1198,6 +1229,27 @@ static bool has_word(const char *s, const char *word)
     return false;
 }
 
+/* How often a word is in the active code; a use is more than one, the
+   declaration being the first */
+static int count_active_word(const char *src, const char *word)
+{
+    int n = 0;
+    char *copy = strdup(src);
+
+    for (char *line = strtok(copy, "\n"); line; line = strtok(NULL, "\n")) {
+        for (const char *p = line; (p = strstr(p, word)); p += strlen(word)) {
+            char before = p == line ? ' ' : p[-1], after = p[strlen(word)];
+
+            if (!(before == '_' || isalnum((unsigned char)before)) &&
+                !(after == '_' || isalnum((unsigned char)after))) {
+                n++;
+            }
+        }
+    }
+    free(copy);
+    return n;
+}
+
 static char *refusal(const char *fmt, const char *what)
 {
     char *s;
@@ -1206,6 +1258,113 @@ static char *refusal(const char *fmt, const char *what)
         s = NULL;
     }
     return s;
+}
+
+
+/* Whether a directive line names an extension that Nokia's driver lacks */
+static const char *unsupported_in(const char *line, size_t n)
+{
+    for (int i = 0; unsupported_extensions[i]; i++) {
+        const char *p = memmem(line, n, unsupported_extensions[i],
+                               strlen(unsupported_extensions[i]));
+        if (p) {
+            return unsupported_extensions[i];
+        }
+    }
+    return NULL;
+}
+
+/*
+ * The source as Nokia's compiler sees it: the macros of extensions that it
+ * lacks are not defined there, so conditions on them are renamed to names
+ * that the host does not define either.
+ */
+static char *nokia_source(const char *src)
+{
+    size_t size = strlen(src) * 2 + 64, at = 0;
+    char *out = malloc(size);
+
+    for (const char *line = src; *line;) {
+        size_t n = strcspn(line, "\n");
+        const char *p = line + strspn(line, " \t");
+        bool directive = *p == '#' && !strstr(p, "#extension") &&
+                         (p - line) < (ptrdiff_t)n;
+
+        if (directive && unsupported_in(line, n)) {
+            for (size_t i = 0; i < n;) {
+                const char *name = NULL;
+
+                for (int k = 0; unsupported_extensions[k]; k++) {
+                    size_t len = strlen(unsupported_extensions[k]);
+                    if (i + len <= n &&
+                        !memcmp(line + i, unsupported_extensions[k], len)) {
+                        name = unsupported_extensions[k];
+                    }
+                }
+                if (name) {
+                    at += sprintf(out + at, "PVR_NO_%s", name);
+                    i += strlen(name);
+                } else {
+                    out[at++] = line[i++];
+                }
+            }
+        } else {
+            memcpy(out + at, line, n);
+            at += n;
+        }
+        line += n;
+        if (*line == '\n') {
+            out[at++] = *line++;
+        }
+    }
+    out[at] = 0;
+    return out;
+}
+
+/*
+ * Whether a word is in code that Nokia's compiler would compile: blocks under
+ * a condition on an extension that it lacks are left out, or, after #else,
+ * kept. Other conditions are not evaluated, so both sides count.
+ */
+static bool has_active_word(const char *src, const char *word)
+{
+    bool skip[32] = { false }, ours[32] = { false };
+    int depth = 0;
+    char *copy = strdup(src);
+    bool found = false;
+
+    for (char *line = strtok(copy, "\n"); line && !found;
+         line = strtok(NULL, "\n")) {
+        const char *p = line + strspn(line, " \t");
+        bool skipping = false;
+
+        if (*p == '#') {
+            const char *name = unsupported_in(p, strlen(p));
+            bool negated = strstr(p, "!defined") || !strncmp(p, "#ifndef", 7);
+
+            if (!strncmp(p, "#if", 3) && depth < 31) {
+                depth++;
+                ours[depth] = name != NULL;
+                skip[depth] = name && !negated;
+            } else if (!strncmp(p, "#else", 5) && depth > 0 && ours[depth]) {
+                skip[depth] = !skip[depth];
+            } else if (!strncmp(p, "#elif", 5) && depth > 0 && ours[depth]) {
+                skip[depth] = false;
+                ours[depth] = false;
+            } else if (!strncmp(p, "#endif", 6) && depth > 0) {
+                depth--;
+            }
+            continue;
+        }
+        for (int i = 1; i <= depth; i++) {
+            skipping |= skip[i];
+        }
+        if (!skipping && has_word(line, word)) {
+            found = true;
+        }
+    }
+    free(copy);
+    return found;
 }
 
 GLuint glCreateShader(GLenum type)
@@ -1240,6 +1399,14 @@ void glShaderSource(GLuint shader, GLsizei count, const GLchar *const *string,
             at += n;
         }
         s->source[at] = 0;
+        {
+            char *nokia = nokia_source(s->source);
+            const char *one = nokia;
+
+            host.glShaderSource(shader, 1, &one, NULL);
+            free(nokia);
+        }
+        return;
     }
     host.glShaderSource(shader, count, string, length);
 }
@@ -1271,7 +1438,7 @@ void glCompileShader(GLuint shader)
         }
     }
     for (int i = 0; unsupported_words[i]; i++) {
-        if (has_word(s->source, unsupported_words[i])) {
+        if (has_active_word(s->source, unsupported_words[i])) {
             s->log = refusal("ERROR: '%s' is not known to the SGX530 driver "
                              "(its extension is missing)\n",
                              unsupported_words[i]);
@@ -1430,9 +1597,14 @@ static char *check_program(GLuint program, Program *p, const Shader *vs,
         for (int stage = 0; stage < 2; stage++) {
             const Shader *s = stage ? fs : vs;
 
-            if (s && s->source && has_word(s->source, name)) {
+            if (s && s->source && count_active_word(s->source, name) > 1) {
                 rows[stage] += uniform_rows(type, size);
                 components[stage] += uniform_components(type, size);
+                if (pvr_verbose > 3) {
+                    pvr_log("program %u %s uniform %s: type 0x%x size %d",
+                            program, stage ? "fragment" : "vertex", name,
+                            type, size);
+                }
             }
         }
     }
@@ -1441,12 +1613,15 @@ static char *check_program(GLuint program, Program *p, const Shader *vs,
     if (attribs > ATTRIBS) {
         why = refusal("ERROR: %s vertex attributes; the SGX530 has 8\n",
                       "more than 8");
-    } else if ((components[0] + 3) / 4 > 128) {
-        why = refusal("ERROR: %s uniform vectors in the vertex shader; the "
-                      "SGX530 has 128\n", "more than 128");
-    } else if ((components[1] + 3) / 4 > 64) {
-        why = refusal("ERROR: %s uniform vectors in the fragment shader; the "
-                      "SGX530 has 64\n", "more than 64");
+    } else if ((components[0] + 3) / 4 > 128 || (components[1] + 3) / 4 > 64) {
+        char n[64];
+        bool vertex = (components[0] + 3) / 4 > 128;
+
+        snprintf(n, sizeof(n), "%d", (components[!vertex] + 3) / 4);
+        why = refusal(vertex ? "ERROR: %s uniform vectors at least in the "
+                               "vertex shader; the SGX530 has 128\n"
+                             : "ERROR: %s uniform vectors at least in the "
+                               "fragment shader; the SGX530 has 64\n", n);
     } else if (p->fragment.varying_rows > 8) {
         why = refusal("ERROR: %s varying vectors; the SGX530 has 8\n",
                       "more than 8");
