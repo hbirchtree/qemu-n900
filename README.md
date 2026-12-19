@@ -315,6 +315,12 @@ fewer pictures per second, and one that does not keeps going.
 the measured times, and has two traps of Nokia's driver for those who port
 programs to the N900.
 
+Without the emulator, [tools/pvr-personality](tools/pvr-personality/README.md)
+gives a program on this computer an OpenGL ES 2 and EGL that behave like Nokia's
+driver: the same limits and formats, 76 MB of GPU memory, the same waits, and
+with `--speed beaglebone` the same frame times, drawn by this computer's GPU:
+`tools/pvr-personality/pvr-run ./program`.
+
 The GPU would not have been possible without the documentation in
 [powervr_sgx](https://github.com/The1TrueJoe/powervr_sgx) by Joseph Telaak (MIT
 license), which is about the closely related SGX545. No code is from there.
