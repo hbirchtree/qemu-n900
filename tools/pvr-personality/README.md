@@ -59,8 +59,9 @@ have the same names.
 | `--speed beaglebone` or `PVR_GPU_SPEED=beaglebone` | Frames take as long as on the chip |
 | `--cpu N` or `PVR_CPU_SLOWDOWN=N` | The program's own work between frames takes N times as long; a rough stand-in for the N900's processor |
 | `PVR_MEMORY_MB=N` | A different memory limit |
-| `PVR_VERBOSE=1` | Says where the program waits for the GPU, why programs are refused and which context versions are refused; 2 adds what each shader is estimated to cost, 3 each scene's time and each allocation, 4 the uniforms counted for each program |
+| `PVR_VERBOSE=1` | Says where the program waits for the GPU, why programs are refused and which context versions are refused; 2 adds what each shader is estimated to cost, 3 each scene's time and each allocation, 4 the uniforms counted for each program and each draw's pixels and cost |
 | `PVR_QUIET=1` | No line at the end |
+| `PVR_SHADER_DIR=dir` | Saves each linked program's sources there, as `N.vert` and `N.frag` |
 | `PVR_HOST_EGL`, `PVR_HOST_GLES` | Paths of the host's libraries, if they are not found |
 
 `make test` runs checks without a window.
@@ -72,7 +73,9 @@ The host counts the pixels of each draw with an occlusion query
 draw is taken to cover half of the picture). What a shader costs is estimated
 from its source: one clock for each component of an operation, half as many in
 `mediump` and `lowp`, more for built-in functions, texture reads at their
-coordinates' cost. Those come from the emulator: `compare.c` draws ten blended
+coordinates' cost. `#if` and `#ifdef` are followed, with the program's own
+`#define`s, and of an `if`/`else` chain only the dearest branch counts, as
+only one runs. Those numbers come from the emulator: `compare.c` draws ten blended
 layers over 800x480 with nine fragment shaders, in Maemo under the emulator
 with Nokia's compiler and here:
 
@@ -112,8 +115,9 @@ Further limits:
   host cannot do them. OpenVG is not there.
 - EGL configs are the host's, filtered to those that the SGX530 has (16 or 32
   bits of colour, no more than 4 samples).
-- A program that draws from a buffer that ran out of memory crashes on the
-  phone; here the draw is left out and a message says so.
+- A program that draws from a buffer that ran out of memory, or that never
+  got data, crashes on the phone; here the draw is left out and a message
+  says so.
 - Objects shared between contexts are counted once per group of contexts that
   share them; each context takes 420 KB, as with Nokia's driver.
 

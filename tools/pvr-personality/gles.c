@@ -1670,6 +1670,22 @@ void glLinkProgram(GLuint program)
         if (p->log && pvr_verbose) {
             pvr_log("program %u refused: %s", program, p->log);
         }
+        if (getenv("PVR_SHADER_DIR")) {
+            /* the sources, for a look at what was estimated or refused */
+            for (int stage = 0; stage < 2; stage++) {
+                Shader *sh = stage ? fs : vs;
+                char path[4096];
+                FILE *f;
+
+                snprintf(path, sizeof(path), "%s/%u.%s",
+                         getenv("PVR_SHADER_DIR"), program,
+                         stage ? "frag" : "vert");
+                if (sh && sh->source && (f = fopen(path, "w"))) {
+                    fputs(sh->source, f);
+                    fclose(f);
+                }
+            }
+        }
         if (pvr_verbose > 1) {
             pvr_log("program %u: vertex %d clocks, fragment %d clocks, "
                     "%d samples, %d varying values", program,
@@ -1779,9 +1795,13 @@ static bool draw_begin(Context *c, Program **program, uint16_t *swapped)
             Buffer *b = table_get(&c->shared->buffers, c->attribs[a].buffer,
                                   false);
 
-            if (b && b->failed) {
-                pvr_warn_once("crash", "drawing from a buffer that ran out of "
-                              "GPU memory: Nokia's driver crashes here");
+            if (!b || b->failed || !b->size) {
+                pvr_warn_once(b && b->failed ? "crash" : "empty",
+                              b && b->failed
+                                  ? "drawing from a buffer that ran out of "
+                                    "GPU memory: Nokia's driver crashes here"
+                                  : "drawing from a buffer that has no data "
+                                    "(no glBufferData): the draw is left out");
                 return false;
             }
         }

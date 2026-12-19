@@ -36,6 +36,10 @@ typedef struct Parser {
     const char *p;
     Macro macros[64];
     int num_macros;
+    /* #if nesting: whether each level is live, and whether a branch of it
+       has been taken */
+    bool live[32], taken[32];
+    int conditions;
     char token[64];
     Name names[MAX_NAMES];
     int count;
@@ -85,6 +89,197 @@ static void define(Parser *r, const char *line)
     }
 }
 
+static long macro_value(Parser *r, const char *name, bool *defined)
+{
+    for (int i = 0; i < r->num_macros; i++) {
+        if (!strcmp(r->macros[i].name, name)) {
+            *defined = true;
+            return strtol(r->macros[i].value, NULL, 0);
+        }
+    }
+    *defined = false;
+    return 0;
+}
+
+/* #if expressions: numbers, macros, defined(), ! - unary, * / + -,
+   comparisons, && and || */
+static long eval_or(Parser *r, const char **p);
+
+static void eval_space(const char **p)
+{
+    while (**p == ' ' || **p == '\t') {
+        (*p)++;
+    }
+}
+
+static long eval_unary(Parser *r, const char **p)
+{
+    long v = 0;
+    bool defined;
+
+    eval_space(p);
+    if (**p == '!') {
+        (*p)++;
+        return !eval_unary(r, p);
+    }
+    if (**p == '-') {
+        (*p)++;
+        return -eval_unary(r, p);
+    }
+    if (**p == '(') {
+        (*p)++;
+        v = eval_or(r, p);
+        eval_space(p);
+        if (**p == ')') {
+            (*p)++;
+        }
+        return v;
+    }
+    if (isdigit((unsigned char)**p)) {
+        return strtol(*p, (char **)p, 0);
+    }
+    if (isalpha((unsigned char)**p) || **p == '_') {
+        char name[48];
+        int n = 0;
+
+        while ((isalnum((unsigned char)**p) || **p == '_') && n < 47) {
+            name[n++] = *(*p)++;
+        }
+        name[n] = 0;
+        if (!strcmp(name, "defined")) {
+            bool paren;
+
+            eval_space(p);
+            paren = **p == '(';
+            *p += paren;
+            eval_space(p);
+            n = 0;
+            while ((isalnum((unsigned char)**p) || **p == '_') && n < 47) {
+                name[n++] = *(*p)++;
+            }
+            name[n] = 0;
+            eval_space(p);
+            if (paren && **p == ')') {
+                (*p)++;
+            }
+            macro_value(r, name, &defined);
+            /* the extensions that the SGX530 has, as its compiler says */
+            return defined || !strcmp(name, "GL_ES") ||
+                   !strcmp(name, "GL_FRAGMENT_PRECISION_HIGH");
+        }
+        return macro_value(r, name, &defined);
+    }
+    return 0;
+}
+
+static long eval_binary(Parser *r, const char **p, int level)
+{
+    static const char *ops[][6] = {
+        { "||" }, { "&&" }, { "==", "!=" }, { "<=", ">=", "<", ">" },
+        { "+", "-" }, { "*", "/", "%" },
+    };
+    long v = level == 6 ? eval_unary(r, p) : eval_binary(r, p, level + 1);
+
+    for (;;) {
+        const char *op = NULL;
+
+        eval_space(p);
+        for (int i = 0; level < 6 && i < 6 && ops[level][i]; i++) {
+            if (!strncmp(*p, ops[level][i], strlen(ops[level][i]))) {
+                op = ops[level][i];
+                break;
+            }
+        }
+        if (!op) {
+            return v;
+        }
+        *p += strlen(op);
+        {
+            long w = level == 5 ? eval_unary(r, p)
+                                : eval_binary(r, p, level + 1);
+
+            if (!strcmp(op, "||")) v = v || w;
+            else if (!strcmp(op, "&&")) v = v && w;
+            else if (!strcmp(op, "==")) v = v == w;
+            else if (!strcmp(op, "!=")) v = v != w;
+            else if (!strcmp(op, "<=")) v = v <= w;
+            else if (!strcmp(op, ">=")) v = v >= w;
+            else if (!strcmp(op, "<")) v = v < w;
+            else if (!strcmp(op, ">")) v = v > w;
+            else if (!strcmp(op, "+")) v = v + w;
+            else if (!strcmp(op, "-")) v = v - w;
+            else if (!strcmp(op, "*")) v = v * w;
+            else if (!strcmp(op, "/")) v = w ? v / w : 0;
+            else if (!strcmp(op, "%")) v = w ? v % w : 0;
+        }
+    }
+}
+
+static long eval_or(Parser *r, const char **p)
+{
+    return eval_binary(r, p, 0);
+}
+
+static bool live(Parser *r)
+{
+    return !r->conditions || r->live[r->conditions - 1];
+}
+
+/* One preprocessor line */
+static void directive(Parser *r, const char *line)
+{
+    const char *p = line + 1;
+    char word[16] = "";
+    int n = 0;
+    bool outer;
+
+    eval_space(&p);
+    while (isalpha((unsigned char)*p) && n < 15) {
+        word[n++] = *p++;
+    }
+    word[n] = 0;
+    outer = r->conditions <= 1 || r->live[r->conditions - 2];
+    if (!strcmp(word, "if") || !strcmp(word, "ifdef") ||
+        !strcmp(word, "ifndef")) {
+        bool v;
+
+        if (!strcmp(word, "if")) {
+            v = eval_or(r, &p) != 0;
+        } else {
+            char name[48] = "";
+            bool defined;
+
+            sscanf(p, " %47[A-Za-z0-9_]", name);
+            macro_value(r, name, &defined);
+            defined |= !strcmp(name, "GL_ES") ||
+                       !strcmp(name, "GL_FRAGMENT_PRECISION_HIGH");
+            v = !strcmp(word, "ifdef") ? defined : !defined;
+        }
+        if (r->conditions < 32) {
+            bool up = live(r);
+
+            r->live[r->conditions] = up && v;
+            r->taken[r->conditions] = v;
+            r->conditions++;
+        }
+    } else if (!strcmp(word, "elif") && r->conditions) {
+        int i = r->conditions - 1;
+        bool v = !r->taken[i] && eval_or(r, &p) != 0;
+
+        r->live[i] = outer && v;
+        r->taken[i] |= v;
+    } else if (!strcmp(word, "else") && r->conditions) {
+        int i = r->conditions - 1;
+
+        r->live[i] = outer && !r->taken[i];
+        r->taken[i] = true;
+    } else if (!strcmp(word, "endif") && r->conditions) {
+        r->conditions--;
+    } else if (!strcmp(word, "define") && live(r)) {
+        define(r, line);
+    }
+}
+
 static const char *skip_space(Parser *r, const char *p)
 {
     for (;;) {
@@ -97,8 +292,10 @@ static const char *skip_space(Parser *r, const char *p)
             const char *end = strstr(p + 2, "*/");
             p = end ? end + 2 : p + strlen(p);
         } else if (*p == '#') {
-            define(r, p);
+            directive(r, p);
             p += strcspn(p, "\n");
+        } else if (*p && !live(r)) {
+            p += strcspn(p, "\n");      /* left out by #if */
         } else {
             return p;
         }
@@ -562,9 +759,70 @@ static float loop_count(Parser *r)
     return to - from > 0 ? to - from : 1;
 }
 
+/*
+ * Costs are kept for each block. A block of an if or else counts as one
+ * branch of a chain: the chain costs its dearest branch, as only one runs.
+ * A loop's block counts as often as the loop runs.
+ */
+enum { PLAIN, BRANCH, LOOP };
+
+typedef struct Blocks {
+    float cost[MAX_DEPTH + 1], chain[MAX_DEPTH + 1];
+    int kind[MAX_DEPTH + 1];
+} Blocks;
+
+static void chain_end(Blocks *b, int depth)
+{
+    b->cost[depth] += b->chain[depth];
+    b->chain[depth] = 0;
+}
+
+static void block_open(Parser *r, Blocks *b, int kind, float times)
+{
+    if (r->depth >= MAX_DEPTH) {
+        r->depth++;
+        return;
+    }
+    r->multiplier[r->depth] = times;
+    r->depth++;
+    b->cost[r->depth] = 0;
+    b->chain[r->depth] = 0;
+    b->kind[r->depth] = kind;
+}
+
+/* Closes a block; returns its cost when it ends a function's body */
+static float block_close(Parser *r, Blocks *b)
+{
+    float c;
+    int d = r->depth;
+
+    if (d <= 0) {
+        return 0;
+    }
+    r->depth--;
+    if (d > MAX_DEPTH) {
+        return 0;
+    }
+    chain_end(b, d);
+    c = b->cost[d] * r->multiplier[d - 1];
+    if (b->kind[d] == BRANCH) {
+        b->chain[d - 1] = c > b->chain[d - 1] ? c : b->chain[d - 1];
+    } else {
+        b->cost[d - 1] += c;
+    }
+    if (d == 1) {
+        chain_end(b, 0);
+        c = b->cost[0];
+        b->cost[0] = 0;
+        return c;
+    }
+    return 0;
+}
+
 void pvr_shader_analyse(const char *source, bool fragment, ShaderInfo *out)
 {
     Parser *r = calloc(1, sizeof(*r));
+    Blocks *b = calloc(1, sizeof(*b));
     Name *function = NULL;
     float total = 0;
     int width = 0, columns;
@@ -577,10 +835,14 @@ void pvr_shader_analyse(const char *source, bool fragment, ShaderInfo *out)
     r->half = false;            /* vertex shaders are highp; fragment
                                    shaders must say */
     while (next(r)) {
-        int w;
-        char end[64];
-        float cost;
+        int w, d = r->depth > MAX_DEPTH ? MAX_DEPTH : r->depth;
+        char end[64] = "";
+        float cost = 0;
+        bool branch = false;
 
+        if (strcmp(r->token, "else") && strcmp(r->token, "}")) {
+            chain_end(b, d);
+        }
         if (!strcmp(r->token, "varying")) {
             varying = true;
             continue;
@@ -606,9 +868,7 @@ void pvr_shader_analyse(const char *source, bool fragment, ShaderInfo *out)
 
             if (is_name(name) && r->depth == 0) {
                 const char *save = r->p;
-                char type[64];
 
-                snprintf(type, sizeof(type), "%s", r->token);
                 next(r);
                 if (!strcmp(peek(r), "(")) {
                     /* a function: its body is costed on its own */
@@ -639,29 +899,23 @@ void pvr_shader_analyse(const char *source, bool fragment, ShaderInfo *out)
                 continue;
             }
             if (is_name(name)) {
-                cost = declarations(r, w ? w : 1, columns, false) * scale(r);
-                if (function) {
-                    function->cost += cost;
-                    if (!strcmp(function->name, "main")) {
-                        total += cost;
-                    }
-                }
+                b->cost[d] += declarations(r, w ? w : 1, columns, false);
                 continue;
             }
         }
         varying = false;
         if (!strcmp(r->token, "{")) {
-            if (r->depth < MAX_DEPTH) {
-                r->multiplier[r->depth] = 1;
-            }
-            r->depth++;
+            block_open(r, b, PLAIN, 1);
             continue;
         }
         if (!strcmp(r->token, "}")) {
-            if (r->depth > 0) {
-                r->depth--;
-            }
+            float body = block_close(r, b);
+
             if (!r->depth && function) {
+                function->cost = body;
+                if (!strcmp(function->name, "main")) {
+                    total = body;
+                }
                 function = NULL;
             }
             continue;
@@ -672,36 +926,40 @@ void pvr_shader_analyse(const char *source, bool fragment, ShaderInfo *out)
 
             snprintf(word, sizeof(word), "%s", r->token);
             n = !strcmp(word, "for") ? loop_count(r) : 4;
-            /* the header is taken to be unrolled away; the body counts
-               as one more level */
+            /* the header is taken to be unrolled away */
             statement(r, word, 1, end);
-            cost = 0;
-            if (!strcmp(end, "{") && r->depth < MAX_DEPTH) {
-                r->multiplier[r->depth] = n;
-                r->depth++;
+            if (!strcmp(end, "{")) {
+                block_open(r, b, LOOP, n);
             }
-        } else if (!strcmp(r->token, "return")) {
+            continue;
+        }
+        if (!strcmp(r->token, "return")) {
             next(r);
-            cost = statement(r, r->token, width ? width : 1, end) * scale(r);
+            cost = statement(r, r->token, width ? width : 1, end);
         } else {
             char first[64];
 
             snprintf(first, sizeof(first), "%s", r->token);
+            branch = !strcmp(first, "if") || !strcmp(first, "else");
             w = statement_width(r, first);
-            cost = statement(r, first, w, end) * scale(r);
-            if (!strcmp(end, "{") && r->depth < MAX_DEPTH) {
-                r->multiplier[r->depth++] = 1;
-            }
+            cost = statement(r, first, w, end);
         }
-        if (function) {
-            function->cost += cost;
-            if (!strcmp(function->name, "main")) {
-                total += cost;
-            }
+        if (branch && strcmp(end, "{")) {
+            /* a branch of one statement, without braces */
+            b->chain[d] = cost > b->chain[d] ? cost : b->chain[d];
+        } else {
+            b->cost[d] += cost;
         }
-        if (!strcmp(end, "}") && r->depth > 0) {
-            r->depth--;
-            if (!r->depth) {
+        if (!strcmp(end, "{")) {
+            block_open(r, b, branch ? BRANCH : PLAIN, 1);
+        } else if (!strcmp(end, "}")) {
+            float body = block_close(r, b);
+
+            if (!r->depth && function) {
+                function->cost = body;
+                if (!strcmp(function->name, "main")) {
+                    total = body;
+                }
                 function = NULL;
             }
         }
@@ -711,5 +969,6 @@ void pvr_shader_analyse(const char *source, bool fragment, ShaderInfo *out)
     }
     out->instructions = total < 1 ? 1 : (int)(total + 0.5f);
     out->varying_rows = (out->varyings + 3) / 4;    /* packed tightly */
+    free(b);
     free(r);
 }

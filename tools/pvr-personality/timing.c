@@ -269,6 +269,10 @@ static double pixel_time(Context *c, Scene *s)
         } else {
             samples = area / 2;
         }
+        if (pvr_verbose > 3) {
+            pvr_log("  draw %d: %u samples, %.1f ns a pixel, kind %d", i,
+                    samples, d->pixel, d->kind);
+        }
         if (d->kind == LATE) {
             /* the host does not count what is discarded, which the SGX
                shades all the same: half is taken to be */
