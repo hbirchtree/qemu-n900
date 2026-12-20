@@ -1,7 +1,8 @@
 /*
  * What an OpenGL ES 2 driver says about itself, what it refuses, and how much
  * GPU memory it takes for each kind of buffer, texture and surface. Written
- * for Nokia's SGX driver on Maemo; the numbers feed tools/pvr-personality.
+ * for Nokia's SGX driver on Maemo; the numbers feed the desktop library in
+ * the separate mobile-gpu-workbench repository.
  *
  *   arm-maemo-linux-gnueabi-gcc -std=gnu99 -O1 -rdynamic -o driver_info \
  *       driver_info.c -lEGL -lGLESv2 -lX11 -lXau -lXdmcp -ldl

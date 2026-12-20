@@ -26,8 +26,6 @@
 /guest/gpu_ops.h
 /guest/gles_stubs.c
 __pycache__/
-# Built by tools/pvr-personality/Makefile
-/tools/pvr-personality/build/
 # Pictures of other people's software; the emulator does not need them
 /screenshots/
 # Other projects
