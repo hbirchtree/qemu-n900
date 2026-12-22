@@ -63,8 +63,9 @@ adb_port: 5590
 # What charges the tablet: qi (a wireless charging pad), usb, or none
 charger: qi
 
-# A USB keyboard and mouse beside the Ethernet adapter, with a hub between
-# them. Android 4.4 shows a pointer; the asusflo has no touch screen yet.
+# A USB keyboard and a single-touch USB touch screen beside the Ethernet
+# adapter, with a hub between them: the tablet's own touch controller is not
+# emulated.
 usb_input: true
 
 # Mainline Linux instead of Android, for example postmarketOS's kernel with
