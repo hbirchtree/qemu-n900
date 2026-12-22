@@ -92,10 +92,13 @@ def main():
     except (OSError, yaml.YAMLError) as e:
         fail(e)
 
+    board = settings.get("board") if isinstance(settings, dict) else None
+    if board not in (None, "n900"):
+        fail(f"board {board} is started by ./run.py --config FILE")
     s = take(settings or {}, {
-        "memory": 256, "cpu_speed": "full", "images": {}, "kernel": {},
-        "real_drivers": {}, "share": {}, "root_shell": False, "ssh": {},
-        "qemu_options": []})
+        "board": "n900", "memory": 256, "cpu_speed": "full", "images": {},
+        "kernel": {}, "real_drivers": {}, "share": {}, "root_shell": False,
+        "ssh": {}, "qemu_options": []})
     images = take(s["images"], {"flash": "", "emmc": "", "sd": "",
                                 "changes": ""}, "images.")
     kernel = take(s["kernel"], {"image": "", "initrd": "", "options": []},

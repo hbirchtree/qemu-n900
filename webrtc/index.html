@@ -14,8 +14,9 @@
     touch-action: none; user-select: none; -webkit-user-select: none; }
   #start { position: absolute; inset: 0; display: flex; flex-direction: column;
     align-items: center; justify-content: center; gap: 1em; background: #000; }
+  #start { z-index: 3; } /* above the skin's screen, which is at 1 */
   #start button { font-size: 1.3em; padding: .7em 1.6em; }
-  #hint { position: absolute; left: 50%; bottom: 12px; padding: 6px 12px;
+  #hint { z-index: 4; position: absolute; left: 50%; bottom: 12px; padding: 6px 12px;
     transform: translateX(-50%); background: #7a2d2d; border-radius: 6px; }
   #hint:empty { display: none; }
   #bar { display: flex; gap: 6px; padding: 6px; justify-content: center;
@@ -35,6 +36,17 @@
   #typing, #keys { position: absolute; bottom: 0; left: 0; width: 1px; height: 1px;
     opacity: 0; border: 0; padding: 0; font-size: 16px; }
   @media (max-height: 420px) { button { padding: 5px 9px; font-size: 13px; } }
+  /* A device drawn around the screen: sizes come from fitSkin() */
+  #device { position: absolute; border-radius: var(--round);
+    background: linear-gradient(160deg, #3a3e44, #1b1d20 45%, #0e0f11);
+    box-shadow: 0 0 0 1px #50555c inset, 0 6px 24px #000a; }
+  #device .part { position: absolute; background: #0b0c0d;
+    box-shadow: 0 0 0 1px #2c2f33 inset; }
+  #device .speaker { border-radius: 999px; }
+  #device .lens { border-radius: 50%; background: radial-gradient(#253246, #07090c 70%); }
+  #device .home { border-radius: 999px; background: #121315;
+    box-shadow: 0 0 0 1px #4a4f56 inset; }
+  #device #light { position: absolute; margin: 0; }
   /* Wider than tall, like a phone on its side: buttons beside the screen, in
      two columns. Rows are as high as fits, up to a comfortable size. */
   @media (min-aspect-ratio: 1/1) {
@@ -52,6 +64,11 @@
 </head>
 <body>
 <div id="stage">
+  <div id="device" hidden>
+    <div class="part speaker" id="speaker"></div>
+    <div class="part lens" id="lens"></div>
+    <div class="part home" id="homeButton" hidden></div>
+  </div>
   <video id="screen" autoplay playsinline></video>
   <input id="typing" autocapitalize="off" autocomplete="off" autocorrect="off"
     spellcheck="false" aria-label="Text for the N900">
@@ -63,22 +80,46 @@
 <div id="bar">
   <div id="light" role="img" aria-label="Notification light"
     title="Notification light"></div>
-  <button data-key="power">Power</button>
-  <button data-key="f2">Lock</button>
-  <button data-key="f7">Vol −</button>
-  <button data-key="f8">Vol +</button>
-  <button data-key="ctrl+backspace">Tasks</button>
-  <button data-key="f5">Camera</button>
-  <button data-key="f6">Headphones</button>
   <button id="keyboard">Keyboard</button>
   <button id="tilt" hidden>Tilt</button>
+  <button class="rotate" data-rotation="1" hidden
+    title="Turn to landscape, counterclockwise">⟲</button>
+  <button class="rotate" data-rotation="0" hidden
+    title="Back to portrait">Portrait</button>
+  <button class="rotate" data-rotation="3" hidden
+    title="Turn to landscape, clockwise">⟳</button>
   <button id="mic">Microphone</button>
   <button id="webcam" title="Lets the N900's cameras see what yours sees">Webcam</button>
   <button id="full">Full screen</button>
 </div>
 <script>
 "use strict";
+// Filled in by the bridge with what the emulated device has
+const PROFILE = Object.assign({
+  id: "n900", name: "Nokia N900", keyboard: true, tilt: true, camera: true,
+  touch: true, light: true, screen: [800, 480], orientation: "landscape",
+  skin: "none", buttons: [["Power", "power"], ["Lock", "f2"], ["Vol −", "f7"],
+    ["Vol +", "f8"], ["Tasks", "ctrl+backspace"], ["Camera", "f5"],
+    ["Headphones", "f6"]],
+}, /*PROFILE*/null);
 const $ = id => document.getElementById(id);
+document.title = PROFILE.name;
+for (const [label, keyName, hold] of PROFILE.buttons) {
+  const b = document.createElement("button");
+  b.textContent = label;
+  b.dataset.key = keyName;
+  if (hold) b.dataset.hold = hold;
+  $("bar").insertBefore(b, $("keyboard"));
+}
+$("keyboard").hidden = !PROFILE.keyboard;
+$("webcam").hidden = !PROFILE.camera;
+$("light").hidden = !PROFILE.light;
+if (PROFILE.id !== "n900") {
+  $("typing").setAttribute("aria-label", "Text for the " + PROFILE.name);
+  $("keys").setAttribute("aria-label", "Keyboard of the " + PROFILE.name +
+    ". It takes all keys; Ctrl+Alt+G releases them.");
+  $("webcam").title = "Lets the " + PROFILE.name + "'s cameras see what yours sees";
+}
 const screenEl = $("screen"), typing = $("typing"), keys = $("keys");
 const key = location.hash.slice(1);
 let peer = null, channel = null, session = null, micSender = null;
@@ -161,6 +202,13 @@ async function connect() {
         if (message.light) showLight(message.light);
         if ("vibrate" in message) vibrate(message.vibrate);
         if ("camera" in message) cameraUsed(message.camera);
+        if (message.features) {
+          for (const b of document.querySelectorAll(".rotate")) {
+            b.hidden = !message.features.rotate;
+          }
+          rotateByTilt = !!message.features.rotate;
+        }
+        if ("rotation" in message) setRotation(message.rotation);
       };
     };
     pc.onconnectionstatechange = () => {
@@ -168,7 +216,9 @@ async function connect() {
       if (pc.connectionState === "connected") {
         $("start").style.display = "none";
         screenEl.play().catch(() => {});
-        if (matchMedia("(pointer: fine)").matches) keys.focus();
+        if (PROFILE.keyboard && matchMedia("(pointer: fine)").matches) {
+          keys.focus();
+        }
       } else if (["failed", "disconnected"].includes(pc.connectionState)) {
         disconnect();
         showStart("Connection lost");
@@ -219,14 +269,37 @@ function disconnect() {
   peer = channel = session = micSender = camSender = null;
 }
 
+/*
+ * The rotation Android shows (quarter turns counterclockwise): the picture
+ * stays in the panel's orientation, so the page turns the device around it
+ * the other way to make it upright.
+ */
+let rotation = 0, rotateByTilt = false;
+function setRotation(r) {
+  rotation = ((r | 0) % 4 + 4) % 4;
+  if (typeof fitSkin === "function" && skin) fitSkin();
+}
+for (const b of document.querySelectorAll(".rotate")) {
+  b.addEventListener("click", () => send({ rotate: +b.dataset.rotation }));
+}
+
 /* Touch screen: a single finger, as on the resistive original */
 let finger = null;
 function touch(e, down) {
+  if (!PROFILE.touch || PROFILE.pointer === "mouse") return;
   const box = screenEl.getBoundingClientRect();
-  const w = screenEl.videoWidth || 800, h = screenEl.videoHeight || 480;
-  const scale = Math.min(box.width / w, box.height / h);
-  const x = (e.clientX - box.left - (box.width - w * scale) / 2) / (w * scale);
-  const y = (e.clientY - box.top - (box.height - h * scale) / 2) / (h * scale);
+  // back to the screen's own, unturned, coordinates
+  const a = rotation * Math.PI / 2, dx = e.clientX - (box.left + box.width / 2),
+    dy = e.clientY - (box.top + box.height / 2);
+  const W = screenEl.offsetWidth || box.width,
+    H = screenEl.offsetHeight || box.height;
+  const lx = dx * Math.cos(a) - dy * Math.sin(a) + W / 2,
+    ly = dx * Math.sin(a) + dy * Math.cos(a) + H / 2;
+  const w = screenEl.videoWidth || PROFILE.screen[0];
+  const h = screenEl.videoHeight || PROFILE.screen[1];
+  const scale = Math.min(W / w, H / h);
+  const x = (lx - (W - w * scale) / 2) / (w * scale);
+  const y = (ly - (H - h * scale) / 2) / (h * scale);
   send({ touch: [+x.toFixed(4), +y.toFixed(4), down] });
 }
 screenEl.addEventListener("pointerdown", e => {
@@ -234,7 +307,7 @@ screenEl.addEventListener("pointerdown", e => {
   finger = e.pointerId;
   screenEl.setPointerCapture(finger);
   touch(e, true);
-  if (e.pointerType === "mouse") keys.focus();
+  if (e.pointerType === "mouse" && PROFILE.keyboard) keys.focus();
   e.preventDefault();
 });
 screenEl.addEventListener("pointermove", e => {
@@ -249,12 +322,57 @@ for (const type of ["pointerup", "pointercancel"]) {
 }
 screenEl.addEventListener("contextmenu", e => e.preventDefault());
 
+/* A USB mouse instead of a touch screen: movements by how far the pointer
+   went on the picture, in the device's pixels; Android draws its pointer */
+if (PROFILE.pointer === "mouse") {
+  let last = null, rest = [0, 0];
+  const buttonNames = ["left", "middle", "right"];
+  const scale = () => {
+    const box = screenEl.getBoundingClientRect();
+    const w = screenEl.videoWidth || PROFILE.screen[0];
+    const h = screenEl.videoHeight || PROFILE.screen[1];
+    return Math.max(w / box.width, h / box.height);
+  };
+  screenEl.addEventListener("pointermove", e => {
+    if (last) {
+      const k = scale();
+      const dx = (e.clientX - last[0]) * k + rest[0];
+      const dy = (e.clientY - last[1]) * k + rest[1];
+      const sx = Math.round(dx), sy = Math.round(dy);
+      rest = [dx - sx, dy - sy];
+      if (sx || sy) send({ mouse: [sx, sy] });
+    }
+    last = [e.clientX, e.clientY];
+  });
+  screenEl.addEventListener("pointerleave", () => { last = null; });
+  screenEl.addEventListener("pointerdown", e => {
+    screenEl.setPointerCapture(e.pointerId);
+    last = [e.clientX, e.clientY];
+    send({ button: [buttonNames[e.button] || "left", true] });
+    if (PROFILE.keyboard && e.pointerType === "mouse") keys.focus();
+    e.preventDefault();
+  });
+  for (const type of ["pointerup", "pointercancel"]) {
+    screenEl.addEventListener(type, e => {
+      send({ button: [buttonNames[e.button] || "left", false] });
+    });
+  }
+}
+
 /* Buttons on the case */
 for (const b of document.querySelectorAll("[data-key]")) {
-  let held = false;
+  let held = false, since = 0, later = 0;
+  const hold = +b.dataset.hold || 0; // some boards need a long enough press
   const set = down => {
     if (held === down) return;
+    if (!down && performance.now() - since < hold) {
+      clearTimeout(later);
+      later = setTimeout(() => set(false), hold - (performance.now() - since));
+      return;
+    }
+    clearTimeout(later);
     held = down;
+    since = performance.now();
     b.classList.toggle("on", down);
     const names = b.dataset.key.split("+"); // a combination, modifiers first
     for (const name of down ? names : names.reverse()) {
@@ -314,6 +432,13 @@ function releaseAll() {
 }
 addEventListener("keydown", e => {
   if (!channel || e.isComposing || e.metaKey) return;
+  if (!PROFILE.keyboard) {
+    if (e.key === "F11" && !e.repeat) {
+      toggleFullScreen();
+      e.preventDefault();
+    }
+    return;
+  }
   if (document.activeElement && $("bar").contains(document.activeElement)) {
     return;
   }
@@ -390,7 +515,9 @@ function motion(e) {
   const angle = screen.orientation ? screen.orientation.angle :
     (window.orientation || 0);
   let x = a.x, y = a.y;
-  switch ((angle + 360) % 360) {
+  // To turn Android, how this phone or tablet is held, whatever the browser
+  // does with the page; else in the page's coordinates
+  if (!rotateByTilt) switch ((angle + 360) % 360) {
   case 90: [x, y] = [-a.y, a.x]; break;
   case 180: [x, y] = [-a.x, -a.y]; break;
   case 270: [x, y] = [a.y, -a.x]; break;
@@ -411,7 +538,7 @@ async function setTilt(on) {
     send({ motion: [0, 0, -1000] }); // lying on a table
   }
 }
-if (window.DeviceMotionEvent && navigator.maxTouchPoints) {
+if (PROFILE.tilt && window.DeviceMotionEvent && navigator.maxTouchPoints) {
   $("tilt").hidden = false;
   $("tilt").addEventListener("click",
     () => setTilt(!tilting).catch(e => hint("Tilt: " + e.message)));
@@ -467,7 +594,7 @@ const queueCamera = () => { cameraWork = cameraWork.then(updateCamera); };
 
 function cameraUsed(which) {
   if (which && !cameraWanted && !webcam) {
-    hint("The N900 uses its camera: Webcam lets it see through yours");
+    hint("The " + PROFILE.name + " uses its camera: Webcam lets it see through yours");
   }
   cameraWanted = which;
   queueCamera();
@@ -477,7 +604,7 @@ $("webcam").addEventListener("click", async () => {
   if (!webcam && !cameraWanted) {
     try { // ask for permission now, while the user expects it
       (await openCamera(1)).stop();
-      hint("The N900 sees through your camera when a program uses its own");
+      hint("The " + PROFILE.name + " sees through your camera when a program uses its own");
     } catch (e) {
       return hint("Webcam: " + e.message);
     }
@@ -497,14 +624,71 @@ async function toggleFullScreen() {
   if (navigator.keyboard && navigator.keyboard.lock) {
     navigator.keyboard.lock().catch(() => {});
   }
-  if (screen.orientation && screen.orientation.lock) {
-    screen.orientation.lock("landscape").catch(() => {});
+  if (screen.orientation && screen.orientation.lock &&
+      PROFILE.orientation !== "any") {
+    screen.orientation.lock(PROFILE.orientation).catch(() => {});
   }
 }
 $("full").addEventListener("click", toggleFullScreen);
 
 // A click on a button must not take the keyboard away from the screen
 $("bar").addEventListener("mousedown", e => e.preventDefault());
+
+/*
+ * The device around the screen, in units of the screen's width: bezels at the
+ * sides, above and below, and where the parts sit. Drawn, not photographed.
+ */
+const SKINS = {
+  phone: { side: .045, top: .13, bottom: .13, round: .11 },
+  "phone-home": { side: .05, top: .19, bottom: .2, round: .13, home: true },
+  tablet: { side: .07, top: .12, bottom: .12, round: .06 },
+};
+const skin = SKINS[PROFILE.skin];
+function fitSkin() {
+  const stage = $("stage").getBoundingClientRect();
+  const [sw, sh] = PROFILE.screen;
+  const w = 1 + 2 * skin.side, h = sh / sw + skin.top + skin.bottom;
+  const turned = rotation % 2 === 1;
+  const unit = turned ? Math.min(stage.width * .96 / h, stage.height * .96 / w)
+    : Math.min(stage.width * .96 / w, stage.height * .96 / h);
+  if (!(unit > 0)) return;
+  const px = v => (v * unit).toFixed(1) + "px";
+  const x0 = (stage.width / unit - w) / 2, y0 = (stage.height / unit - h) / 2;
+  const dev = $("device").style, scr = screenEl.style;
+  Object.assign(dev, { left: px(x0), top: px(y0), width: px(w), height: px(h) });
+  dev.setProperty("--round", px(skin.round));
+  Object.assign(scr, { left: px(x0 + skin.side), top: px(y0 + skin.top),
+    width: px(1), height: px(sh / sw) });
+  const place = (el, x, y, width, height) => Object.assign(el.style, {
+    left: px(x - width / 2), top: px(y - height / 2),
+    width: px(width), height: px(height) });
+  place($("speaker"), w / 2, skin.top / 2, .16, .018);
+  place($("lens"), w / 2 + .17, skin.top / 2, .03, .03);
+  place($("light"), w / 2 - .2, skin.top / 2, .022, .022);
+  if (skin.home) place($("homeButton"), w / 2, h - skin.bottom / 2, .26, .075);
+  // turned around the middle of the device
+  const turn = rotation ? `rotate(${-90 * rotation}deg)` : "";
+  dev.transform = turn;
+  dev.transformOrigin = "50% 50%";
+  scr.transform = turn;
+  scr.transformOrigin = px(w / 2 - skin.side) + " " + px(h / 2 - skin.top);
+}
+if (skin) {
+  $("device").hidden = false;
+  $("homeButton").hidden = !skin.home;
+  $("device").appendChild($("light")); // where the device has it
+  Object.assign(screenEl.style, { position: "absolute", zIndex: 1 });
+  // the home button of the drawing works like the one in the bar
+  if (skin.home && PROFILE.buttons.some(b => b[1] === "home")) {
+    const homeKey = down => () => send({ key: ["home", down] });
+    $("homeButton").addEventListener("pointerdown", homeKey(true));
+    for (const t of ["pointerup", "pointercancel", "pointerleave"]) {
+      $("homeButton").addEventListener(t, homeKey(false));
+    }
+  }
+  addEventListener("resize", fitSkin);
+  fitSkin();
+}
 
 $("go").addEventListener("click", connect);
 addEventListener("pagehide", disconnect);

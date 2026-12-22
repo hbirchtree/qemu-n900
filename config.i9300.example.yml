@@ -1,0 +1,94 @@
+# Settings for ./run.py and webrtc/qemu_webrtc.py with an emulated Samsung
+# Galaxy S III (GT-I9300). Copy this file, for example to config.i9300.yml,
+# change what you like and pass it with --config FILE (or CONFIG=FILE); every
+# line but "board" may be left out. config.yml stays the N900's.
+
+# Which device: n900 (the default, see config.example.yml),
+# i9300 or asusflo
+board: i9300
+
+# The QEMU to start, built with the i9300 machine; a name is looked up in
+# PATH. Without one, the QEMU that setup.sh built in qemu/build.
+qemu:                           # for example ~/qemu/build/qemu-system-arm
+
+# RAM in MB. The phone has 1024.
+memory: 1024
+
+# Speed of the processor, in million instructions per second: full (as fast
+# as this computer manages), 1000, 500 or 250, or exact. Those numbers keep
+# the phone's clock in step with the wall clock; exact (about 500) runs on
+# virtual time only, so that what the phone measures, GPU timing included,
+# is the same on every run and every computer, but its clock no longer
+# follows the wall clock: the viewer's picture and sound drift.
+cpu_speed: full
+
+# The Mali-400: full (as fast as this computer draws) or device (its jobs take
+# as long as on the phone's GPU, in the phone's time; with cpu_speed: exact
+# for numbers that do not depend on this computer).
+gpu_speed: full
+
+# Where the phone's disk is built and what it writes is kept: the eMMC is made
+# once from the firmware below (emmc-android.img, a few GB) and the phone's
+# changes go to emmc.qcow2 beside it. Every phone, and every firmware, needs a
+# directory of its own; delete it for a fresh phone.
+images:
+  changes: ~/i9300/cm11         # for example ~/i9300/cm11
+  sd:                           # a microSD card, for example ~/i9300/card.img
+
+# Android. With "system", a flashable CyanogenMod 11 zip, the phone boots
+# CM11; its own boot image comes from the zip.
+android:
+  system: ~/i9300/cm-11-20160115-SNAPSHOT-XNH0E0O00N-i9300.zip
+  boot:                         # another boot.img, for example a kernel of
+                                # your own with CM11's ramdisk
+
+# Samsung's own firmware instead (Android 4.3, I9300XXUGNH4 for example):
+# the folder of a factory image, with boot.img, system.img, cache.img and
+# hidden.img (unpacked from the .tar.md5). The phone starts in Samsung's setup
+# wizard; sendkey power in the monitor wakes the screen when it went dark.
+# images.changes needs a directory of its own for it.
+#android:
+#  firmware: ~/i9300/I9300XXUGNH4
+#  bootloader:                  # the version that Samsung's boot loader
+#                               # names, read from sboot.bin if left out
+
+# A root shell on the serial port (ttySAC2). CM11's console has a shell
+# anyway; for Samsung's firmware, a user build, this boots a copy of its
+# ramdisk that starts one (ro.debuggable=1). Not needed to run it.
+root_shell: false
+
+# Wi-Fi: the phone sees one open network, "QEMU", which leads to QEMU's
+# user network (DHCP, the internet). Turn Wi-Fi on in Android and pick it;
+# it reconnects by itself afterwards. With it, adbd listens on TCP for this
+# computer, also while the phone sleeps:
+#   adb connect 127.0.0.1:5590
+wifi: true
+
+# The public key that adb uses on this computer, put into the phone's
+# ramdisk copy so that it is allowed at once; it is only read. Without the
+# file, the phone starts without adb over TCP (adb keygen makes a key).
+adb_key: ~/.android/adbkey.pub
+# The port on this computer. Ports 5555 to 5585 are where adb looks for
+# emulators by itself, which lists the phone twice.
+adb_port: 5590
+
+# The board revision that the boot loader passes. Samsung's kernels choose
+# keys and peripherals by it; production phones are 12.
+board_revision: 12
+
+# Mainline Linux instead of Android, for example postmarketOS's kernel with
+# the device tree for the phone (exynos4412-i9300.dtb) and a root file system
+# on a microSD card image:
+#kernel:
+#  image: ~/i9300/zImage
+#  dtb: ~/i9300/exynos4412-i9300.dtb
+#  initrd: ~/i9300/initramfs.cpio.gz
+#  options: [loglevel=7]
+#images:
+#  sd: ~/i9300/sd.img           # microSD card
+#  emmc: ~/i9300/emmc.img       # the phone's eMMC
+#  changes: ~/i9300/mainline    # without it, the images stay unchanged
+
+# More options for QEMU, for example ["-display", "none"] or
+# ["-serial", "mon:stdio"] for the serial console
+qemu_options: []

@@ -1,0 +1,83 @@
+# Settings for ./run.py and webrtc/qemu_webrtc.py with an emulated Nexus 7
+# (2013, "flo", the asusflo machine). Copy this file, for example to
+# config.asusflo.yml, change what you like and pass it with --config FILE (or
+# CONFIG=FILE); every line but "board" may be left out. config.yml stays the
+# N900's.
+
+# Which device: n900 (the default, see config.example.yml),
+# i9300 or asusflo
+board: asusflo
+
+# The QEMU to start, built with the asusflo machine; a name is looked up in
+# PATH. Without one, the QEMU that setup.sh built in qemu/build.
+qemu:                           # for example ~/qemu/build/qemu-system-arm
+
+# RAM in MB. The tablet has 2048.
+memory: 2048
+
+# Speed of the processor, in million instructions per second: full (as fast
+# as this computer manages), 1000, 500 or 250, or exact. Those numbers keep
+# the tablet's clock in step with the wall clock; exact (about 500) runs on
+# virtual time only, so that what the tablet measures, GPU timing included,
+# is the same on every run and every computer, but its clock no longer
+# follows the wall clock: the viewer's picture and sound drift.
+cpu_speed: full
+
+# The Adreno 320: full (as fast as this computer draws) or device (its jobs take
+# as long as on the tablet's GPU, in the tablet's time; with cpu_speed: exact
+# for numbers that do not depend on this computer).
+gpu_speed: full
+
+# Where the tablet's disk is built and what it writes is kept: the eMMC is
+# made once from the factory image below (emmc-android.img) and the tablet's
+# changes go to emmc.qcow2 beside it. Every tablet needs a directory of its
+# own; delete it for a fresh one.
+images:
+  changes: ~/flo/jss15j         # for example ~/flo/jss15j
+
+# Android 4.3 (JSS15J): the folder of Google's factory image, unpacked
+# (razor-jss15j: boot.img, system.img and the rest). For Android 4.4.4 take
+# the KTU84P factory image (razor-ktu84p) and build: ktu84p, for Android
+# 6.0.1 MOB30X (razor-mob30x) build: mob30x, each with a directory of its
+# own in images.changes.
+android:
+  factory: ~/flo/razor-jss15j
+  boot:                         # another boot.img
+build: jss15j                   # jss15j, ktu84p or mob30x, checked against the image
+
+# USB Ethernet: an adapter on an OTG cable, plugged in a minute after the
+# start (Linux 3.4 switches the port to host mode on the cable's edge then).
+# QEMU's user network gives it an address, and Android uses it as its
+# connection. With it, adbd listens on TCP for this computer:
+#   adb connect 127.0.0.1:5590
+ethernet: true
+
+# The public key that adb uses on this computer, put into the tablet's
+# ramdisk copy so that it is allowed at once; it is only read. Without the
+# file, the tablet starts without adb over TCP (adb keygen makes a key).
+adb_key: ~/.android/adbkey.pub
+# The port on this computer. Ports 5555 to 5585 are where adb looks for
+# emulators by itself, which lists the tablet twice.
+adb_port: 5590
+
+# What charges the tablet: qi (a wireless charging pad), usb, or none
+charger: qi
+
+# A USB keyboard and mouse beside the Ethernet adapter, with a hub between
+# them. Android 4.4 shows a pointer; the asusflo has no touch screen yet.
+usb_input: true
+
+# Mainline Linux instead of Android, for example postmarketOS's kernel with
+# the tablet's device tree:
+#kernel:
+#  image: ~/flo/zImage
+#  dtb: ~/flo/qcom-apq8064-asus-nexus7-flo.dtb
+#  initrd: ~/flo/initramfs.cpio.gz
+#  options: [loglevel=7]
+#images:
+#  emmc: ~/flo/emmc.img         # the tablet's eMMC
+#  changes: ~/flo/mainline      # without it, the image stays unchanged
+
+# More options for QEMU, for example ["-display", "none"] or
+# ["-serial", "mon:stdio"] for the serial console
+qemu_options: []
