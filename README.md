@@ -241,16 +241,48 @@ photos. Your camera runs only while a program on the N900 uses one of its own.
 On a phone, the N900's main camera gets the one on the back and its front camera
 the other. Otherwise, programs see a test picture.
 
+## Other boards
+
+The same QEMU has two more devices, despite this project's name: the Samsung
+Galaxy S III (`-M i9300`, Exynos 4412 with a Mali-400 GPU) and the Nexus 7 of
+2013 (`-M asusflo`, Snapdragon APQ8064 with an Adreno 320 GPU). They run
+Android from the original firmware (CyanogenMod 11 or Samsung's own on the
+S III, Google's factory images 4.3, 4.4 and 6.0 on the Nexus 7) or mainline
+Linux. What is emulated, and how to start them by hand, is in QEMU's
+documentation, in the patches: `docs/system/arm/exynos.rst` and
+`docs/system/arm/asusflo.rst`.
+
+`run.py` starts them from a settings file like the N900's, with a `board:`
+line; it builds Android's disks from the firmware the first time:
+
+    cp config.i9300.example.yml config.i9300.yml      # and fill in its paths
+    ./run.py --config config.i9300.yml
+    ./run.py --config config.i9300.yml --print        # just the QEMU command
+    webrtc/qemu_webrtc.py --config config.i9300.yml   # in a web browser
+
+`config.asusflo.example.yml` is the same for the Nexus 7. `config.yml` stays the
+N900's, and `run.sh` only starts the N900. The web page takes its buttons from
+the device: Power, Menu, Home, Back and volume on the S III, Power and volume on
+the Nexus 7, where touches and keys reach Android through a USB touch screen
+and keyboard (`usb_input`), as its own touch controller is not emulated.
+`webrtc/qemu_webrtc.py --qmp SOCKET` shows any QEMU started with
+`-display dbus,p2p=yes`; `webrtc/n900_webrtc.py` is the same program.
+
+`tools/i9300/` and `tools/asusflo/` have what `run.py` uses to build the disks,
+and tests that boot mainline Linux on each device and run kmscube on its GPU
+(`test-kmscube.sh`, `test-asusflo.sh`), with the kernel and disk images in
+`images/i9300/` and `images/asusflo/`.
+
 ## How it works
 
 | Directory | Contents |
 |---|---|
-| `patches/qemu/` | OMAP3430 and N900 models with GPU and Wi-Fi chip, and a few general fixes |
+| `patches/qemu/` | OMAP3430 and N900 models with GPU and Wi-Fi chip, the Galaxy S III and Nexus 7 (2013), and a few general fixes |
 | `guest/` | Overlay for Maemo: OpenGL ES, camera, video, keyboard, Ethernet, "no SIM card" |
 | `https/` | Proxy that lets Maemo's browser open today's HTTPS sites |
 | `share/` | Server for the shared directory |
-| `webrtc/` | Access from a web browser |
-| `tools/` | Firmware unpacker, makers of disk images, C++ examples |
+| `webrtc/` | Access from a web browser, for each of the devices |
+| `tools/` | Firmware unpacker, makers of disk images, C++ examples; `i9300/` and `asusflo/` for the other devices |
 
 **Graphics.** By default, the SGX530 GPU is not used. Maemo's EGL and OpenGL ES
 libraries are replaced by ones that pass each call to the host's OpenGL ES
