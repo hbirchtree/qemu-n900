@@ -1,0 +1,470 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:58:44 +0100
+Subject: [PATCH] hw/dma/qcom_bam: Move data for peripheral pipes
+
+Give the BAM model its data path for pipes connected to a peripheral.
+Software posts 8-byte descriptors (address, size, flags) in a pipe's
+descriptor FIFO by writing the end offset to P_EVNT_REG; the peripheral
+moves data with qcom_bam_produce() and qcom_bam_consume(), which fill or
+drain the posted buffers, advance P_SW_OFSTS and raise the pipe's
+"descriptor done" (INT flag) and "end of transfer" (EOT) interrupts.  A
+producer ending a transfer in the middle of a buffer completes it with
+its size updated and EOT set, as the hardware does.  The per-pipe
+interrupts are summarised in IRQ_SRCS(_EE) and on the BAM's line;
+peripherals learn of new descriptors through a notifier.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/dma/qcom_bam.c         | 293 ++++++++++++++++++++++++++++++++++++--
+ hw/dma/trace-events       |   3 +
+ include/hw/dma/qcom_bam.h |  33 +++++
+ 3 files changed, 318 insertions(+), 11 deletions(-)
+
+diff --git a/hw/dma/qcom_bam.c b/hw/dma/qcom_bam.c
+index a7ce89e..0e2fdaa 100644
+--- a/hw/dma/qcom_bam.c
++++ b/hw/dma/qcom_bam.c
+@@ -1,13 +1,19 @@
+ /*
+  * Qualcomm BAM (bus access manager) DMA engine, v1.3
+  *
+- * BAMs move data between peripherals (or memory) and descriptor FIFOs in
+- * memory, one pipe per direction.  This model has the register file of a
+- * v1.3 BAM as Linux sees it: the revision and the number of pipes and
+- * execution environments, a software reset that completes at once, and
+- * the global and per-pipe registers keeping what is written.  No data is
+- * moved and no interrupts are raised: a BAM that peripherals of the board
+- * do not use only needs to be found and initialised.
++ * BAMs move data between peripherals (or memory) and buffers described by
++ * descriptor FIFOs in memory, one pipe per direction.  Software writes
++ * 8-byte descriptors (address, size, flags) into a pipe's FIFO and posts
++ * them by writing the new end offset to P_EVNT_REG; the BAM reports its
++ * progress in P_SW_OFSTS and raises per-pipe interrupts when descriptors
++ * asking for one complete (INT) and when a transfer ends (EOT).
++ *
++ * This is the v1.3 layout (pipe controls at 0x80 n, pipe FIFO registers
++ * at 0x1000 + 0x40 n, global registers from 0xf80, per execution
++ * environment interrupt registers from 0x1800).  Peripherals connected to
++ * a pipe move data with qcom_bam_produce()/qcom_bam_consume() and learn of
++ * new descriptors through a notifier; data moves at once.  BAM-to-BAM
++ * and system (memory-to-memory) mode pipes are not modelled.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+  *
+@@ -16,40 +22,284 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/dma/qcom_bam.h"
++#include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+ #include "qapi/error.h"
+ #include "qemu/module.h"
++#include "system/address-spaces.h"
++#include "trace.h"
+ 
+-/* v1.3 layout: pipe controls at 0x80 n, global registers from 0xf80 */
+ #define BAM_CTRL            0xf80
+ #define BAM_CTRL_SW_RST     BIT(0)
+ #define BAM_REVISION        0xf84
++#define BAM_IRQ_SRCS        0xf8c
++#define BAM_IRQ_SRCS_MSK    0xf90
++#define BAM_IRQ_STTS        0xf94
++#define BAM_IRQ_CLR         0xf98
++#define BAM_IRQ_EN          0xf9c
++#define BAM_IRQ_SRCS_UNMASKED 0xfb0
+ #define BAM_NUM_PIPES       0xfbc
++#define BAM_IRQ_SRCS_EE(n)  (0x1800 + 0x80 * (n))
++#define BAM_IRQ_SRCS_MSK_EE(n) (0x1804 + 0x80 * (n))
++#define BAM_IRQ_SRCS_UNMASKED_EE(n) (0x1808 + 0x80 * (n))
++#define BAM_IRQ_BAM         BIT(31)
++
++/* per pipe, at 0x80 n */
++#define P_CTRL              0x00
++#define P_RST               0x04
++#define P_IRQ_STTS          0x10
++#define P_IRQ_CLR           0x14
++#define P_IRQ_EN            0x18
++/* per pipe, at 0x1000 + 0x40 n */
++#define P_SW_OFSTS          0x00
++#define P_EVNT_REG          0x18
++#define P_DESC_FIFO_ADDR    0x1c
++#define P_FIFO_SIZES        0x20
++
++#define P_IRQ_PRCSD_DESC    BIT(0)
++#define P_IRQ_TRNSFR_END    BIT(5)
++
++#define DESC_FLAG_INT       BIT(15)
++#define DESC_FLAG_EOT       BIT(14)
++
++#define PREG(s, n, r)       ((s)->regs[(0x80 * (n) + (r)) / 4])
++#define PFREG(s, n, r)      ((s)->regs[(0x1000 + 0x40 * (n) + (r)) / 4])
++#define GREG(s, r)          ((s)->regs[(r) / 4])
++
++static uint32_t qcom_bam_pipe_srcs(QcomBamState *s)
++{
++    uint32_t srcs = 0;
++    int i;
++
++    for (i = 0; i < s->num_pipes; i++) {
++        if (PREG(s, i, P_IRQ_STTS) & PREG(s, i, P_IRQ_EN)) {
++            srcs |= BIT(i);
++        }
++    }
++    if (GREG(s, BAM_IRQ_STTS) & GREG(s, BAM_IRQ_EN)) {
++        srcs |= BAM_IRQ_BAM;
++    }
++    return srcs;
++}
++
++static void qcom_bam_update(QcomBamState *s)
++{
++    qemu_set_irq(s->irq, !!(qcom_bam_pipe_srcs(s) &
++                            GREG(s, BAM_IRQ_SRCS_MSK_EE(0))));
++}
++
++void qcom_bam_set_notify(QcomBamState *s, QcomBamNotify *fn, void *opaque)
++{
++    s->notify = fn;
++    s->notify_opaque = opaque;
++}
++
++static uint32_t qcom_bam_fifo_size(QcomBamState *s, int pipe)
++{
++    return PFREG(s, pipe, P_FIFO_SIZES) & 0xffff;
++}
++
++/* The descriptor at the pipe's offset, if one is posted */
++static bool qcom_bam_desc(QcomBamState *s, int pipe, uint32_t *addr,
++                          uint32_t *size, uint16_t *flags)
++{
++    QcomBamPipe *p = &s->pipe[pipe];
++    uint32_t evnt = PFREG(s, pipe, P_EVNT_REG) & 0xffff;
++    uint8_t d[8];
++
++    if (pipe >= s->num_pipes || !qcom_bam_fifo_size(s, pipe) ||
++        p->sw_ofs == evnt) {
++        return false;
++    }
++    address_space_read(&s->dma_as, PFREG(s, pipe, P_DESC_FIFO_ADDR) +
++                       p->sw_ofs, MEMTXATTRS_UNSPECIFIED, d, sizeof(d));
++    *addr = ldl_le_p(d);
++    *size = lduw_le_p(d + 4);
++    *flags = lduw_le_p(d + 6);
++    return true;
++}
++
++static void qcom_bam_complete(QcomBamState *s, int pipe, uint16_t flags,
++                              bool eot)
++{
++    QcomBamPipe *p = &s->pipe[pipe];
++
++    p->done = 0;
++    p->sw_ofs = (p->sw_ofs + 8) % qcom_bam_fifo_size(s, pipe);
++    PFREG(s, pipe, P_SW_OFSTS) = p->sw_ofs;
++    if (flags & DESC_FLAG_INT) {
++        PREG(s, pipe, P_IRQ_STTS) |= P_IRQ_PRCSD_DESC;
++    }
++    if (eot) {
++        PREG(s, pipe, P_IRQ_STTS) |= P_IRQ_TRNSFR_END;
++    }
++    qcom_bam_update(s);
++}
++
++size_t qcom_bam_available(QcomBamState *s, int pipe)
++{
++    uint32_t addr, size;
++    uint16_t flags;
++
++    /* the current descriptor only: enough to keep data moving */
++    if (!qcom_bam_desc(s, pipe, &addr, &size, &flags)) {
++        return 0;
++    }
++    return size - s->pipe[pipe].done;
++}
++
++size_t qcom_bam_produce(QcomBamState *s, int pipe, const uint8_t *buf,
++                        size_t len, bool eot)
++{
++    QcomBamPipe *p = &s->pipe[pipe];
++    size_t moved = 0;
++    uint32_t addr, size;
++    uint16_t flags;
++
++    while (qcom_bam_desc(s, pipe, &addr, &size, &flags)) {
++        size_t n = MIN(len - moved, size - p->done);
++
++        address_space_write(&s->dma_as, addr + p->done,
++                            MEMTXATTRS_UNSPECIFIED, buf + moved, n);
++        p->done += n;
++        moved += n;
++        if (moved == len && eot) {
++            /* the transfer ends here: report how much the buffer got */
++            uint8_t d[4];
++            hwaddr da = PFREG(s, pipe, P_DESC_FIFO_ADDR) + p->sw_ofs + 4;
++
++            stw_le_p(d, p->done);
++            stw_le_p(d + 2, flags | DESC_FLAG_EOT);
++            address_space_write(&s->dma_as, da, MEMTXATTRS_UNSPECIFIED,
++                                d, 4);
++            trace_qcom_bam_desc(pipe, addr, p->done, flags | DESC_FLAG_EOT);
++            qcom_bam_complete(s, pipe, flags, true);
++            break;
++        }
++        if (p->done == size) {
++            trace_qcom_bam_desc(pipe, addr, size, flags);
++            qcom_bam_complete(s, pipe, flags, flags & DESC_FLAG_EOT);
++        }
++        if (moved == len) {
++            break;
++        }
++    }
++    return moved;
++}
++
++size_t qcom_bam_consume(QcomBamState *s, int pipe, uint8_t *buf, size_t len,
++                        bool *eot)
++{
++    QcomBamPipe *p = &s->pipe[pipe];
++    size_t moved = 0;
++    uint32_t addr, size;
++    uint16_t flags;
++
++    *eot = false;
++    while (moved < len && qcom_bam_desc(s, pipe, &addr, &size, &flags)) {
++        size_t n = MIN(len - moved, size - p->done);
++
++        address_space_read(&s->dma_as, addr + p->done,
++                           MEMTXATTRS_UNSPECIFIED, buf + moved, n);
++        p->done += n;
++        moved += n;
++        if (p->done == size) {
++            trace_qcom_bam_desc(pipe, addr, size, flags);
++            qcom_bam_complete(s, pipe, flags, flags & DESC_FLAG_EOT);
++            if (flags & DESC_FLAG_EOT) {
++                *eot = true;
++                break;
++            }
++        }
++    }
++    return moved;
++}
+ 
+ static uint64_t qcom_bam_read(void *opaque, hwaddr offset, unsigned size)
+ {
+     QcomBamState *s = opaque;
++    uint32_t srcs;
+ 
+     switch (offset) {
+     case BAM_REVISION:
+         return s->revision | (s->num_ees << 8);
+     case BAM_NUM_PIPES:
+         return s->num_pipes;
++    case BAM_IRQ_SRCS:
++    case BAM_IRQ_SRCS_UNMASKED:
++    case BAM_IRQ_SRCS_EE(0):
++    case BAM_IRQ_SRCS_UNMASKED_EE(0):
++        srcs = qcom_bam_pipe_srcs(s);
++        if (offset == BAM_IRQ_SRCS_EE(0) || offset == BAM_IRQ_SRCS) {
++            srcs &= GREG(s, offset + 4);
++        }
++        return srcs;
+     default:
+         return s->regs[offset / 4];
+     }
+ }
+ 
++static void qcom_bam_reset_pipe(QcomBamState *s, int pipe)
++{
++    s->pipe[pipe].sw_ofs = 0;
++    s->pipe[pipe].done = 0;
++    PFREG(s, pipe, P_SW_OFSTS) = 0;
++    PFREG(s, pipe, P_EVNT_REG) = 0;
++    PREG(s, pipe, P_IRQ_STTS) = 0;
++}
++
+ static void qcom_bam_write(void *opaque, hwaddr offset, uint64_t value,
+                            unsigned size)
+ {
+     QcomBamState *s = opaque;
++    int pipe;
+ 
+-    if (offset == BAM_CTRL) {
++    if (offset < 0x80 * s->num_pipes) {
++        pipe = offset / 0x80;
++        switch (offset % 0x80) {
++        case P_RST:
++            if (value & 1) {
++                qcom_bam_reset_pipe(s, pipe);
++            }
++            break;
++        case P_IRQ_CLR:
++            PREG(s, pipe, P_IRQ_STTS) &= ~value;
++            break;
++        case P_IRQ_STTS:
++            return;
++        }
++        s->regs[offset / 4] = value;
++        qcom_bam_update(s);
++        return;
++    }
++    if (offset >= 0x1000 && offset < 0x1000 + 0x40 * s->num_pipes) {
++        pipe = (offset - 0x1000) / 0x40;
++        if ((offset - 0x1000) % 0x40 == P_SW_OFSTS) {
++            return;     /* the BAM's own */
++        }
++        s->regs[offset / 4] = value;
++        if ((offset - 0x1000) % 0x40 == P_EVNT_REG && s->notify) {
++            s->notify(s->notify_opaque, pipe);
++        }
++        return;
++    }
++    switch (offset) {
++    case BAM_CTRL:
++        if (value & BAM_CTRL_SW_RST) {
++            for (pipe = 0; pipe < s->num_pipes; pipe++) {
++                qcom_bam_reset_pipe(s, pipe);
++            }
++        }
+         value &= ~BAM_CTRL_SW_RST;      /* resets complete at once */
++        break;
++    case BAM_IRQ_CLR:
++        GREG(s, BAM_IRQ_STTS) &= ~value;
++        qcom_bam_update(s);
++        return;
+     }
+     s->regs[offset / 4] = value;
++    qcom_bam_update(s);
+ }
+ 
+ static const MemoryRegionOps qcom_bam_ops = {
+@@ -65,16 +315,22 @@ static void qcom_bam_reset(DeviceState *dev)
+     QcomBamState *s = QCOM_BAM(dev);
+ 
+     memset(s->regs, 0, s->size);
++    memset(s->pipe, 0, sizeof(s->pipe));
++    qemu_set_irq(s->irq, 0);
+ }
+ 
+ static void qcom_bam_realize(DeviceState *dev, Error **errp)
+ {
+     QcomBamState *s = QCOM_BAM(dev);
+ 
+-    if (!s->num_pipes || s->size < 0x1000 + 0x40 * s->num_pipes) {
+-        error_setg(errp, "size too small for %u pipes", s->num_pipes);
++    if (!s->num_pipes || s->num_pipes > QCOM_BAM_MAX_PIPES ||
++        s->size < 0x1a00) {
++        error_setg(errp, "num-pipes must be 1 to %d, size at least 0x1a00",
++                   QCOM_BAM_MAX_PIPES);
+         return;
+     }
++    address_space_init(&s->dma_as, s->dma_mr ? s->dma_mr : get_system_memory(),
++                       "qcom-bam-dma");
+     s->num_regs = s->size / 4;
+     s->regs = g_new0(uint32_t, s->num_regs);
+     memory_region_init_io(&s->iomem, OBJECT(s), &qcom_bam_ops, s,
+@@ -83,6 +339,17 @@ static void qcom_bam_realize(DeviceState *dev, Error **errp)
+     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
+ }
+ 
++static const VMStateDescription vmstate_qcom_bam_pipe = {
++    .name = "qcom-bam/pipe",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(sw_ofs, QcomBamPipe),
++        VMSTATE_UINT32(done, QcomBamPipe),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_qcom_bam = {
+     .name = TYPE_QCOM_BAM,
+     .version_id = 1,
+@@ -90,6 +357,8 @@ static const VMStateDescription vmstate_qcom_bam = {
+     .fields = (const VMStateField[]) {
+         VMSTATE_VARRAY_UINT32(regs, QcomBamState, num_regs, 0,
+                               vmstate_info_uint32, uint32_t),
++        VMSTATE_STRUCT_ARRAY(pipe, QcomBamState, QCOM_BAM_MAX_PIPES, 1,
++                             vmstate_qcom_bam_pipe, QcomBamPipe),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -99,6 +368,8 @@ static const Property qcom_bam_properties[] = {
+     DEFINE_PROP_UINT32("num-ees", QcomBamState, num_ees, 4),
+     DEFINE_PROP_UINT32("revision", QcomBamState, revision, 0x13),
+     DEFINE_PROP_UINT32("size", QcomBamState, size, 0x2000),
++    DEFINE_PROP_LINK("dma-memory", QcomBamState, dma_mr, TYPE_MEMORY_REGION,
++                     MemoryRegion *),
+ };
+ 
+ static void qcom_bam_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/dma/trace-events b/hw/dma/trace-events
+index 4c09790..23d212c 100644
+--- a/hw/dma/trace-events
++++ b/hw/dma/trace-events
+@@ -47,3 +47,6 @@ pl330_iomem_read(uint32_t addr, uint32_t data) "addr: 0x%08"PRIx32" data: 0x%08"
+ 
+ # xilinx_axidma.c
+ xilinx_axidma_loading_desc_fail(uint32_t res) "error:%u"
++
++# qcom_bam.c
++qcom_bam_desc(int pipe, uint32_t addr, uint32_t size, uint32_t flags) "pipe %d buffer 0x%08x size %u flags 0x%x done"
+diff --git a/include/hw/dma/qcom_bam.h b/include/hw/dma/qcom_bam.h
+index 089698b..a1b3f75 100644
+--- a/include/hw/dma/qcom_bam.h
++++ b/include/hw/dma/qcom_bam.h
+@@ -15,11 +15,25 @@
+ #define TYPE_QCOM_BAM "qcom-bam"
+ OBJECT_DECLARE_SIMPLE_TYPE(QcomBamState, QCOM_BAM)
+ 
++#define QCOM_BAM_MAX_PIPES  32
++
++/* Called when software posts descriptors on @pipe */
++typedef void QcomBamNotify(void *opaque, int pipe);
++
++typedef struct QcomBamPipe {
++    uint32_t sw_ofs;        /* offset of the descriptor being processed */
++    uint32_t done;          /* bytes moved for that descriptor so far */
++} QcomBamPipe;
++
+ struct QcomBamState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion iomem;
++    MemoryRegion *dma_mr;
++    AddressSpace dma_as;
+     qemu_irq irq;
++    QcomBamNotify *notify;
++    void *notify_opaque;
+ 
+     uint32_t num_pipes;
+     uint32_t num_ees;
+@@ -27,6 +41,25 @@ struct QcomBamState {
+     uint32_t size;
+     uint32_t num_regs;
+     uint32_t *regs;
++    QcomBamPipe pipe[QCOM_BAM_MAX_PIPES];
+ };
+ 
++/* Let a peripheral learn when descriptors are posted */
++void qcom_bam_set_notify(QcomBamState *s, QcomBamNotify *fn, void *opaque);
++
++/*
++ * Peripheral side of a pipe.  Producing moves data from the peripheral
++ * into the buffers of the posted descriptors and returns how much fitted;
++ * @eot ends the transfer with the last byte given (a partly filled
++ * descriptor completes with its size updated).  Consuming takes data from
++ * the posted descriptors, at most @len bytes, and sets *@eot when a
++ * descriptor flagged as the end of a transfer completes.
++ */
++size_t qcom_bam_produce(QcomBamState *s, int pipe, const uint8_t *buf,
++                        size_t len, bool eot);
++size_t qcom_bam_consume(QcomBamState *s, int pipe, uint8_t *buf, size_t len,
++                        bool *eot);
++/* Bytes left in the descriptors posted on @pipe */
++size_t qcom_bam_available(QcomBamState *s, int pipe);
++
+ #endif /* HW_DMA_QCOM_BAM_H */

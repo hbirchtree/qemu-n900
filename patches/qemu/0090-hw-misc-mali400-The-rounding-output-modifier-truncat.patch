@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 04:11:58 +0100
+Subject: [PATCH] hw/misc/mali400: The rounding output modifier truncates
+
+Output modifier 3 of the fragment shader units rounds towards zero.
+Lima lowers ftrunc to it, and Mali's own compiler uses it for int(); the
+model rounded to nearest, so int(x * 3.99) picked the wrong uniform array
+element for half of each band.  Measured on a Galaxy S III.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index f3fefc0..f85cb33 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1083,7 +1083,8 @@ static inline float pp_outmod(float v, int mod)
+     case 2:
+         return MAX(v, 0.0f);
+     case 3:
+-        return rintf(v);
++        /* truncation: Lima lowers ftrunc to it, Mali's compiler int() */
++        return truncf(v);
+     default:
+         return v;
+     }

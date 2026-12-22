@@ -1,0 +1,784 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:40:23 +0100
+Subject: [PATCH] hw/arm: Add Exynos4412 SoC
+
+The Exynos4412 has four Cortex-A9 cores with TrustZone.  Phones run Linux
+in the non-secure world under Samsung's secure monitor, and the device
+tree says so (samsung,secure-firmware), so Linux makes monitor calls for
+secondary core boot, L2 cache control and idle.  A small stand-in for the
+boot ROM and monitor, in the iROM at 0, answers them:
+
+ - board setup for the boot core installs the monitor vectors and enters
+   the non-secure world before QEMU's boot loader jumps to the kernel;
+ - secondary cores, powered up through the PMU, start at the reset
+   vector, enable their GIC CPU interface, wait for Linux to store their
+   entry point in non-secure iRAM (0x0204f01c + 4 * core) and enter it in
+   non-secure SVC;
+ - SMC calls set up and control the L2 cache controller, idle in WFI or
+   do nothing, as the call requires.
+
+Devices are wired to the GIC at 0x10480000/0x10490000 (banks 0x4000
+apart) or the interrupt combiner as in Linux's exynos4412 device tree.
+New for the 4412 are the PMU, clock controller, pin controllers, MIPI DSI
+master and a four-timer MCT whose local timers are PPI 12; UARTs, I2C,
+PWM, RTC, SDHCI, FIMD, PL330, EHCI and RNG are the Exynos4210 models.
+The rest of the peripheral space reads as zero.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c         | 645 ++++++++++++++++++++++++++++++++++++
+ hw/arm/meson.build          |   2 +-
+ include/hw/arm/exynos4412.h |  77 +++++
+ 3 files changed, 723 insertions(+), 1 deletion(-)
+ create mode 100644 hw/arm/exynos4412.c
+ create mode 100644 include/hw/arm/exynos4412.h
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+new file mode 100644
+index 0000000..5e5fa35
+--- /dev/null
++++ b/hw/arm/exynos4412.c
+@@ -0,0 +1,645 @@
++/*
++ * Samsung Exynos4412 SoC
++ *
++ * Four Cortex-A9 cores with TrustZone.  As on phones, Linux runs in the
++ * non-secure world under Samsung's secure monitor; a small stand-in for
++ * the boot ROM and monitor in the iROM answers the monitor calls Linux
++ * makes (secondary core boot, L2 cache set-up, idle).
++ *
++ * Interrupts: devices are wired to the GIC at 0x10480000/0x10490000
++ * (per-CPU banks 0x4000 apart) as in the Linux device tree; a few go
++ * through the interrupt combiner, whose 20 groups feed GIC SPIs.
++ *
++ * Peripherals shared with the Exynos4210 (UART, I2C, MCT, PWM, RTC,
++ * SDHCI, FIMD, PL330, EHCI, RNG) reuse its models; the clock and power
++ * controllers and the pin controllers are 4412 specific.  Everything else
++ * in the peripheral space reads as zero and ignores writes.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/units.h"
++#include "exec/tswap.h"
++#include "hw/core/irq.h"
++#include "hw/core/loader.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/arm/exynos4210.h"
++#include "hw/arm/exynos4412.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/unimp.h"
++#include "hw/sd/sdhci.h"
++#include "hw/usb/hcd-ehci.h"
++#include "system/address-spaces.h"
++#include "system/system.h"
++#include "target/arm/cpu-qom.h"
++#include "target/arm/cpu.h"
++
++#define EXYNOS4412_IROM_MIRROR_ADDR     0x02000000
++#define EXYNOS4412_CHIPID_ADDR          0x10000000
++#define EXYNOS4412_PMU_ADDR             0x10020000
++#define EXYNOS4412_CMU_ADDR             0x10030000
++#define EXYNOS4412_MCT_ADDR             0x10050000
++#define EXYNOS4412_RTC_ADDR             0x10070000
++#define EXYNOS4412_COMBINER_ADDR        0x10440000
++#define EXYNOS4412_GIC_CPU_ADDR         0x10480000
++#define EXYNOS4412_GIC_DIST_ADDR        0x10490000
++#define EXYNOS4412_A9MP_ADDR            0x10500000
++#define EXYNOS4412_L2C_ADDR             0x10502000
++#define EXYNOS4412_RNG_ADDR             0x10830400
++#define EXYNOS4412_FIMD0_ADDR           0x11c00000
++#define EXYNOS4412_DSIM0_ADDR           0x11c80000
++#define EXYNOS4412_SDHCI_ADDR(n)        (0x12510000 + 0x10000 * (n))
++#define EXYNOS4412_EHCI_ADDR            0x12580000
++#define EXYNOS4412_PDMA0_ADDR           0x12680000
++#define EXYNOS4412_PDMA1_ADDR           0x12690000
++#define EXYNOS4412_MDMA_ADDR            0x12850000
++#define EXYNOS4412_UART_ADDR(n)         (0x13800000 + 0x10000 * (n))
++#define EXYNOS4412_I2C_ADDR(n)          (0x13860000 + 0x10000 * (n))
++#define EXYNOS4412_PWM_ADDR             0x139d0000
++
++static const hwaddr exynos4412_pinctrl_addr[EXYNOS4412_NUM_PINCTRL] = {
++    0x11400000, 0x11000000, 0x03860000, 0x106e0000,
++};
++
++/* GIC SPI numbers (interrupt ID - 32) */
++#define SPI_MCT_G0          57
++#define SPI_UART(n)         (52 + (n))
++#define SPI_I2C(n)          ((n) < 8 ? 58 + (n) : 93)
++#define SPI_SDHCI(n)        (73 + (n))
++#define SPI_PWM(n)          (37 + (n))
++#define SPI_RTC_ALARM       44
++#define SPI_RTC_TIC         45
++#define SPI_PDMA0           35
++#define SPI_PDMA1           36
++#define SPI_MDMA            34
++#define SPI_USB_HOST        70
++#define SPI_DSIM0           79
++#define SPI_GPIO_LEFT       47      /* pinctrl 0 */
++#define SPI_GPIO_RIGHT      46      /* pinctrl 1 */
++#define SPI_GPIO_C2C        72      /* pinctrl 3 */
++#define SPI_EINT(n)         (16 + (n))  /* wake-up EINT 0-15 */
++#define SPI_EINT_16_31      32
++
++/* Combiner groups and the SPIs they drive */
++#define COMBINER_NUM_GROUPS 20
++static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
++    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 107, 108, 48, 42,
++};
++#define COMBINER_GPIO_AUDIO 10, 0   /* pinctrl 2 */
++#define COMBINER_FIMD0      11      /* bits 0-2: fifo, vsync, lcd_sys */
++#define COMBINER_MCT_G(n)   12, 4 + (n)
++
++/* MCT local timers are a per-CPU interrupt, PPI 12 (ID 28) */
++#define PPI_MCT_LOCAL       12
++
++#define GIC_NIRQ            (EXYNOS4412_GIC_NUM_SPI + GIC_INTERNAL)
++
++/*
++ * Boot ROM and secure monitor stand-in, loaded at 0x00000000.  Built from
++ * this source (GNU as):
++ *
++ *  _start:                     @ reset: secondary cores start here
++ *      b   secondary_reset
++ *      b   . (x7)
++ *  monitor_vectors:            @ MVBAR
++ *      b   . ; b . ; b smc_handler ; b . (x5)
++ *  board_setup:                @ called on CPU0 by QEMU's boot loader
++ *      mov r12, lr
++ *      bl  secure_init
++ *      SCR |= NS | FW | AW
++ *      isb ; mov r0, #0 ; smc #0   @ enter non-secure state
++ *      bx  r12
++ *  secure_init:
++ *      MVBAR = monitor_vectors ; NSACR |= CP10 | CP11 | NS_SMP | TL ; isb
++ *      bx  lr
++ *  secondary_reset:
++ *      bl  secure_init
++ *      r4 = MPIDR & 3 ; r5 = 0x0204f01c + 4 * r4  (sysram_ns boot address)
++ *      r6 = 0x10480000 + 0x4000 * r4  (this core's GIC CPU interface)
++ *      GICC_PMR = 0xff ; GICC_CTLR = 1
++ *  1:  r7 = [r5] ; if (r7 == 0) { wfi ; b 1b }
++ *      cps #MON ; SCR = NS | FW | AW ; isb ; SPSR = SVC, AIF masked
++ *      lr = r7 ; movs pc, lr       @ enter Linux in non-secure SVC
++ *  smc_handler:                @ r0 = command, r1-r3 = arguments
++ *      L2X0CTRL (-21):   L2C[0x100] = r1
++ *      L2X0SETUP1 (-22): L2C[0x108] = r1 ; L2C[0x10c] = r2 ; L2C[0xf60] = r3
++ *      L2X0SETUP2 (-23): L2C[0x104] = r2 ; L2C[0xf80] = r1
++ *      L2X0INVALL (-24): L2C[0x77c] = 0xffff
++ *      L2X0DEBUG (-25):  L2C[0xf40] = r1
++ *      CPU0AFTR (-5), SLEEP (-3): dsb ; wfi
++ *      anything else (CPU1BOOT, C15RESUME, ...): nothing
++ *      r0 = 0 ; movs pc, lr
++ */
++static const uint32_t exynos4412_irom[] = {
++    /* _start */
++    0xea00001f, /* 0000: b 84 <secondary_reset>               */
++    0xeafffffe, /* 0004: b 4                                  */
++    0xeafffffe, /* 0008: b 8                                  */
++    0xeafffffe, /* 000c: b c                                  */
++    0xeafffffe, /* 0010: b 10                                 */
++    0xeafffffe, /* 0014: b 14                                 */
++    0xeafffffe, /* 0018: b 18                                 */
++    0xeafffffe, /* 001c: b 1c                                 */
++    /* monitor_vectors */
++    0xeafffffe, /* 0020: b 20                                 */
++    0xeafffffe, /* 0024: b 24                                 */
++    0xea00002d, /* 0028: b e4 <smc_handler>                   */
++    0xeafffffe, /* 002c: b 2c                                 */
++    0xeafffffe, /* 0030: b 30                                 */
++    0xeafffffe, /* 0034: b 34                                 */
++    0xeafffffe, /* 0038: b 38                                 */
++    0xeafffffe, /* 003c: b 3c                                 */
++    /* board_setup */
++    0xe1a0c00e, /* 0040: mov ip, lr                           */
++    0xeb000006, /* 0044: bl 64 <secure_init>                  */
++    0xee110f11, /* 0048: mrc 15, 0, r0, cr1, cr1, {0}         */
++    0xe3800031, /* 004c: orr r0, r0, #0x31                    */
++    0xee010f11, /* 0050: mcr 15, 0, r0, cr1, cr1, {0}         */
++    0xf57ff06f, /* 0054: isb sy                               */
++    0xe3a00000, /* 0058: mov r0, #0                           */
++    0xe1600070, /* 005c: smc 0                                */
++    0xe12fff1c, /* 0060: bx ip                                */
++    /* secure_init */
++    0xe24f004c, /* 0064: sub r0, pc, #76  (monitor_vectors)   */
++    0xee0c0f30, /* 0068: mcr 15, 0, r0, cr12, cr0, {1}        */
++    0xee110f51, /* 006c: mrc 15, 0, r0, cr1, cr1, {2}         */
++    0xe3800b03, /* 0070: orr r0, r0, #0xc00                   */
++    0xe3800806, /* 0074: orr r0, r0, #0x60000                 */
++    0xee010f51, /* 0078: mcr 15, 0, r0, cr1, cr1, {2}         */
++    0xf57ff06f, /* 007c: isb sy                               */
++    0xe12fff1e, /* 0080: bx lr                                */
++    /* secondary_reset */
++    0xebfffff6, /* 0084: bl 64 <secure_init>                  */
++    0xee104fb0, /* 0088: mrc 15, 0, r4, cr0, cr0, {5}         */
++    0xe2044003, /* 008c: and r4, r4, #3                       */
++    0xe59f50e0, /* 0090: ldr r5, [pc, #224]  (0x178)          */
++    0xe0855104, /* 0094: add r5, r5, r4, lsl #2               */
++    0xe59f60dc, /* 0098: ldr r6, [pc, #220]  (0x17c)          */
++    0xe0866704, /* 009c: add r6, r6, r4, lsl #14              */
++    0xe3a000ff, /* 00a0: mov r0, #255                         */
++    0xe5860004, /* 00a4: str r0, [r6, #4]                     */
++    0xe3a00001, /* 00a8: mov r0, #1                           */
++    0xe5860000, /* 00ac: str r0, [r6]                         */
++    0xe5957000, /* 00b0: ldr r7, [r5]                         */
++    0xe3570000, /* 00b4: cmp r7, #0                           */
++    0x1a000001, /* 00b8: bne c4                               */
++    0xe320f003, /* 00bc: wfi                                  */
++    0xeafffffa, /* 00c0: b b0                                 */
++    0xf1020016, /* 00c4: cps #22                              */
++    0xe3a00031, /* 00c8: mov r0, #0x31                        */
++    0xee010f11, /* 00cc: mcr 15, 0, r0, cr1, cr1, {0}         */
++    0xf57ff06f, /* 00d0: isb sy                               */
++    0xe30001d3, /* 00d4: movw r0, #0x1d3                      */
++    0xe16ff000, /* 00d8: msr SPSR_fsxc, r0                    */
++    0xe1a0e007, /* 00dc: mov lr, r7                           */
++    0xe1b0f00e, /* 00e0: movs pc, lr                          */
++    /* smc_handler */
++    0xe3700015, /* 00e4: cmn r0, #21                          */
++    0x059fc090, /* 00e8: ldreq ip, [pc, #144]  (0x180)        */
++    0x058c1100, /* 00ec: streq r1, [ip, #256]                 */
++    0x0a00001b, /* 00f0: beq 164 <smc_done>                   */
++    0xe3700016, /* 00f4: cmn r0, #22                          */
++    0x059fc080, /* 00f8: ldreq ip, [pc, #128]  (0x180)        */
++    0x058c1108, /* 00fc: streq r1, [ip, #264]                 */
++    0x058c210c, /* 0100: streq r2, [ip, #268]                 */
++    0x028ccc0f, /* 0104: addeq ip, ip, #3840                  */
++    0x058c3060, /* 0108: streq r3, [ip, #96]                  */
++    0x0a000014, /* 010c: beq 164 <smc_done>                   */
++    0xe3700017, /* 0110: cmn r0, #23                          */
++    0x059fc064, /* 0114: ldreq ip, [pc, #100]  (0x180)        */
++    0x058c2104, /* 0118: streq r2, [ip, #260]                 */
++    0x028ccc0f, /* 011c: addeq ip, ip, #3840                  */
++    0x058c1080, /* 0120: streq r1, [ip, #128]                 */
++    0x0a00000e, /* 0124: beq 164 <smc_done>                   */
++    0xe3700018, /* 0128: cmn r0, #24                          */
++    0x059fc04c, /* 012c: ldreq ip, [pc, #76]  (0x180)         */
++    0x059f104c, /* 0130: ldreq r1, [pc, #76]  (0x184)         */
++    0x028ccc07, /* 0134: addeq ip, ip, #1792                  */
++    0x058c107c, /* 0138: streq r1, [ip, #124]                 */
++    0x0a000008, /* 013c: beq 164 <smc_done>                   */
++    0xe3700019, /* 0140: cmn r0, #25                          */
++    0x059fc034, /* 0144: ldreq ip, [pc, #52]  (0x180)         */
++    0x028ccc0f, /* 0148: addeq ip, ip, #3840                  */
++    0x058c1040, /* 014c: streq r1, [ip, #64]                  */
++    0x0a000003, /* 0150: beq 164 <smc_done>                   */
++    0xe3700005, /* 0154: cmn r0, #5                           */
++    0x0a000003, /* 0158: beq 16c <smc_idle>                   */
++    0xe3700003, /* 015c: cmn r0, #3                           */
++    0x0a000001, /* 0160: beq 16c <smc_idle>                   */
++    /* smc_done */
++    0xe3a00000, /* 0164: mov r0, #0                           */
++    0xe1b0f00e, /* 0168: movs pc, lr                          */
++    /* smc_idle */
++    0xf57ff04f, /* 016c: dsb sy                               */
++    0xe320f003, /* 0170: wfi                                  */
++    0xeafffffa, /* 0174: b 164 <smc_done>                     */
++    /* literal pool */
++    0x0204f01c, /* 0178: sysram_ns + 0x1c: boot addresses     */
++    EXYNOS4412_GIC_CPU_ADDR, /* 017c                          */
++    EXYNOS4412_L2C_ADDR, /* 0180                              */
++    0x0000ffff, /* 0184                                       */
++};
++
++QEMU_BUILD_BUG_ON(sizeof(exynos4412_irom) != 0x188);
++
++/* Chip ID block: product ID (Exynos4412 rev 1.1), package, operating mode */
++#define EXYNOS4412_PRO_ID   0xe4412211
++#define EXYNOS4412_OM_XUSBXTI 0x1   /* XOM[0]: fin_pll from XUSBXTI */
++
++static uint64_t exynos4412_chipid_read(void *opaque, hwaddr offset,
++                                       unsigned size)
++{
++    switch (offset) {
++    case 0x0:
++        return EXYNOS4412_PRO_ID;
++    case 0x8:
++        return EXYNOS4412_OM_XUSBXTI;
++    default:
++        return 0;
++    }
++}
++
++static void exynos4412_chipid_write(void *opaque, hwaddr offset,
++                                    uint64_t value, unsigned size)
++{
++}
++
++static const MemoryRegionOps exynos4412_chipid_ops = {
++    .read = exynos4412_chipid_read,
++    .write = exynos4412_chipid_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++qemu_irq exynos4412_spi(Exynos4412State *s, int n)
++{
++    assert(n >= 0 && n < EXYNOS4412_GIC_NUM_SPI);
++    return qdev_get_gpio_in(DEVICE(&s->gic), n);
++}
++
++qemu_irq exynos4412_combiner_irq(Exynos4412State *s, int group, int bit)
++{
++    assert(group < COMBINER_NUM_GROUPS && bit < 8);
++    return qdev_get_gpio_in(DEVICE(&s->combiner), group * 8 + bit);
++}
++
++static qemu_irq exynos4412_ppi(Exynos4412State *s, int cpu, int ppi)
++{
++    /* GIC inputs: SPIs, then 32 private interrupts for each CPU */
++    return qdev_get_gpio_in(s->gic.gic, EXYNOS4412_GIC_NUM_SPI +
++                            cpu * GIC_INTERNAL + GIC_NR_SGIS + ppi);
++}
++
++qemu_irq exynos4412_gpio_in(Exynos4412State *s, int ctrl, const char *bank,
++                            int pin)
++{
++    DeviceState *dev = DEVICE(&s->pinctrl[ctrl]);
++
++    return qdev_get_gpio_in(dev, exynos4x12_pinctrl_pin_index(dev, bank, pin));
++}
++
++void exynos4412_gpio_connect_out(Exynos4412State *s, int ctrl,
++                                 const char *bank, int pin, qemu_irq irq)
++{
++    DeviceState *dev = DEVICE(&s->pinctrl[ctrl]);
++
++    qdev_connect_gpio_out(dev, exynos4x12_pinctrl_pin_index(dev, bank, pin),
++                          irq);
++}
++
++static DeviceState *exynos4412_pl330(hwaddr base, qemu_irq irq, int nreq,
++                                     int nevents, int width)
++{
++    DeviceState *dev = qdev_new("pl330");
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    DeviceState *orgate;
++    int i;
++
++    object_property_set_link(OBJECT(dev), "memory",
++                             OBJECT(get_system_memory()), &error_fatal);
++    qdev_prop_set_uint8(dev, "num_events", nevents);
++    qdev_prop_set_uint8(dev, "num_chnls", 8);
++    qdev_prop_set_uint8(dev, "num_periph_req", nreq);
++    qdev_prop_set_uint8(dev, "wr_cap", 4);
++    qdev_prop_set_uint8(dev, "wr_q_dep", 8);
++    qdev_prop_set_uint8(dev, "rd_cap", 4);
++    qdev_prop_set_uint8(dev, "rd_q_dep", 8);
++    qdev_prop_set_uint8(dev, "data_width", width);
++    qdev_prop_set_uint16(dev, "data_buffer_dep", width);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, base);
++
++    /* The abort and per-event interrupts share one line */
++    orgate = qdev_new(TYPE_OR_IRQ);
++    qdev_prop_set_uint16(orgate, "num-lines", nevents + 1);
++    qdev_realize_and_unref(orgate, NULL, &error_fatal);
++    for (i = 0; i < nevents + 1; i++) {
++        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(orgate, i));
++    }
++    qdev_connect_gpio_out(orgate, 0, irq);
++    return dev;
++}
++
++static void exynos4412_realize(DeviceState *socdev, Error **errp)
++{
++    Exynos4412State *s = EXYNOS4412_SOC(socdev);
++    MemoryRegion *sysmem = get_system_memory();
++    SysBusDevice *sbd;
++    DeviceState *dev, *uart[4], *pdma0, *pdma1;
++    int i, n;
++
++    /* CPUs; the secondaries wait for the PMU to power them up */
++    for (n = 0; n < EXYNOS4412_NCPUS; n++) {
++        Object *cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a9"));
++
++        object_property_add_child(OBJECT(s), "cpu[*]", cpuobj);
++        object_property_set_int(cpuobj, "mp-affinity",
++                                EXYNOS4412_MPIDR_CLUSTER | n, &error_abort);
++        object_property_set_int(cpuobj, "reset-cbar", EXYNOS4412_A9MP_ADDR,
++                                &error_abort);
++        object_property_set_bool(cpuobj, "has_el3", true, &error_abort);
++        object_property_set_bool(cpuobj, "start-powered-off", n > 0,
++                                 &error_abort);
++        if (!qdev_realize(DEVICE(cpuobj), NULL, errp)) {
++            return;
++        }
++        s->cpu[n] = ARM_CPU(cpuobj);
++        object_unref(cpuobj);
++    }
++
++    /*
++     * SCU and private timers.  Linux uses the GIC below rather than the
++     * one in the A9 private region, whose outputs are left unconnected.
++     */
++    qdev_prop_set_uint32(DEVICE(&s->a9mpcore), "num-cpu", EXYNOS4412_NCPUS);
++    qdev_prop_set_uint32(DEVICE(&s->a9mpcore), "num-irq", GIC_NIRQ);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->a9mpcore), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->a9mpcore), 0, EXYNOS4412_A9MP_ADDR);
++
++    sysbus_create_simple("l2x0", EXYNOS4412_L2C_ADDR, NULL);
++
++    /* GIC */
++    qdev_prop_set_uint32(DEVICE(&s->gic), "num-cpu", EXYNOS4412_NCPUS);
++    qdev_prop_set_uint32(DEVICE(&s->gic), "cpu-offset", 0x4000);
++    sbd = SYS_BUS_DEVICE(&s->gic);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_GIC_CPU_ADDR);
++    sysbus_mmio_map(sbd, 1, EXYNOS4412_GIC_DIST_ADDR);
++    for (n = 0; n < EXYNOS4412_NCPUS; n++) {
++        sysbus_connect_irq(sbd, n,
++                           qdev_get_gpio_in(DEVICE(s->cpu[n]), ARM_CPU_IRQ));
++        sysbus_connect_irq(sbd, n + EXYNOS4412_NCPUS,
++                           qdev_get_gpio_in(DEVICE(s->cpu[n]), ARM_CPU_FIQ));
++    }
++
++    /* Interrupt combiner */
++    sbd = SYS_BUS_DEVICE(&s->combiner);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_COMBINER_ADDR);
++    for (n = 0; n < COMBINER_NUM_GROUPS; n++) {
++        sysbus_connect_irq(sbd, n,
++                           exynos4412_spi(s, exynos4412_combiner_spi[n]));
++    }
++
++    /* Cortex-A9 PMU overflow interrupts */
++    for (n = 0; n < EXYNOS4412_NCPUS; n++) {
++        static const int pmu_group[EXYNOS4412_NCPUS] = { 2, 3, 18, 19 };
++
++        qdev_connect_gpio_out_named(DEVICE(s->cpu[n]), "pmu-interrupt", 0,
++                              exynos4412_combiner_irq(s, pmu_group[n], 2));
++    }
++
++    /* Peripheral space not modelled below reads as zero */
++    create_unimplemented_device("exynos4412.audss", 0x03800000, 0x100000);
++    create_unimplemented_device("exynos4412.periph", 0x10000000, 0x04000000);
++
++    /* iROM with the boot ROM stand-in, and its mirror */
++    memory_region_init_rom(&s->irom_mem, OBJECT(s), "exynos4412.irom",
++                           EXYNOS4412_IROM_SIZE, errp);
++    memory_region_add_subregion(sysmem, EXYNOS4412_IROM_BASE_ADDR,
++                                &s->irom_mem);
++    memory_region_init_alias(&s->irom_alias_mem, OBJECT(s),
++                             "exynos4412.irom-mirror", &s->irom_mem, 0,
++                             EXYNOS4412_IROM_SIZE);
++    memory_region_add_subregion(sysmem, EXYNOS4412_IROM_MIRROR_ADDR,
++                                &s->irom_alias_mem);
++    {
++        uint32_t blob[ARRAY_SIZE(exynos4412_irom)];
++
++        for (i = 0; i < ARRAY_SIZE(blob); i++) {
++            blob[i] = tswap32(exynos4412_irom[i]);
++        }
++        rom_add_blob_fixed("exynos4412.irom", blob, sizeof(blob),
++                           EXYNOS4412_IROM_BASE_ADDR);
++    }
++
++    /* iRAM, holding among others the boot addresses of the secondaries */
++    memory_region_init_ram(&s->iram_mem, OBJECT(s), "exynos4412.iram",
++                           EXYNOS4412_IRAM_SIZE, errp);
++    memory_region_add_subregion(sysmem, EXYNOS4412_IRAM_BASE_ADDR,
++                                &s->iram_mem);
++
++    /* Chip ID */
++    memory_region_init_io(&s->chipid_mem, OBJECT(s), &exynos4412_chipid_ops,
++                          NULL, "exynos4412.chipid", 0x100);
++    memory_region_add_subregion(sysmem, EXYNOS4412_CHIPID_ADDR,
++                                &s->chipid_mem);
++
++    /* Power management unit */
++    qdev_prop_set_uint32(DEVICE(&s->pmu), "num-cpu", EXYNOS4412_NCPUS);
++    qdev_prop_set_uint64(DEVICE(&s->pmu), "mp-affinity-base",
++                         EXYNOS4412_MPIDR_CLUSTER);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->pmu), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->pmu), 0, EXYNOS4412_PMU_ADDR);
++
++    /* Clock controller */
++    sysbus_create_simple("exynos4412.cmu", EXYNOS4412_CMU_ADDR, NULL);
++
++    sysbus_create_simple("exynos4210.rng", EXYNOS4412_RNG_ADDR, NULL);
++
++    /* Pin controllers */
++    for (i = 0; i < EXYNOS4412_NUM_PINCTRL; i++) {
++        qdev_prop_set_uint32(DEVICE(&s->pinctrl[i]), "id", i);
++        sbd = SYS_BUS_DEVICE(&s->pinctrl[i]);
++        if (!sysbus_realize(sbd, errp)) {
++            return;
++        }
++        sysbus_mmio_map(sbd, 0, exynos4412_pinctrl_addr[i]);
++    }
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->pinctrl[0]),
++                       EXYNOS4X12_PINCTRL_IRQ_GPIO,
++                       exynos4412_spi(s, SPI_GPIO_LEFT));
++    sbd = SYS_BUS_DEVICE(&s->pinctrl[1]);
++    sysbus_connect_irq(sbd, EXYNOS4X12_PINCTRL_IRQ_GPIO,
++                       exynos4412_spi(s, SPI_GPIO_RIGHT));
++    for (n = 0; n < 16; n++) {
++        sysbus_connect_irq(sbd, EXYNOS4X12_PINCTRL_IRQ_WKUP(n),
++                           exynos4412_spi(s, SPI_EINT(n)));
++    }
++    sysbus_connect_irq(sbd, EXYNOS4X12_PINCTRL_IRQ_WKUP_MUX,
++                       exynos4412_spi(s, SPI_EINT_16_31));
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->pinctrl[2]),
++                       EXYNOS4X12_PINCTRL_IRQ_GPIO,
++                       exynos4412_combiner_irq(s, COMBINER_GPIO_AUDIO));
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->pinctrl[3]),
++                       EXYNOS4X12_PINCTRL_IRQ_GPIO,
++                       exynos4412_spi(s, SPI_GPIO_C2C));
++
++    /* Multi-core timer: four global comparators, four local timers */
++    dev = qdev_new("exynos4210.mct");
++    qdev_prop_set_uint32(dev, "num-local-timers", EXYNOS4412_NCPUS);
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_MCT_ADDR);
++    sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_MCT_G0));
++    for (n = 1; n < 4; n++) {
++        sysbus_connect_irq(sbd, n,
++                           exynos4412_combiner_irq(s, COMBINER_MCT_G(n)));
++    }
++    for (n = 0; n < EXYNOS4412_NCPUS; n++) {
++        sysbus_connect_irq(sbd, 4 + n, exynos4412_ppi(s, n, PPI_MCT_LOCAL));
++    }
++
++    /* PWM timers and RTC */
++    sysbus_create_varargs("exynos4210.pwm", EXYNOS4412_PWM_ADDR,
++                          exynos4412_spi(s, SPI_PWM(0)),
++                          exynos4412_spi(s, SPI_PWM(1)),
++                          exynos4412_spi(s, SPI_PWM(2)),
++                          exynos4412_spi(s, SPI_PWM(3)),
++                          exynos4412_spi(s, SPI_PWM(4)),
++                          NULL);
++    sysbus_create_varargs("exynos4210.rtc", EXYNOS4412_RTC_ADDR,
++                          exynos4412_spi(s, SPI_RTC_ALARM),
++                          exynos4412_spi(s, SPI_RTC_TIC),
++                          NULL);
++
++    /* I2C */
++    for (n = 0; n < EXYNOS4412_NUM_I2C; n++) {
++        dev = qdev_new("exynos4210.i2c");
++        sbd = SYS_BUS_DEVICE(dev);
++        sysbus_realize_and_unref(sbd, &error_fatal);
++        sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_I2C(n)));
++        sysbus_mmio_map(sbd, 0, n < 8 ? EXYNOS4412_I2C_ADDR(n) : 0x138e0000);
++        s->i2c[n] = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
++    }
++
++    /*
++     * UARTs.  UART2 is the console on phones; it takes the first serial
++     * port, the others follow in order.
++     */
++    {
++        static const int fifo_size[4] = { 256, 64, 16, 16 };
++        static const int serial_index[4] = { 1, 2, 0, 3 };
++
++        for (n = 0; n < 4; n++) {
++            uart[n] = exynos4210_uart_create(EXYNOS4412_UART_ADDR(n),
++                                             fifo_size[n], n,
++                                             serial_hd(serial_index[n]),
++                                             exynos4412_spi(s, SPI_UART(n)));
++        }
++    }
++
++    /* SD/MMC host controllers; the board attaches the cards */
++    for (n = 0; n < EXYNOS4412_NUM_SDHCI; n++) {
++        dev = qdev_new(TYPE_S3C_SDHCI);
++        qdev_prop_set_uint64(dev, "capareg", 0x05e80080);
++        sbd = SYS_BUS_DEVICE(dev);
++        sysbus_realize_and_unref(sbd, &error_fatal);
++        sysbus_mmio_map(sbd, 0, EXYNOS4412_SDHCI_ADDR(n));
++        sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_SDHCI(n)));
++        s->sdhci[n] = dev;
++    }
++
++    /* Display controller */
++    dev = qdev_new("exynos4210.fimd");
++    object_property_set_link(OBJECT(dev), "framebuffer-memory",
++                             OBJECT(sysmem), &error_fatal);
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_FIMD0_ADDR);
++    for (n = 0; n < 3; n++) {
++        sysbus_connect_irq(sbd, n,
++                           exynos4412_combiner_irq(s, COMBINER_FIMD0, n));
++    }
++    s->fimd = dev;
++
++    /* MIPI DSI master, with the panel's command interface */
++    sysbus_create_simple("exynos4210.dsim", EXYNOS4412_DSIM0_ADDR,
++                         exynos4412_spi(s, SPI_DSIM0));
++
++    /* USB host */
++    sysbus_create_simple(TYPE_EXYNOS4210_EHCI, EXYNOS4412_EHCI_ADDR,
++                         exynos4412_spi(s, SPI_USB_HOST));
++
++    /* DMA controllers */
++    pdma0 = exynos4412_pl330(EXYNOS4412_PDMA0_ADDR,
++                             exynos4412_spi(s, SPI_PDMA0), 32, 32, 32);
++    pdma1 = exynos4412_pl330(EXYNOS4412_PDMA1_ADDR,
++                             exynos4412_spi(s, SPI_PDMA1), 32, 32, 32);
++    exynos4412_pl330(EXYNOS4412_MDMA_ADDR, exynos4412_spi(s, SPI_MDMA),
++                     1, 31, 64);
++
++    /* UART DMA requests */
++    sysbus_connect_irq(SYS_BUS_DEVICE(uart[0]), 1, qdev_get_gpio_in(pdma0, 15));
++    sysbus_connect_irq(SYS_BUS_DEVICE(uart[1]), 1, qdev_get_gpio_in(pdma1, 15));
++    sysbus_connect_irq(SYS_BUS_DEVICE(uart[2]), 1, qdev_get_gpio_in(pdma0, 17));
++    sysbus_connect_irq(SYS_BUS_DEVICE(uart[3]), 1, qdev_get_gpio_in(pdma1, 17));
++}
++
++static void exynos4412_init(Object *obj)
++{
++    Exynos4412State *s = EXYNOS4412_SOC(obj);
++    int i;
++
++    object_initialize_child(obj, "a9mpcore", &s->a9mpcore, TYPE_A9MPCORE_PRIV);
++    object_initialize_child(obj, "gic", &s->gic, TYPE_EXYNOS4210_GIC);
++    object_initialize_child(obj, "combiner", &s->combiner,
++                            TYPE_EXYNOS4210_COMBINER);
++    object_initialize_child(obj, "pmu", &s->pmu, TYPE_EXYNOS4412_PMU);
++    for (i = 0; i < EXYNOS4412_NUM_PINCTRL; i++) {
++        g_autofree char *name = g_strdup_printf("pinctrl%d", i);
++
++        object_initialize_child(obj, name, &s->pinctrl[i],
++                                TYPE_EXYNOS4X12_PINCTRL);
++    }
++}
++
++static void exynos4412_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = exynos4412_realize;
++    /* Uses serial_hd() and creates CPUs */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo exynos4412_info = {
++    .name = TYPE_EXYNOS4412_SOC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412State),
++    .instance_init = exynos4412_init,
++    .class_init = exynos4412_class_init,
++};
++
++static void exynos4412_register_types(void)
++{
++    type_register_static(&exynos4412_info);
++}
++
++type_init(exynos4412_register_types)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index 71f1b15..be60751 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -19,7 +19,7 @@ arm_common_ss.add(when: 'CONFIG_ZYNQ', if_true: files('xilinx_zynq.c'))
+ arm_common_ss.add(when: 'CONFIG_SABRELITE', if_true: files('sabrelite.c'))
+ 
+ arm_common_ss.add(when: 'CONFIG_ARM_V7M', if_true: files('armv7m.c'))
+-arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210.c'))
++arm_common_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210.c', 'exynos4412.c'))
+ arm_common_ss.add(when: 'CONFIG_DIGIC', if_true: files('digic.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP', if_true: files('omap1.c'))
+ arm_common_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3.c', 'pvrtc.c', 'sgx530.c', 'sgx530_render.c', 'sgx530_usse.c'))
+diff --git a/include/hw/arm/exynos4412.h b/include/hw/arm/exynos4412.h
+new file mode 100644
+index 0000000..49c7a50
+--- /dev/null
++++ b/include/hw/arm/exynos4412.h
+@@ -0,0 +1,77 @@
++/*
++ * Samsung Exynos4412 SoC
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_EXYNOS4412_H
++#define HW_ARM_EXYNOS4412_H
++
++#include "hw/core/sysbus.h"
++#include "hw/cpu/a9mpcore.h"
++#include "hw/intc/exynos4210_gic.h"
++#include "hw/intc/exynos4210_combiner.h"
++#include "hw/misc/exynos4412_pmu.h"
++#include "hw/gpio/exynos4x12_pinctrl.h"
++#include "hw/arm/boot.h"
++#include "qom/object.h"
++
++#define TYPE_EXYNOS4412_SOC "exynos4412"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412State, EXYNOS4412_SOC)
++
++#define EXYNOS4412_NCPUS            4
++#define EXYNOS4412_NUM_PINCTRL      4
++#define EXYNOS4412_NUM_I2C          9
++#define EXYNOS4412_NUM_SDHCI        4
++#define EXYNOS4412_NUM_DMA          3
++
++/* Cortex-A9 cluster ID in MPIDR (cpu@a00 .. cpu@a03) */
++#define EXYNOS4412_MPIDR_CLUSTER    0xa00
++
++#define EXYNOS4412_IROM_BASE_ADDR   0x00000000
++#define EXYNOS4412_IROM_SIZE        0x00010000
++#define EXYNOS4412_IRAM_BASE_ADDR   0x02020000
++#define EXYNOS4412_IRAM_SIZE        0x00040000
++#define EXYNOS4412_DRAM_BASE_ADDR   0x40000000
++#define EXYNOS4412_DRAM_MAX_SIZE    0x80000000
++
++/* Entry point of the boot ROM's board setup (see exynos4412.c) */
++#define EXYNOS4412_BOARD_SETUP_ADDR (EXYNOS4412_IROM_BASE_ADDR + 0x40)
++
++/* External interrupts on the GIC are numbered from 0 (SPI 0 = ID 32) */
++#define EXYNOS4412_GIC_NUM_SPI      128
++
++struct Exynos4412State {
++    SysBusDevice parent_obj;
++
++    ARMCPU *cpu[EXYNOS4412_NCPUS];
++    A9MPPrivState a9mpcore;
++    Exynos4210GicState gic;
++    Exynos4210CombinerState combiner;
++    Exynos4412PmuState pmu;
++    Exynos4x12PinctrlState pinctrl[EXYNOS4412_NUM_PINCTRL];
++
++    MemoryRegion chipid_mem;
++    MemoryRegion irom_mem;
++    MemoryRegion irom_alias_mem;
++    MemoryRegion iram_mem;
++
++    I2CBus *i2c[EXYNOS4412_NUM_I2C];
++    DeviceState *sdhci[EXYNOS4412_NUM_SDHCI];
++    DeviceState *fimd;
++};
++
++/* An interrupt line into the GIC (SPI n) or into combiner group/bit */
++qemu_irq exynos4412_spi(Exynos4412State *s, int n);
++qemu_irq exynos4412_combiner_irq(Exynos4412State *s, int group, int bit);
++
++/* Helper: input @pin of bank @bank on pin controller @ctrl */
++qemu_irq exynos4412_gpio_in(Exynos4412State *s, int ctrl, const char *bank,
++                            int pin);
++/* Helper: connect output @pin of bank @bank on pin controller @ctrl */
++void exynos4412_gpio_connect_out(Exynos4412State *s, int ctrl,
++                                 const char *bank, int pin, qemu_irq irq);
++
++#endif

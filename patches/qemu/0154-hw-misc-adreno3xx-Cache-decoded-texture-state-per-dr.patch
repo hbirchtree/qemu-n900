@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:11:24 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Cache decoded texture state per draw, fast
+ texel paths
+
+Texture constants are decoded once per draw and worker instead of per
+sample, and RGBA8, R8/L8/A8, RG8/LA8 and RGB565 texels are unpacked
+directly.  Fragment shading of glmark2's terrain scene gets about a
+third faster; ADRENO3XX_DEBUG=16 also reports fragment shader time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c          | 13 +++--
+ hw/misc/adreno3xx_draw.c     | 23 ++++++++-
+ hw/misc/adreno3xx_internal.h |  7 ++-
+ hw/misc/adreno3xx_tex.c      | 94 +++++++++++++++++++++++++++++++++++-
+ 4 files changed, 129 insertions(+), 8 deletions(-)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index c0832a6..397fdb2 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -1036,11 +1036,14 @@ static void *a3xx_cp_thread(void *opaque)
+         g->ns_cp += get_clock_realtime() - t0;
+         if ((g->debug & A3XX_DBG_TIME) && g->ns_cp > 1000000000ull) {
+             qemu_log("adreno3xx: %" PRIu64 " draws %" PRIu64 " tris %"
+-                     PRIu64 " px; ms: cp %" PRIu64 " vs %" PRIu64 " setup %"
+-                     PRIu64 " raster %" PRIu64 " resolve %" PRIu64 "\n",
+-                     g->draws, g->prims, g->pixels, g->ns_cp / 1000000,
+-                     g->ns_vs / 1000000, g->ns_setup / 1000000,
+-                     g->ns_raster / 1000000, g->ns_resolve / 1000000);
++                     PRIu64 " px %" PRIu64 " quads; ms: cp %" PRIu64 " vs %"
++                     PRIu64 " setup %" PRIu64 " raster %" PRIu64
++                     " (fs thread-ms %" PRIu64 ") resolve %" PRIu64 "\n",
++                     g->draws, g->prims, g->pixels, g->quads,
++                     g->ns_cp / 1000000, g->ns_vs / 1000000,
++                     g->ns_setup / 1000000, g->ns_raster / 1000000,
++                     g->ns_fs / 1000000, g->ns_resolve / 1000000);
++            g->ns_fs = g->quads = 0;
+             g->draws = g->prims = g->pixels = 0;
+             g->ns_cp = g->ns_vs = g->ns_setup = g->ns_raster = 0;
+             g->ns_resolve = 0;
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 5978c10..002f0aa 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -145,6 +145,8 @@ typedef struct A3xxWorker {
+     Ir3Thread th[4];
+     Ir3Thread vs_th[VS_BATCH];
+     uint64_t samples;
++    uint64_t ns_fs, ns_rb, quads;
++    A3xxTexCache *texcache;
+ } A3xxWorker;
+ 
+ typedef struct A3xxDraw {
+@@ -1171,6 +1173,7 @@ static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+         .quad = true,
+         .pvt_base = R(g, REG_SP_FS_PVT_MEM_ADDR) & ~31u,
+         .pvt_stride = 0,
++        .texcache = w->texcache,
+     };
+     uint8_t pass = cov;
+ 
+@@ -1253,7 +1256,14 @@ static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+     }
+ 
+     if (j->fs) {
+-        ir3_run(&env, j->fs, th, 4);
++        if (g->debug & A3XX_DBG_TIME) {
++            int64_t t0 = get_clock_realtime();
++            ir3_run(&env, j->fs, th, 4);
++            w->ns_fs += get_clock_realtime() - t0;
++            w->quads++;
++        } else {
++            ir3_run(&env, j->fs, th, 4);
++        }
+     }
+ 
+     for (int k = 0; k < 4; k++) {
+@@ -1425,6 +1435,7 @@ static void vs_chunk(A3xxJob *j, A3xxWorker *w, int chunk)
+         .border_color_addr = R(g, REG_TPL1_TP_VS_BORDER_COLOR),
+         .quad = false,
+         .pvt_base = R(g, REG_SP_VS_PVT_MEM_ADDR) & ~31u,
++        .texcache = w->texcache,
+     };
+ 
+     for (uint32_t k = 0; k < n; k++) {
+@@ -1445,6 +1456,7 @@ static void worker_run_job(A3xxDraw *d, A3xxWorker *w, A3xxJob *j)
+     int t;
+ 
+     a3xx_mem_flush(&w->mem);
++    a3xx_texcache_reset(w->texcache);
+     if (j->phase == PHASE_VS) {
+         while ((t = qatomic_fetch_inc(&j->next_chunk)) < j->nchunks) {
+             vs_chunk(j, w, t);
+@@ -2265,6 +2277,11 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     }
+     g->sample_count += j->samples;
+     g->pixels += j->samples;
++    for (int i = 0; i <= MAX_WORKERS; i++) {
++        g->ns_fs += d->workers[i].ns_fs;
++        g->quads += d->workers[i].quads;
++        d->workers[i].ns_fs = d->workers[i].quads = 0;
++    }
+     g->ns_raster += get_clock_realtime() - t0;
+     if (g->debug & A3XX_DBG_DRAW) {
+         qemu_log("adreno3xx: draw prim %u count %u: %u verts, %u tris, "
+@@ -2312,6 +2329,7 @@ void a3xx_draw_init(A3xxGpu *g)
+         d->workers[i].d = d;
+         d->workers[i].index = i;
+         a3xx_mem_init(&d->workers[i].mem, &g->s->dram_as);
++        d->workers[i].texcache = a3xx_texcache_new();
+     }
+     for (int i = 0; i < d->nworkers; i++) {
+         g_autofree char *name = g_strdup_printf("adreno-rast%d", i);
+@@ -2332,6 +2350,9 @@ void a3xx_draw_fini(A3xxGpu *g)
+     for (int i = 0; i < d->nworkers; i++) {
+         qemu_thread_join(&d->workers[i].thread);
+     }
++    for (int i = 0; i <= MAX_WORKERS; i++) {
++        g_free(d->workers[i].texcache);
++    }
+     qemu_cond_destroy(&d->done_cond);
+     qemu_cond_destroy(&d->cond);
+     qemu_mutex_destroy(&d->lock);
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 3a50e5c..750cd75 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -473,8 +473,13 @@ typedef struct Ir3Env {
+     bool quad;                      /* 4 threads form a 2x2 quad */
+     uint32_t pvt_base;              /* private memory per thread */
+     uint32_t pvt_stride;
++    struct A3xxTexCache *texcache;  /* decoded texture state, per worker */
+ } Ir3Env;
+ 
++typedef struct A3xxTexCache A3xxTexCache;
++A3xxTexCache *a3xx_texcache_new(void);
++void a3xx_texcache_reset(A3xxTexCache *c);
++
+ Ir3Program *ir3_program_get(struct A3xxGpu *g, int stage);
+ void ir3_program_cache_clear(struct A3xxGpu *g);
+ void ir3_run(Ir3Env *env, const Ir3Program *prog, Ir3Thread *t, int n);
+@@ -594,7 +599,7 @@ typedef struct A3xxGpu {
+ 
+     /* statistics */
+     uint64_t draws, prims, pixels;
+-    uint64_t ns_vs, ns_setup, ns_raster, ns_resolve, ns_cp;
++    uint64_t ns_vs, ns_setup, ns_raster, ns_resolve, ns_cp, ns_fs, quads;
+     uint64_t submits;
+     uint32_t ts_start;
+ 
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 21aa099..98b038a 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -826,6 +826,29 @@ typedef struct TexView {
+     uint32_t swap;
+ } TexView;
+ 
++struct A3xxTexCache {
++    uint32_t gen;
++    struct {
++        uint32_t gen;
++        bool ok;
++        TexView v;
++    } e[2][A3XX_MAX_TEX];
++};
++
++A3xxTexCache *a3xx_texcache_new(void)
++{
++    A3xxTexCache *c = g_new0(A3xxTexCache, 1);
++
++    c->gen = 1;
++    return c;
++}
++
++/* forget decoded state: called when a new draw starts */
++void a3xx_texcache_reset(A3xxTexCache *c)
++{
++    c->gen++;
++}
++
+ static void unpack_texel(const TexView *v, const uint8_t *p, float out[4],
+                          uint32_t iout[4])
+ {
+@@ -834,6 +857,56 @@ static void unpack_texel(const TexView *v, const uint8_t *p, float out[4],
+     float fv[4] = { 0, 0, 0, 1 };
+     uint32_t iv[4] = { 0, 0, 0, 1 };
+ 
++    /* the common formats directly */
++    if (!v->swap) {
++        static const float k255 = 1.0f / 255.0f;
++
++        switch (v->fmt) {
++        case 0x33:              /* 8_8_8_8_UNORM */
++            out[0] = p[0] * k255;
++            out[1] = p[1] * k255;
++            out[2] = p[2] * k255;
++            out[3] = p[3] * k255;
++            iout[0] = p[0];
++            iout[1] = p[1];
++            iout[2] = p[2];
++            iout[3] = p[3];
++            return;
++        case 0x2c: case 0x2d: case 0x30:    /* A8, L8, 8_UNORM */
++            out[0] = p[0] * k255;
++            out[1] = out[2] = 0;
++            out[3] = 1;
++            iout[0] = p[0];
++            iout[1] = iout[2] = 0;
++            iout[3] = 1;
++            return;
++        case 0x2f: case 0x31:   /* L8A8, 8_8_UNORM */
++            out[0] = p[0] * k255;
++            out[1] = p[1] * k255;
++            out[2] = 0;
++            out[3] = 1;
++            iout[0] = p[0];
++            iout[1] = p[1];
++            iout[2] = 0;
++            iout[3] = 1;
++            return;
++        case 0x04: {            /* 5_6_5 */
++            uint16_t x = lduw_le_p(p);
++            out[0] = (x & 31) * (1.0f / 31);
++            out[1] = ((x >> 5) & 63) * (1.0f / 63);
++            out[2] = (x >> 11) * (1.0f / 31);
++            out[3] = 1;
++            iout[0] = x & 31;
++            iout[1] = (x >> 5) & 63;
++            iout[2] = x >> 11;
++            iout[3] = 1;
++            return;
++        }
++        default:
++            break;
++        }
++    }
++
+     switch (f->kind) {
+     case T_Z16:
+         fv[0] = lduw_le_p(p) / 65535.0f;
+@@ -988,7 +1061,7 @@ static void fetch(Ir3Env *env, const TexView *v, int l, int x, int y, int z,
+     }
+ }
+ 
+-static bool tex_view(Ir3Env *env, int tex, TexView *v)
++static bool tex_view_decode(Ir3Env *env, int tex, TexView *v)
+ {
+     const A3xxStageState *st = env->st;
+     uint32_t off = env->tex_offset_reg;
+@@ -1030,6 +1103,25 @@ static bool tex_view(Ir3Env *env, int tex, TexView *v)
+     return true;
+ }
+ 
++static bool tex_view(Ir3Env *env, int tex, TexView *v)
++{
++    A3xxTexCache *c = env->texcache;
++    int ti = (((env->tex_offset_reg >> 8) & 0xff) + tex) % A3XX_MAX_TEX;
++    int st = env->stage ? 1 : 0;
++
++    if (!c) {
++        return tex_view_decode(env, tex, v);
++    }
++    if (c->e[st][ti].gen != c->gen) {
++        c->e[st][ti].gen = c->gen;
++        c->e[st][ti].ok = tex_view_decode(env, tex, &c->e[st][ti].v);
++    }
++    if (c->e[st][ti].ok) {
++        *v = c->e[st][ti].v;
++    }
++    return c->e[st][ti].ok;
++}
++
+ static int wrap_coord(int i, int size, uint32_t mode)
+ {
+     switch (mode) {

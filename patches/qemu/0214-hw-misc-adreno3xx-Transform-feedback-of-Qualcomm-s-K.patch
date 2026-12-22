@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:13:25 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Transform feedback of Qualcomm's KitKat
+ driver
+
+KTU84P's driver writes transform feedback from the vertex shader with
+stg, at an address made from a register that holds the vertex's number
+in the draw.  That register is named by VFD_VS_THREADING_THRESHOLD bits
+8-15 (REGID_VTXCNT, which Mesa leaves at "none"); the model left it
+unwritten, so every vertex wrote the same record.
+
+Shaders that also read gl_VertexID take it from the first fetch's
+register, with no REGID4VTX; those draws clear VFD_CONTROL_1 bit 7.
+With both, the fetch now delivers the vertex's index.
+
+All ten attribute format tests and the vertex shader tests of the
+comparison probe now match a Nexus 7 apart from transcendental
+precision.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 5d3357f..f72ddee 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -472,7 +472,7 @@ static void swap_comps(uint32_t swap, uint32_t v[4])
+ }
+ 
+ static void fetch_vertex(A3xxGpu *g, A3xxMem *mem, Ir3Thread *t,
+-                         uint32_t index, uint32_t instance)
++                         uint32_t index, uint32_t instance, uint32_t seq)
+ {
+     uint32_t c0 = R(g, REG_VFD_CONTROL_0);
+     uint32_t c1 = R(g, REG_VFD_CONTROL_1);
+@@ -482,6 +482,17 @@ static void fetch_vertex(A3xxGpu *g, A3xxMem *mem, Ir3Thread *t,
+     uint8_t buf[256];
+     uint32_t fetched = ~0u;
+     uint32_t vtx_reg = (c1 >> 16) & 0xff, inst_reg = (c1 >> 24) & 0xff;
++    uint32_t cnt_reg = (R(g, REG_VFD_VS_THREADING_THRESHOLD) >> 8) & 0xff;
++    /*
++     * Transform feedback shaders of Qualcomm's KitKat driver that read
++     * gl_VertexID find it in the first decode's register (r0.x), with no
++     * REGID4VTX.  The only state that sets those draws apart is
++     * VFD_CONTROL_1 bit 7 clear (the driver sets it everywhere else)
++     * together with REGID_VTXCNT; Mesa clears bit 7 for ordinary draws,
++     * which fetch their data.  So: both, and the fetch delivers the index
++     * in x.  A fit to what the driver does, not a documented field.
++     */
++    bool index_as_data = !(c1 & 0x80) && cnt_reg != REGID_NONE;
+ 
+     mem->unit = "vfd";
+ 
+@@ -515,6 +526,9 @@ static void fetch_vertex(A3xxGpu *g, A3xxMem *mem, Ir3Thread *t,
+                 fetched = fetch;
+             }
+             vfmt_decode(fmt, buf + MIN(off, 128), is_int, v, &n);
++            if (index_as_data) {
++                v[0] = index + R(g, REG_VFD_INDEX_OFFSET);
++            }
+         } else {
+             v[0] = v[1] = v[2] = 0;
+             v[3] = is_int ? 1 : a3xx_fui(1.0f);
+@@ -543,6 +557,14 @@ static void fetch_vertex(A3xxGpu *g, A3xxMem *mem, Ir3Thread *t,
+     if (inst_reg != REGID_NONE) {
+         t->r[inst_reg & (IR3_NREGS - 1)] = instance;
+     }
++    /*
++     * REGID_VTXCNT: the number of the vertex in the draw.  Mesa never sets
++     * it; Qualcomm's KitKat driver does, for the vertex shaders that write
++     * transform feedback with stg, as the index of the vertex's record.
++     */
++    if (cnt_reg != REGID_NONE) {
++        t->r[cnt_reg & (IR3_NREGS - 1)] = seq;
++    }
+ }
+ 
+ /* Copy the vertex shader results into a vertex */
+@@ -1679,7 +1701,7 @@ static void vs_chunk(A3xxJob *j, A3xxWorker *w, int chunk)
+ 
+     for (uint32_t k = 0; k < n; k++) {
+         fetch_vertex(g, &w->mem, &w->vs_th[k], j->uidx[first + k],
+-                     j->uinst[first + k]);
++                     j->uinst[first + k], first + k);
+     }
+     ir3_run(&env, j->vs, w->vs_th, n);
+     for (uint32_t k = 0; k < n; k++) {

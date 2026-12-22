@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 15:15:06 +0100
+Subject: [PATCH] exynos4_boards: i9300 accelerometer, gyroscope and
+ magnetometer
+
+The LSM330DLC on I2C 1 (accelerometer at 0x19, /machine/accelerometer;
+gyroscope at 0x6b) and the AK8975 on the bit-banged I2C bus on gpy2
+(0x0c, data ready on gpj0-7).  The drivers probe and CM11's sensor HAL
+initialises; Android's auto-rotation does not follow the accelerometer
+yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig          |  2 ++
+ hw/arm/exynos4_boards.c | 24 ++++++++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index f8361a0..6cf997c 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -71,6 +71,8 @@ config EXYNOS4
+     select WM1811
+     select EXYNOS4_I2S
+     select BCM4334
++    select LSM330DLC
++    select AK8975
+     select PL310 # cache controller
+     select UNIMP
+     select PTIMER
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index aee6495..0b97b68 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -46,6 +46,8 @@
+ #include "hw/sd/sdio.h"
+ #include "hw/audio/exynos4_i2s.h"
+ #include "hw/misc/an30259a.h"
++#include "hw/misc/lsm330dlc.h"
++#include "hw/misc/ak8975.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/irq.h"
+@@ -236,6 +238,8 @@ static const I9300GpioI2C i9300_i2c_if_pmic = { 1, "gpm2", 0, 1 };
+ static const I9300GpioI2C i9300_i2c_fuel = { 0, "gpf1", 5, 4 };
+ /* i2c-8: touch keys */
+ static const I9300GpioI2C i9300_i2c_touchkey = { 1, "gpl0", 2, 1 };
++/* i2c-10: AK8975 magnetometer */
++static const I9300GpioI2C i9300_i2c_msensor = { 1, "gpy2", 4, 5 };
+ /* i2c-21: AN30259A notification LED */
+ static const I9300GpioI2C i9300_i2c_led = { 0, "gpf2", 7, 6 };
+ 
+@@ -422,6 +426,26 @@ static void i9300_init(MachineState *machine)
+                                 exynos4412_gpio_in(soc, 1, "gpx3", 6));
+     wm1811_set_dai(dev, exynos4_i2s_pull, exynos4_i2s_push, soc->i2s0);
+ 
++    /*
++     * Accelerometer and gyroscope on I2C 1; the accelerometer's x, y and z
++     * properties (mg) set the gravity it feels
++     */
++    dev = DEVICE(i2c_slave_new(TYPE_LSM330DLC, 0x19));
++    object_property_add_child(OBJECT(machine), "accelerometer", OBJECT(dev));
++    i2c_slave_realize_and_unref(I2C_SLAVE(dev), soc->i2c[1], &error_fatal);
++    dev = DEVICE(i2c_slave_new(TYPE_LSM330DLC, 0x6b));
++    qdev_prop_set_bit(dev, "gyro", true);
++    object_property_add_child(OBJECT(machine), "gyroscope", OBJECT(dev));
++    i2c_slave_realize_and_unref(I2C_SLAVE(dev), soc->i2c[1], &error_fatal);
++
++    /* Magnetometer, which the sensor HAL needs for the accelerometer too */
++    bus = i9300_gpio_i2c(soc, &i9300_i2c_msensor);
++    dev = DEVICE(i2c_slave_new(TYPE_AK8975, 0x0c));
++    object_property_add_child(OBJECT(machine), "magnetometer", OBJECT(dev));
++    i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
++    qdev_connect_gpio_out_named(dev, "drdy", 0,
++                                exynos4412_gpio_in(soc, 0, "gpj0", 7));
++
+     /* Touch keys; their interrupt is gpj0-3 */
+     bus = i9300_gpio_i2c(soc, &i9300_i2c_touchkey);
+     s->touchkey = DEVICE(i2c_slave_new(TYPE_CYPRESS_TOUCHKEY, 0x20));

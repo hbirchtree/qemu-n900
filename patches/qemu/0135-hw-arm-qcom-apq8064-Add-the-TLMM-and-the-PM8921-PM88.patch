@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:23 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add the TLMM and the PM8921/PM8821 PMICs
+
+Map the TLMM at 0x00800000 with 90 GPIOs and its summary interrupt on
+SPI 16, and the SSBI arbiters at 0x00500000 (PM8921) and 0x00c00000
+(PM8821).  The PMIC interrupt lines are active low on GPIO 74 and 76.
+PM8921 GPIOs 4 and 38 (the Nexus 7 volume keys) read high when not
+pressed.
+
+Linux now finds both PMICs, the power key, the RTC and the volume keys:
+
+  pm8xxx_probe: PMIC revision 1: 03
+  input: pmic8xxx_pwrkey as .../500000.ssbi:pmic:pwrkey@1c/input/input0
+  rtc-pm8xxx 500000.ssbi:pmic:rtc@11d: registered as rtc0
+  input: gpio-keys as /devices/platform/gpio-keys/input/input1
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |  2 ++
+ hw/arm/qcom-apq8064.c         | 45 +++++++++++++++++++++++++++++++++++
+ include/hw/arm/qcom-apq8064.h | 12 ++++++++++
+ 3 files changed, 59 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index dc91222..780d8fd 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -366,6 +366,8 @@ config QCOM_APQ8064
+     select QCOM_KPSS
+     select QCOM_APQ8064_CLK
+     select QCOM_RPM
++    select QCOM_TLMM
++    select QCOM_PM8XXX
+ 
+ config ALLWINNER_H3
+     bool
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 6adc396..309f98a 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -28,6 +28,7 @@
+ #include "qemu/units.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/loader.h"
++#include "hw/core/irq.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/arm/qcom-apq8064.h"
+ #include "system/system.h"
+@@ -45,6 +46,9 @@
+ #define APQ8064_APCS_GCC        0x02011000
+ 
+ #define APQ8064_RPM_MSG_RAM     0x00108000
++#define APQ8064_SSBI_PM8921     0x00500000
++#define APQ8064_TLMM            0x00800000
++#define APQ8064_SSBI_PM8821     0x00c00000
+ #define APQ8064_QFPROM          0x00700000
+ #define APQ8064_GCC             0x00900000
+ #define APQ8064_MMCC            0x04000000
+@@ -62,6 +66,11 @@
+ #define APQ8064_SPI_RPM_ACK     19
+ #define APQ8064_SPI_RPM_ERR     21
+ #define APQ8064_SPI_RPM_WAKEUP  22
++#define APQ8064_SPI_TLMM        16
++
++/* TLMM GPIOs carrying the PMIC interrupts (active low) */
++#define APQ8064_GPIO_PM8921_IRQ 74
++#define APQ8064_GPIO_PM8821_IRQ 76
+ 
+ static const hwaddr apq8064_gsbi_base[APQ8064_NUM_GSBI] = {
+     0x12440000, 0x12480000, 0x16200000, 0x16300000,
+@@ -317,6 +326,11 @@ static void apq8064_init(Object *obj)
+     for (i = 0; i < APQ8064_NUM_UART; i++) {
+         object_initialize_child(obj, "uart[*]", &s->uart[i], TYPE_MSM_UARTDM);
+     }
++    object_initialize_child(obj, "tlmm", &s->tlmm, TYPE_QCOM_TLMM);
++    object_initialize_child(obj, "ssbi", &s->ssbi, TYPE_QCOM_SSBI);
++    object_initialize_child(obj, "ssbi2", &s->ssbi2, TYPE_QCOM_SSBI);
++    object_initialize_child(obj, "pm8921", &s->pm8921, TYPE_QCOM_PM8921);
++    object_initialize_child(obj, "pm8821", &s->pm8821, TYPE_QCOM_PM8821);
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -452,6 +466,37 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+                            apq8064_spi(s, apq8064_uart[i].spi));
+     }
+ 
++    /* TLMM: pin control and GPIOs */
++    qdev_prop_set_uint32(DEVICE(&s->tlmm), "num-gpios", APQ8064_NUM_GPIOS);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->tlmm), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->tlmm), 0, APQ8064_TLMM);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->tlmm), 0,
++                       apq8064_spi(s, APQ8064_SPI_TLMM));
++
++    /* PMICs on their SSBI arbiters; their interrupt lines are active low */
++    qdev_prop_set_uint64(DEVICE(&s->pm8921), "gpio-pullup",
++                         APQ8064_PM8921_PULLUPS);
++    if (!qdev_realize(DEVICE(&s->pm8921), NULL, errp) ||
++        !qdev_realize(DEVICE(&s->pm8821), NULL, errp)) {
++        return;
++    }
++    qdev_connect_gpio_out(DEVICE(&s->pm8921), 0, qemu_irq_invert(
++        qdev_get_gpio_in(DEVICE(&s->tlmm), APQ8064_GPIO_PM8921_IRQ)));
++    qdev_connect_gpio_out(DEVICE(&s->pm8821), 0, qemu_irq_invert(
++        qdev_get_gpio_in(DEVICE(&s->tlmm), APQ8064_GPIO_PM8821_IRQ)));
++    object_property_set_link(OBJECT(&s->ssbi), "pmic", OBJECT(&s->pm8921),
++                             &error_abort);
++    object_property_set_link(OBJECT(&s->ssbi2), "pmic", OBJECT(&s->pm8821),
++                             &error_abort);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->ssbi), errp) ||
++        !sysbus_realize(SYS_BUS_DEVICE(&s->ssbi2), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->ssbi), 0, APQ8064_SSBI_PM8921);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->ssbi2), 0, APQ8064_SSBI_PM8821);
++
+     /* Plain register files: settings that only need to read back */
+     apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
+     apq8064_ram(s, &s->imem, "apq8064.imem", APQ8064_IMEM, 0x1000);
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index fbfbcb6..5e63adf 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -16,6 +16,8 @@
+ #include "hw/misc/qcom_kpss_acc.h"
+ #include "hw/misc/qcom_apq8064_clk.h"
+ #include "hw/misc/qcom_rpm.h"
++#include "hw/misc/qcom_pm8xxx.h"
++#include "hw/gpio/qcom_tlmm.h"
+ #include "target/arm/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -48,6 +50,11 @@ struct QcomApq8064State {
+     QcomClkCtlState lcc;
+     QcomRpmState rpm;
+     MsmUartDmState uart[APQ8064_NUM_UART];
++    QcomTlmmState tlmm;
++    QcomSsbiState ssbi;         /* PM8921 */
++    QcomSsbiState ssbi2;        /* PM8821 */
++    QcomPm8xxxState pm8921;
++    QcomPm8xxxState pm8821;
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;
+@@ -64,6 +71,11 @@ struct QcomApq8064State {
+     uint32_t warm_boot_addr[APQ8064_NCPUS];
+ };
+ 
++#define APQ8064_NUM_GPIOS       90
++
++/* PM8921 GPIOs that read high when nothing drives them (volume keys) */
++#define APQ8064_PM8921_PULLUPS  (BIT_ULL(3) | BIT_ULL(37))
++
+ /* GIC input for shared peripheral interrupt @n (GIC_SPI n in the DT) */
+ qemu_irq apq8064_spi(QcomApq8064State *s, int n);
+ 

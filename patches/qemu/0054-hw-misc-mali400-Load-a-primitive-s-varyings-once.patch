@@ -1,0 +1,201 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:57:27 +0100
+Subject: [PATCH] hw/misc/mali400: Load a primitive's varyings once
+
+The PP interpolated varyings by reading the vertex data from guest memory
+on every use, for every lane.  Load each varying slot of the primitive's
+vertices on first use instead; this speeds up shader heavy scenes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 132 ++++++++++++++++++++++++-------------------
+ 1 file changed, 75 insertions(+), 57 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 8e82386..792210a 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1035,6 +1035,9 @@ typedef struct PPQuad {
+     int tile_pix[4];        /* pixel index inside the tile buffer */
+     uint32_t vtx[3];
+     int nvtx;               /* 1 for points: flat */
++    /* the primitive's per-vertex varyings, loaded on first use */
++    uint32_t vary_cached;
++    float vary[12][3][4];
+ } PPQuad;
+ 
+ typedef struct PPState {
+@@ -1204,78 +1207,90 @@ static void pp_write_scl(PPQuad *q, int l, int idx, float v, int mod)
+     q->reg[l][idx >> 2][idx & 3] = pp_round(q, pp_outmod(v, mod));
+ }
+ 
+-/* Fetch varying slot @slot for the lane through its weights */
+-static void pp_interp_varying(PPState *st, PPQuad *q, int l, int slot,
+-                              float *out)
++/* Read varying @slot of vertex @vtx from the varying buffer */
++static void pp_load_varying(PPState *st, int slot, uint32_t vtx, float *v)
+ {
+     PPRsw *r = &st->rsw;
+-    int t;
+-    float acc[4] = { 0, 0, 0, 0 };
+-
+-    if (slot < 0 || slot >= 12) {
+-        memset(out, 0, 16);
+-        return;
+-    }
+-    t = r->vary_type[slot];
+-    for (int k = 0; k < q->nvtx; k++) {
+-        uint32_t addr = r->vary_addr + q->vtx[k] * r->vary_stride +
+-                        r->vary_off[slot];
+-        float v[4] = { 0, 0, 0, 1 };
+-        float wgt = q->nvtx == 1 ? 1.0f : q->bary[l][k];
++    int t = r->vary_type[slot];
++    uint32_t addr = r->vary_addr + vtx * r->vary_stride + r->vary_off[slot];
+ 
+-        switch (t) {
+-        case 0:
+-        case 1: {
+-            uint32_t w[4];
+-            int n = t == 0 ? 4 : 2;
++    v[0] = v[1] = v[2] = 0.0f;
++    v[3] = 1.0f;
++    switch (t) {
++    case 0:
++    case 1: {
++        uint32_t w[4];
++        int n = t == 0 ? 4 : 2;
+ 
+-            mali_read(st->m, addr, w, n * 4);
+-            for (int i = 0; i < n; i++) {
+-                uint32_t x = le32_to_cpu(w[i]);
++        mali_read(st->m, addr, w, n * 4);
++        for (int i = 0; i < n; i++) {
++            uint32_t x = le32_to_cpu(w[i]);
+ 
+-                memcpy(&v[i], &x, 4);
+-            }
+-            break;
++            memcpy(&v[i], &x, 4);
+         }
+-        case 2:
+-        case 3: {
+-            uint16_t h[4];
+-            int n = t == 2 ? 4 : 2;
++        break;
++    }
++    case 2:
++    case 3: {
++        uint16_t h[4];
++        int n = t == 2 ? 4 : 2;
+ 
+-            mali_read(st->m, addr, h, n * 2);
+-            for (int i = 0; i < n; i++) {
+-                v[i] = mali_f16_to_f32(le16_to_cpu(h[i]));
+-            }
+-            break;
++        mali_read(st->m, addr, h, n * 2);
++        for (int i = 0; i < n; i++) {
++            v[i] = mali_f16_to_f32(le16_to_cpu(h[i]));
+         }
+-        case 4:
+-        case 5: {
+-            uint16_t h[2];
++        break;
++    }
++    case 4:
++    case 5: {
++        uint16_t h[2];
+ 
+-            mali_read(st->m, addr, h, 4);
+-            for (int i = 0; i < 2; i++) {
+-                uint16_t x = le16_to_cpu(h[i]);
++        mali_read(st->m, addr, h, 4);
++        for (int i = 0; i < 2; i++) {
++            uint16_t x = le16_to_cpu(h[i]);
+ 
+-                v[i] = t == 4 ? MAX((int16_t)x / 32767.0f, -1.0f) :
+-                                x / 65535.0f;
+-            }
+-            break;
++            v[i] = t == 4 ? MAX((int16_t)x / 32767.0f, -1.0f) : x / 65535.0f;
+         }
+-        default: {
+-            uint8_t b[4];
++        break;
++    }
++    default: {
++        uint8_t b[4];
+ 
+-            mali_read(st->m, addr, b, 4);
+-            for (int i = 0; i < 4; i++) {
+-                v[i] = b[i] / 255.0f;
+-            }
+-            if (t == 6) {
+-                v[3] = 1.0f;
+-            }
+-            break;
++        mali_read(st->m, addr, b, 4);
++        for (int i = 0; i < 4; i++) {
++            v[i] = b[i] / 255.0f;
+         }
++        if (t == 6) {
++            v[3] = 1.0f;
++        }
++        break;
++    }
++    }
++}
++
++/* Varying @slot for the lane: the primitive's vertices through its weights */
++static void pp_interp_varying(PPState *st, PPQuad *q, int l, int slot,
++                              float *out)
++{
++    float acc[4] = { 0, 0, 0, 0 };
++
++    if (slot < 0 || slot >= 12) {
++        memset(out, 0, 16);
++        return;
++    }
++    if (!(q->vary_cached & (1 << slot))) {
++        for (int k = 0; k < q->nvtx; k++) {
++            pp_load_varying(st, slot, q->vtx[k], q->vary[slot][k]);
+         }
++        q->vary_cached |= 1 << slot;
++    }
++    if (q->nvtx == 1) {
++        memcpy(out, q->vary[slot][0], 16);
++        return;
++    }
++    for (int k = 0; k < q->nvtx; k++) {
+         for (int i = 0; i < 4; i++) {
+-            acc[i] += v[i] * wgt;
++            acc[i] += q->vary[slot][k][i] * q->bary[l][k];
+         }
+     }
+     memcpy(out, acc, 16);
+@@ -2268,6 +2283,7 @@ static void pp_triangle(PPState *st, PPQuad *q, uint32_t i0, uint32_t i1,
+     q->vtx[1] = i1;
+     q->vtx[2] = i2;
+     q->nvtx = 3;
++    q->vary_cached = 0;
+ 
+     {
+         float dz1 = t.v[1].z - t.v[0].z, dz2 = t.v[2].z - t.v[0].z;
+@@ -2359,6 +2375,7 @@ static void pp_point(PPState *st, PPQuad *q, uint32_t idx, float size)
+     q->front = true;
+     q->vtx[0] = idx;
+     q->nvtx = 1;
++    q->vary_cached = 0;
+     pp_shade_prim(st, (int)floorf(p.v.x - size / 2),
+                   (int)ceilf(p.v.x + size / 2),
+                   (int)floorf(p.v.y - size / 2), (int)ceilf(p.v.y + size / 2),
+@@ -2433,6 +2450,7 @@ static void pp_line(PPState *st, PPQuad *q, uint32_t i0, uint32_t i1,
+     q->vtx[1] = i1;
+     q->vtx[2] = i1;
+     q->nvtx = 2;
++    q->vary_cached = 0;
+     minx = MIN(ln.a.x, ln.b.x) - ln.hw;
+     maxx = MAX(ln.a.x, ln.b.x) + ln.hw;
+     miny = MIN(ln.a.y, ln.b.y) - ln.hw;

@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 19:45:14 +0100
+Subject: [PATCH] hw/arm/exynos4412: Secure SFR access in the monitor; DMC;
+ ATAG machine id
+
+Samsung's 3.0 kernels read secure-only registers through the monitor
+(SMC_CMD_REG: r1 = class << 30 | address >> 2, value in r2).  Answer
+reads and writes; their exynos_smc_readsfr() keeps a pointer in r12
+across the call, so the handler changes only r0-r3.
+
+Map the DMC register files at 0x10600000 and 0x10610000.
+
+For kernels booted with ATAGs pass machine number 3765 (SMDK4412), as
+Samsung's boot loader does on the Galaxy S III; device tree kernels
+ignore it.  With these the CyanogenMod 11 kernel (3.0.64) boots to
+Android's init.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c     | 87 +++++++++++++++++++++++++----------------
+ hw/arm/exynos4_boards.c |  7 +++-
+ 2 files changed, 59 insertions(+), 35 deletions(-)
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 5473170..1846532 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -47,6 +47,8 @@
+ #define EXYNOS4412_CMU_ADDR             0x10030000
+ #define EXYNOS4412_MCT_ADDR             0x10050000
+ #define EXYNOS4412_RTC_ADDR             0x10070000
++#define EXYNOS4412_DMC0_ADDR            0x10600000
++#define EXYNOS4412_DMC1_ADDR            0x10610000
+ #define EXYNOS4412_COMBINER_ADDR        0x10440000
+ #define EXYNOS4412_GIC_CPU_ADDR         0x10480000
+ #define EXYNOS4412_GIC_DIST_ADDR        0x10490000
+@@ -146,6 +148,8 @@ static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
+  *      L2X0SETUP2 (-23): L2C[0x104] = r2 ; L2C[0xf80] = r1
+  *      L2X0INVALL (-24): L2C[0x77c] = 0xffff
+  *      L2X0DEBUG (-25):  L2C[0xf40] = r1
++ *      REG (-101): r1 = class << 30 | address >> 2; class 3 reads the
++ *                  register into r2, class 1 writes r2 to it
+  *      CPU0AFTR (-5), SLEEP (-3): dsb ; wfi
+  *      anything else (CPU1BOOT, C15RESUME, ...): nothing
+  *      r0 = 0 ; movs pc, lr
+@@ -173,18 +177,18 @@ static const uint32_t exynos4412_irom[] = {
+     0xe1a0c00e, /* 0040: mov ip, lr                           */
+     0xeb000006, /* 0044: bl 64 <secure_init>                  */
+     0xee110f11, /* 0048: mrc 15, 0, r0, cr1, cr1, {0}         */
+-    0xe3800031, /* 004c: orr r0, r0, #0x31                    */
++    0xe3800031, /* 004c: orr r0, r0, #49                      */
+     0xee010f11, /* 0050: mcr 15, 0, r0, cr1, cr1, {0}         */
+     0xf57ff06f, /* 0054: isb sy                               */
+     0xe3a00000, /* 0058: mov r0, #0                           */
+     0xe1600070, /* 005c: smc 0                                */
+     0xe12fff1c, /* 0060: bx ip                                */
+     /* secure_init */
+-    0xe24f004c, /* 0064: sub r0, pc, #76  (monitor_vectors)   */
++    0xe24f004c, /* 0064: sub r0, pc, #76                      */
+     0xee0c0f30, /* 0068: mcr 15, 0, r0, cr12, cr0, {1}        */
+     0xee110f51, /* 006c: mrc 15, 0, r0, cr1, cr1, {2}         */
+-    0xe3800b03, /* 0070: orr r0, r0, #0xc00                   */
+-    0xe3800806, /* 0074: orr r0, r0, #0x60000                 */
++    0xe3800b03, /* 0070: orr r0, r0, #3072                    */
++    0xe3800806, /* 0074: orr r0, r0, #393216                  */
+     0xee010f51, /* 0078: mcr 15, 0, r0, cr1, cr1, {2}         */
+     0xf57ff06f, /* 007c: isb sy                               */
+     0xe12fff1e, /* 0080: bx lr                                */
+@@ -192,9 +196,9 @@ static const uint32_t exynos4412_irom[] = {
+     0xebfffff6, /* 0084: bl 64 <secure_init>                  */
+     0xee104fb0, /* 0088: mrc 15, 0, r4, cr0, cr0, {5}         */
+     0xe2044003, /* 008c: and r4, r4, #3                       */
+-    0xe59f50e0, /* 0090: ldr r5, [pc, #224]  (0x178)          */
++    0xe59f510c, /* 0090: ldr r5, [pc, #268]                   */
+     0xe0855104, /* 0094: add r5, r5, r4, lsl #2               */
+-    0xe59f60dc, /* 0098: ldr r6, [pc, #220]  (0x17c)          */
++    0xe59f6108, /* 0098: ldr r6, [pc, #264]                   */
+     0xe0866704, /* 009c: add r6, r6, r4, lsl #14              */
+     0xe3a000ff, /* 00a0: mov r0, #255                         */
+     0xe5860004, /* 00a4: str r0, [r6, #4]                     */
+@@ -206,61 +210,72 @@ static const uint32_t exynos4412_irom[] = {
+     0xe320f003, /* 00bc: wfi                                  */
+     0xeafffffa, /* 00c0: b b0                                 */
+     0xf1020016, /* 00c4: cps #22                              */
+-    0xe3a00031, /* 00c8: mov r0, #0x31                        */
++    0xe3a00031, /* 00c8: mov r0, #49                          */
+     0xee010f11, /* 00cc: mcr 15, 0, r0, cr1, cr1, {0}         */
+     0xf57ff06f, /* 00d0: isb sy                               */
+-    0xe30001d3, /* 00d4: movw r0, #0x1d3                      */
++    0xe30001d3, /* 00d4: movw r0, #467                        */
+     0xe16ff000, /* 00d8: msr SPSR_fsxc, r0                    */
+     0xe1a0e007, /* 00dc: mov lr, r7                           */
+     0xe1b0f00e, /* 00e0: movs pc, lr                          */
+     /* smc_handler */
+     0xe3700015, /* 00e4: cmn r0, #21                          */
+-    0x059fc090, /* 00e8: ldreq ip, [pc, #144]  (0x180)        */
++    0x059fc0bc, /* 00e8: ldreq ip, [pc, #188]                 */
+     0x058c1100, /* 00ec: streq r1, [ip, #256]                 */
+-    0x0a00001b, /* 00f0: beq 164 <smc_done>                   */
++    0x0a00001d, /* 00f0: beq 16c <smc_done>                   */
+     0xe3700016, /* 00f4: cmn r0, #22                          */
+-    0x059fc080, /* 00f8: ldreq ip, [pc, #128]  (0x180)        */
++    0x059fc0ac, /* 00f8: ldreq ip, [pc, #172]                 */
+     0x058c1108, /* 00fc: streq r1, [ip, #264]                 */
+     0x058c210c, /* 0100: streq r2, [ip, #268]                 */
+     0x028ccc0f, /* 0104: addeq ip, ip, #3840                  */
+     0x058c3060, /* 0108: streq r3, [ip, #96]                  */
+-    0x0a000014, /* 010c: beq 164 <smc_done>                   */
++    0x0a000016, /* 010c: beq 16c <smc_done>                   */
+     0xe3700017, /* 0110: cmn r0, #23                          */
+-    0x059fc064, /* 0114: ldreq ip, [pc, #100]  (0x180)        */
++    0x059fc090, /* 0114: ldreq ip, [pc, #144]                 */
+     0x058c2104, /* 0118: streq r2, [ip, #260]                 */
+     0x028ccc0f, /* 011c: addeq ip, ip, #3840                  */
+     0x058c1080, /* 0120: streq r1, [ip, #128]                 */
+-    0x0a00000e, /* 0124: beq 164 <smc_done>                   */
++    0x0a000010, /* 0124: beq 16c <smc_done>                   */
+     0xe3700018, /* 0128: cmn r0, #24                          */
+-    0x059fc04c, /* 012c: ldreq ip, [pc, #76]  (0x180)         */
+-    0x059f104c, /* 0130: ldreq r1, [pc, #76]  (0x184)         */
++    0x059fc078, /* 012c: ldreq ip, [pc, #120]                 */
++    0x059f1078, /* 0130: ldreq r1, [pc, #120]                 */
+     0x028ccc07, /* 0134: addeq ip, ip, #1792                  */
+     0x058c107c, /* 0138: streq r1, [ip, #124]                 */
+-    0x0a000008, /* 013c: beq 164 <smc_done>                   */
++    0x0a00000a, /* 013c: beq 16c <smc_done>                   */
+     0xe3700019, /* 0140: cmn r0, #25                          */
+-    0x059fc034, /* 0144: ldreq ip, [pc, #52]  (0x180)         */
++    0x059fc060, /* 0144: ldreq ip, [pc, #96]                  */
+     0x028ccc0f, /* 0148: addeq ip, ip, #3840                  */
+     0x058c1040, /* 014c: streq r1, [ip, #64]                  */
+-    0x0a000003, /* 0150: beq 164 <smc_done>                   */
+-    0xe3700005, /* 0154: cmn r0, #5                           */
+-    0x0a000003, /* 0158: beq 16c <smc_idle>                   */
+-    0xe3700003, /* 015c: cmn r0, #3                           */
+-    0x0a000001, /* 0160: beq 16c <smc_idle>                   */
++    0x0a000005, /* 0150: beq 16c <smc_done>                   */
++    0xe3700065, /* 0154: cmn r0, #101                         */
++    0x0a000008, /* 0158: beq 180 <smc_reg>                    */
++    0xe3700005, /* 015c: cmn r0, #5                           */
++    0x0a000003, /* 0160: beq 174 <smc_idle>                   */
++    0xe3700003, /* 0164: cmn r0, #3                           */
++    0x0a000001, /* 0168: beq 174 <smc_idle>                   */
+     /* smc_done */
+-    0xe3a00000, /* 0164: mov r0, #0                           */
+-    0xe1b0f00e, /* 0168: movs pc, lr                          */
++    0xe3a00000, /* 016c: mov r0, #0                           */
++    0xe1b0f00e, /* 0170: movs pc, lr                          */
+     /* smc_idle */
+-    0xf57ff04f, /* 016c: dsb sy                               */
+-    0xe320f003, /* 0170: wfi                                  */
+-    0xeafffffa, /* 0174: b 164 <smc_done>                     */
+-    /* literal pool */
+-    0x0204f01c, /* 0178: sysram_ns + 0x1c: boot addresses     */
+-    EXYNOS4412_GIC_CPU_ADDR, /* 017c                          */
+-    EXYNOS4412_L2C_ADDR, /* 0180                              */
+-    0x0000ffff, /* 0184                                       */
++    0xf57ff04f, /* 0174: dsb sy                               */
++    0xe320f003, /* 0178: wfi                                  */
++    0xeafffffa, /* 017c: b 16c <smc_done>                     */
++    /* smc_reg */
++    0xe1a03f21, /* 0180: lsr r3, r1, #30                      */
++    0xe3c11103, /* 0184: bic r1, r1, #-1073741824             */
++    0xe1a01101, /* 0188: lsl r1, r1, #2                       */
++    0xe3530003, /* 018c: cmp r3, #3                           */
++    0x05912000, /* 0190: ldreq r2, [r1]                       */
++    0xe3530001, /* 0194: cmp r3, #1                           */
++    0x05812000, /* 0198: streq r2, [r1]                       */
++    0xe3a01000, /* 019c: mov r1, #0                           */
++    0xeafffff1, /* 01a0: b 16c <smc_done>                     */
++    0x0204f01c, /* 01a4: sysram_ns + 0x1c: boot addresses     */
++    0x10480000, /* 01a8: GIC CPU interface                    */
++    0x10502000, /* 01ac: L2 cache controller                  */
++    0x0000ffff, /* 01b0: all ways                             */
+ };
+ 
+-QEMU_BUILD_BUG_ON(sizeof(exynos4412_irom) != 0x188);
++QEMU_BUILD_BUG_ON(sizeof(exynos4412_irom) != 0x1b4);
+ 
+ /* Chip ID block: product ID (Exynos4412 rev 1.1), package, operating mode */
+ #define EXYNOS4412_PRO_ID   0xe4412211
+@@ -513,6 +528,10 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     /* Clock controller */
+     sysbus_create_simple("exynos4412.cmu", EXYNOS4412_CMU_ADDR, NULL);
+ 
++    /* Memory controllers (registers only) */
++    sysbus_create_simple("exynos4412.dmc", EXYNOS4412_DMC0_ADDR, NULL);
++    sysbus_create_simple("exynos4412.dmc", EXYNOS4412_DMC1_ADDR, NULL);
++
+     sysbus_create_simple("exynos4210.rng", EXYNOS4412_RNG_ADDR, NULL);
+ 
+     /* Pin controllers */
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index 7ff90aa..0bfff52 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -340,7 +340,12 @@ static void i9300_init(MachineState *machine)
+ 
+     s->binfo.ram_size = machine->ram_size;
+     s->binfo.loader_start = EXYNOS4412_DRAM_BASE_ADDR;
+-    s->binfo.board_id = -1;
++    /*
++     * Machine number for kernels booted with ATAGs: Samsung's boot loader
++     * passes SMDK4412, which their 3.0 kernels map to the midas boards.
++     * Device tree kernels ignore it.
++     */
++    s->binfo.board_id = 3765;
+     /* Linux runs in the non-secure world under the boot ROM's monitor */
+     s->binfo.board_setup_addr = EXYNOS4412_BOARD_SETUP_ADDR;
+     s->binfo.write_board_setup = i9300_write_board_setup;

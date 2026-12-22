@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:58:44 +0100
+Subject: [PATCH] hw/sd/qcom_sdcc: DMA through the DML and BAM, program done
+
+With DMA enabled in DATACTRL, the SDCC moves data through its DML (data
+mover lite, registers at 0x800) to and from the producer and consumer
+pipes of the BAM next to it, named in DML_PIPE_ID.  Mainline's mmci
+(with bam_dma) and Qualcomm's msm_sdcc (with its SPS driver) both use
+this path when the BAM is there.
+
+Also report PROGDONE for commands with PROGENA: msm_sdcc waits for it
+after R1b commands such as CMD6 and times out otherwise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/sd/qcom_sdcc.c         | 99 +++++++++++++++++++++++++++++++++++++--
+ include/hw/sd/qcom_sdcc.h |  3 ++
+ 2 files changed, 98 insertions(+), 4 deletions(-)
+
+diff --git a/hw/sd/qcom_sdcc.c b/hw/sd/qcom_sdcc.c
+index fb4360f..2c31cf6 100644
+--- a/hw/sd/qcom_sdcc.c
++++ b/hw/sd/qcom_sdcc.c
+@@ -5,9 +5,11 @@
+  * Card Interface, with a 16-word FIFO, a 24-bit data length, the block
+  * size in DATACTRL[15:4] and a "data command" flag in the command
+  * register.  Linux's mmci driver ("arm,pl18x" with the Qualcomm
+- * peripheral ID) drives it; data moves by programmed I/O through the
+- * FIFO, the BAM DMA engine next to it is not modelled.  Commands and
+- * data complete at once.
++ * peripheral ID) and Qualcomm's msm_sdcc drive it.  Data moves by
++ * programmed I/O through the FIFO or, with DMA enabled in DATACTRL,
++ * through the DML (data mover lite, at 0x800) to and from the pipes of
++ * the BAM next to the controller (the "bam" link).  Commands and data
++ * complete at once.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+  *
+@@ -47,9 +49,17 @@
+ #define CMD_RESPONSE        BIT(6)
+ #define CMD_LONGRSP         BIT(7)
+ #define CMD_ENABLE          BIT(10)
++#define CMD_PROGENA         BIT(11)     /* report the end of busy */
+ 
+ #define DATA_ENABLE         BIT(0)
+ #define DATA_DIRECTION      BIT(1)  /* card to controller */
++#define DATA_DMA_ENABLE     BIT(3)
++
++#define SDCC_DML            0x800
++#define SDCC_DML_END        0x82c
++#define DML_PIPE_ID         0x1c
++#define DML_PRODUCER(s)     ((s)->dml[DML_PIPE_ID / 4] & 0x1f)
++#define DML_CONSUMER(s)     (((s)->dml[DML_PIPE_ID / 4] >> 16) & 0x1f)
+ 
+ #define ST_CMDCRCFAIL       BIT(0)
+ #define ST_CMDTIMEOUT       BIT(2)
+@@ -67,8 +77,9 @@
+ #define ST_RXFIFOEMPTY      BIT(19)
+ #define ST_TXDATAAVLBL      BIT(20)
+ #define ST_RXDATAAVLBL      BIT(21)
++#define ST_PROGDONE         BIT(23)
+ #define ST_FIFO_BITS        (0x3f << 16 | 0xf << 12)
+-#define ST_CLEARABLE        0x7ff
++#define ST_CLEARABLE        (0x7ff | ST_PROGDONE)
+ 
+ #define FIFO_HALF           (QCOM_SDCC_FIFO_WORDS / 2)
+ 
+@@ -103,6 +114,40 @@ static uint32_t qcom_sdcc_fifo_pop(QcomSdccState *s)
+     return value;
+ }
+ 
++/* Move data between card and the BAM pipes of the DML */
++static void qcom_sdcc_run_dma(QcomSdccState *s, bool is_read)
++{
++    uint8_t buf[4096];
++    size_t n, moved;
++    bool eot;
++
++    while (s->datacnt) {
++        if (is_read) {
++            if (!sdbus_data_ready(&s->sdbus)) {
++                break;
++            }
++            n = MIN(MIN(s->datacnt, sizeof(buf)),
++                    qcom_bam_available(s->bam, DML_PRODUCER(s)));
++            if (!n) {
++                break;
++            }
++            sdbus_read_data(&s->sdbus, buf, n);
++            s->datacnt -= n;
++            moved = qcom_bam_produce(s->bam, DML_PRODUCER(s), buf, n,
++                                     !s->datacnt);
++            assert(moved == n);
++        } else {
++            n = qcom_bam_consume(s->bam, DML_CONSUMER(s), buf,
++                                 MIN(s->datacnt, sizeof(buf)), &eot);
++            if (!n) {
++                break;
++            }
++            sdbus_write_data(&s->sdbus, buf, n);
++            s->datacnt -= n;
++        }
++    }
++}
++
+ /* Move data between card and FIFO, then recompute the FIFO status */
+ static void qcom_sdcc_run(QcomSdccState *s)
+ {
+@@ -110,6 +155,17 @@ static void qcom_sdcc_run(QcomSdccState *s)
+     bool is_read = s->datactrl & DATA_DIRECTION;
+     uint32_t bits = 0;
+ 
++    if (active && (s->datactrl & DATA_DMA_ENABLE) && s->bam) {
++        qcom_sdcc_run_dma(s, is_read);
++        s->status &= ~ST_FIFO_BITS;
++        if (!s->datacnt) {
++            s->datactrl &= ~DATA_ENABLE;
++            s->data_started = false;
++            s->status |= ST_DATAEND | ST_DATABLOCKEND;
++            trace_qcom_sdcc_data_end();
++        }
++        return;
++    }
+     if (active && is_read) {
+         while (s->datacnt && s->fifo_len < QCOM_SDCC_FIFO_WORDS &&
+                sdbus_data_ready(&s->sdbus)) {
+@@ -199,6 +255,9 @@ static void qcom_sdcc_command(QcomSdccState *s)
+             return;
+         }
+         s->status |= ST_CMDRESPEND;
++        if (s->cmd & CMD_PROGENA) {
++            s->status |= ST_PROGDONE;   /* the card is never busy */
++        }
+     } else {
+         s->status |= ST_CMDSENT;
+     }
+@@ -246,6 +305,8 @@ static uint64_t qcom_sdcc_read(void *opaque, hwaddr offset, unsigned size)
+         return value;
+     case SDCC_PERIPH_ID0 ... SDCC_PERIPH_ID0 + 0x1c:
+         return qcom_sdcc_id[(offset - SDCC_PERIPH_ID0) / 4];
++    case SDCC_DML ... SDCC_DML_END:
++        return s->dml[(offset - SDCC_DML) / 4];
+     default:
+         qemu_log_mask(LOG_UNIMP, "%s: unimplemented read at 0x%" HWADDR_PRIx
+                       "\n", __func__, offset);
+@@ -303,6 +364,9 @@ static void qcom_sdcc_write(void *opaque, hwaddr offset, uint64_t value,
+     case SDCC_FIFO ... SDCC_FIFO_END:
+         qcom_sdcc_fifo_push(s, value);
+         break;
++    case SDCC_DML ... SDCC_DML_END:
++        s->dml[(offset - SDCC_DML) / 4] = value;
++        break;
+     default:
+         qemu_log_mask(LOG_UNIMP, "%s: unimplemented write at 0x%" HWADDR_PRIx
+                       " value 0x%" PRIx64 "\n", __func__, offset, value);
+@@ -331,8 +395,32 @@ static void qcom_sdcc_reset(DeviceState *dev)
+     s->mask[0] = s->mask[1] = 0;
+     s->data_started = false;
+     s->fifo_pos = s->fifo_len = 0;
++    memset(s->dml, 0, sizeof(s->dml));
+ }
+ 
++/* The BAM has new descriptors: carry on with a DMA transfer */
++static void qcom_sdcc_bam_notify(void *opaque, int pipe)
++{
++    QcomSdccState *s = opaque;
++
++    qcom_sdcc_run(s);
++    qcom_sdcc_update(s);
++}
++
++static void qcom_sdcc_realize(DeviceState *dev, Error **errp)
++{
++    QcomSdccState *s = QCOM_SDCC(dev);
++
++    if (s->bam) {
++        qcom_bam_set_notify(s->bam, qcom_sdcc_bam_notify, s);
++    }
++}
++
++static const Property qcom_sdcc_properties[] = {
++    DEFINE_PROP_LINK("bam", QcomSdccState, bam, TYPE_QCOM_BAM,
++                     QcomBamState *),
++};
++
+ static void qcom_sdcc_init(Object *obj)
+ {
+     QcomSdccState *s = QCOM_SDCC(obj);
+@@ -375,6 +463,7 @@ static const VMStateDescription vmstate_qcom_sdcc = {
+         VMSTATE_UINT32(fifo_pos, QcomSdccState),
+         VMSTATE_UINT32(fifo_len, QcomSdccState),
+         VMSTATE_VALIDATE("fifo", qcom_sdcc_fifo_valid),
++        VMSTATE_UINT32_ARRAY(dml, QcomSdccState, 0x30 / 4),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+@@ -383,8 +472,10 @@ static void qcom_sdcc_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
++    dc->realize = qcom_sdcc_realize;
+     device_class_set_legacy_reset(dc, qcom_sdcc_reset);
+     dc->vmsd = &vmstate_qcom_sdcc;
++    device_class_set_props(dc, qcom_sdcc_properties);
+ }
+ 
+ static const TypeInfo qcom_sdcc_info = {
+diff --git a/include/hw/sd/qcom_sdcc.h b/include/hw/sd/qcom_sdcc.h
+index eed01c0..706abb5 100644
+--- a/include/hw/sd/qcom_sdcc.h
++++ b/include/hw/sd/qcom_sdcc.h
+@@ -11,6 +11,7 @@
+ 
+ #include "hw/core/sysbus.h"
+ #include "hw/sd/sd.h"
++#include "hw/dma/qcom_bam.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_QCOM_SDCC "qcom-sdcc"
+@@ -41,6 +42,8 @@ struct QcomSdccState {
+     uint32_t fifo[QCOM_SDCC_FIFO_WORDS];
+     uint32_t fifo_pos;
+     uint32_t fifo_len;
++    QcomBamState *bam;      /* behind the DML, for DMA transfers */
++    uint32_t dml[0x30 / 4];
+ };
+ 
+ #endif /* HW_SD_QCOM_SDCC_H */

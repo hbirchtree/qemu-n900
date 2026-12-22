@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:00:32 +0100
+Subject: [PATCH] docs/system/arm/virt: Document the mali400 option
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/virt.rst | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/docs/system/arm/virt.rst b/docs/system/arm/virt.rst
+index 5f6dd17..0585bc1 100644
+--- a/docs/system/arm/virt.rst
++++ b/docs/system/arm/virt.rst
+@@ -222,6 +222,14 @@ ras
+   Set ``on``/``off`` to enable/disable reporting host memory errors to a guest
+   using ACPI and guest external abort exceptions. The default is off.
+ 
++mali400
++  Set ``on``/``off`` to add an ARM Mali-400 MP4 GPU (the one in the Exynos
++  4412) at 0x09100000 with a ``arm,mali-400`` device tree node, which the
++  Linux ``lima`` driver and Mesa's ``lima`` driver can use. The GPU is
++  modelled at the hardware level: vertex and fragment shaders are
++  interpreted, the fragment processor computing at half precision like the
++  real chip. The default is off.
++
+ acpi
+   Set ``on``/``off``/``auto`` to enable/disable ACPI.
+ 

@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:01:49 +0100
+Subject: [PATCH] hw/misc/adreno3xx: TILE_4X4 surfaces
+
+Qualcomm's driver keeps most textures, and some render targets, in
+TILE_4X4: 4x4 texel tiles of 16 consecutive texels, row by row, with
+the pitch being that of a row of tiles (four texel rows).  Fetch such
+textures, resolve to such buffers and render to them in bypass mode.
+
+The layout decodes the driver's font cache, icons and wallpapers
+correctly; TILE_32X32 and TILE_4X2 remain unimplemented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c     | 62 ++++++++++++++++++++++++++++++++----
+ hw/misc/adreno3xx_internal.h |  2 ++
+ hw/misc/adreno3xx_tex.c      | 10 ++++++
+ 3 files changed, 67 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 4cc42fc..6892e3d 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -53,7 +53,7 @@
+ 
+ typedef struct A3xxMrt {
+     bool enabled;
+-    uint32_t fmt, swap;
++    uint32_t fmt, swap, tile;
+     bool srgb;
+     uint32_t base, pitch;
+     int cpp;
+@@ -1028,8 +1028,9 @@ static uint8_t *color_ptr(A3xxJob *j, A3xxMem *mem, const A3xxMrt *m,
+                           int x, int y)
+ {
+     if (j->bypass) {
+-        return a3xx_ptr(mem, m->base + y * m->pitch + x * m->cpp, m->cpp,
+-                        true);
++        mem->unit = "rb";
++        return a3xx_ptr(mem, a3xx_surface_addr(m->base, m->pitch, m->tile,
++                                               x, y, m->cpp), m->cpp, true);
+     }
+     return gmem_ptr(j->g, m->base + (y - j->oy) * m->pitch +
+                     (x - j->ox) * m->cpp, m->cpp);
+@@ -1660,6 +1661,7 @@ static void setup_rb_state(A3xxGpu *g, A3xxJob *j)
+         }
+         m->fmt = info & 0x3f;
+         m->swap = (info >> 10) & 3;
++        m->tile = (info >> 6) & 3;
+         m->srgb = info & (1u << 14);
+         m->pitch = (info >> 17) << 5;
+         m->base = (R(g, REG_RB_MRT_BUF_BASE(i)) >> 4) << 5;
+@@ -1734,6 +1736,52 @@ static void setup_scissor(A3xxGpu *g, A3xxJob *j)
+ /* ------------------------------------------------------------------ */
+ /* Resolve (GMEM to memory)                                            */
+ 
++/*
++ * Address of pixel (x, y) of a surface in memory.  TILE_4X4 (what
++ * Qualcomm's driver uses for textures and window buffers) keeps 4x4 pixel
++ * tiles of 16 consecutive pixels, row by row, and the pitch is the size
++ * of a row of tiles (four pixel rows).
++ */
++uint32_t a3xx_surface_addr(uint32_t base, uint32_t pitch, uint32_t tile,
++                           int x, int y, int cpp)
++{
++    if (tile == 1) {
++        return base + (y >> 2) * pitch +
++               ((x >> 2) * 16 + (y & 3) * 4 + (x & 3)) * cpp;
++    }
++    return base + y * pitch + x * cpp;
++}
++
++/* read or write a row of n pixels from (x, y) */
++static void surface_row(A3xxMem *mem, uint32_t base, uint32_t pitch,
++                        uint32_t tile, int x, int y, int n, int cpp,
++                        uint8_t *buf, bool write)
++{
++    if (tile != 1) {
++        uint32_t a = a3xx_surface_addr(base, pitch, 0, x, y, cpp);
++
++        if (write) {
++            a3xx_write(mem, a, buf, n * cpp);
++        } else {
++            a3xx_read(mem, a, buf, n * cpp);
++        }
++        return;
++    }
++    while (n > 0) {
++        int run = MIN(n, 4 - (x & 3));
++        uint32_t a = a3xx_surface_addr(base, pitch, 1, x, y, cpp);
++
++        if (write) {
++            a3xx_write(mem, a, buf, run * cpp);
++        } else {
++            a3xx_read(mem, a, buf, run * cpp);
++        }
++        buf += run * cpp;
++        x += run;
++        n -= run;
++    }
++}
++
+ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+ {
+     uint32_t cc = R(g, REG_RB_COPY_CONTROL);
+@@ -1757,7 +1805,7 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+     if (cpp == 0) {
+         cpp = 4;
+     }
+-    if (tile != 0) {
++    if (tile > 1) {
+         qemu_log_mask(LOG_UNIMP, "adreno3xx: resolve to tiled (%u) "
+                       "memory\n", tile);
+     }
+@@ -1785,7 +1833,6 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+     for (int y = y0; y < y1; y++) {
+         uint8_t *src = gmem_ptr(g, gbase + (y - j->oy) * spitch +
+                                 (x0 - j->ox) * cpp, (x1 - x0) * cpp);
+-        uint32_t daddr = dbase + y * dpitch + x0 * cpp;
+         uint32_t n = (x1 - x0) * cpp;
+         g_autofree uint8_t *row = NULL;
+ 
+@@ -1815,7 +1862,8 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+         } else if (swap == 0 && cmask == 0xf) {
+             memcpy(row, src, n);
+         } else {
+-            a3xx_read(mem, daddr, row, n);
++            surface_row(mem, dbase, dpitch, tile, x0, y, x1 - x0, cpp, row,
++                        false);
+             for (uint32_t k = 0; k < n; k += cpp) {
+                 float f[4], d[4];
+                 uint32_t iv[4], id[4];
+@@ -1834,7 +1882,7 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+                                 a3xx_color_is_int(fmt) ? iv : NULL, row + k);
+             }
+         }
+-        a3xx_write(mem, daddr, row, n);
++        surface_row(mem, dbase, dpitch, tile, x0, y, x1 - x0, cpp, row, true);
+     }
+ }
+ 
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 19c5611..e6b1bbe 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -562,6 +562,8 @@ void a3xx_draw(struct A3xxGpu *g, const A3xxDrawParams *dp);
+ void a3xx_draw_init(struct A3xxGpu *g);
+ void a3xx_draw_fini(struct A3xxGpu *g);
+ void a3xx_event_zpass(struct A3xxGpu *g);
++uint32_t a3xx_surface_addr(uint32_t base, uint32_t pitch, uint32_t tile,
++                           int x, int y, int cpp);
+ 
+ /* ------------------------------------------------------------------ */
+ /* Whole GPU                                                           */
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 2b7b91d..1db7fe1 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1207,6 +1207,16 @@ static uint32_t texel_addr(const TexView *v, int l, int x, int y, int z)
+     } else {
+         layer = v->layersz ? v->layersz : pitch * ((h + bw - 1) / bw);
+     }
++    if ((v->c[0] & 3) == 1 && bw == 1) {
++        /*
++         * TILE_4X4 (Qualcomm's driver uses it for most textures): 4x4
++         * texel tiles of 16 consecutive texels, row by row; the pitch is
++         * that of a row of tiles, four texel rows.
++         */
++        layer = v->layersz ? v->layersz : pitch * ((h + 3) / 4);
++        return base + z * layer + (y >> 2) * pitch +
++               ((x >> 2) * 16 + (y & 3) * 4 + (x & 3)) * v->tf.cpp;
++    }
+     return base + z * layer + (y / bw) * pitch + (x / bw) * v->tf.cpp;
+ }
+ 

@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:46 +0100
+Subject: [PATCH] hw/gpio/qcom_tlmm, hw/misc/qcom_pm8xxx: Trace pin accesses
+
+Trace TLMM register writes and input level reads, and reads of the
+PM8921's interrupt real time status (how Linux reads PMIC GPIO
+inputs), to follow what software sees on its pins.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/gpio/qcom_tlmm.c   | 2 ++
+ hw/gpio/trace-events  | 2 ++
+ hw/misc/qcom_pm8xxx.c | 2 ++
+ hw/misc/trace-events  | 3 +++
+ 4 files changed, 9 insertions(+)
+
+diff --git a/hw/gpio/qcom_tlmm.c b/hw/gpio/qcom_tlmm.c
+index 9f50d6c..8c59f29 100644
+--- a/hw/gpio/qcom_tlmm.c
++++ b/hw/gpio/qcom_tlmm.c
+@@ -118,6 +118,7 @@ static uint64_t tlmm_read(void *opaque, hwaddr offset, unsigned size)
+         if (tlmm_level(s, gpio)) {
+             val |= IN_OUT_IN;
+         }
++        trace_qcom_tlmm_read_level(gpio, !!(val & IN_OUT_IN));
+     }
+     return val;
+ }
+@@ -137,6 +138,7 @@ static void tlmm_write(void *opaque, hwaddr offset, uint64_t value,
+ 
+     gpio = (offset - GPIO_BASE) / GPIO_STRIDE;
+     old = tlmm_level(s, gpio);
++    trace_qcom_tlmm_write(gpio, offset & (GPIO_STRIDE - 1), value);
+     switch (offset & (GPIO_STRIDE - 1)) {
+     case GPIO_CFG:
+         s->regs[offset / 4] = value;
+diff --git a/hw/gpio/trace-events b/hw/gpio/trace-events
+index 49e0837..8425af8 100644
+--- a/hw/gpio/trace-events
++++ b/hw/gpio/trace-events
+@@ -54,3 +54,5 @@ exynos4x12_pinctrl_pin(uint32_t id, const char *bank, int pin, int level) "pinct
+ 
+ # qcom_tlmm.c
+ qcom_tlmm_in(int gpio, int level) "gpio %d level %d"
++qcom_tlmm_write(int gpio, uint32_t reg, uint32_t val) "gpio %d reg 0x%x <- 0x%x"
++qcom_tlmm_read_level(int gpio, int level) "gpio %d reads %d"
+diff --git a/hw/misc/qcom_pm8xxx.c b/hw/misc/qcom_pm8xxx.c
+index 80a4ece..bde4b93 100644
+--- a/hw/misc/qcom_pm8xxx.c
++++ b/hw/misc/qcom_pm8xxx.c
+@@ -25,6 +25,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "trace.h"
+ #include "hw/misc/qcom_pm8xxx.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+@@ -210,6 +211,7 @@ static uint8_t qcom_pm8xxx_read(QcomPm8xxxState *s, uint16_t addr)
+             for (i = 0; i < 8; i++) {
+                 bits |= s->irq_rt[(s->blk_sel % 32) * 8 + i] << i;
+             }
++            trace_qcom_pm8xxx_rt_status(s->blk_sel, bits);
+             return bits;
+         }
+         case REG_GPIO_BASE ... REG_GPIO_BASE + PM8921_NUM_GPIOS - 1: {
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 6cd302c..6cd70c8 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -507,6 +507,9 @@ ak8975_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+ # qcom_rpm.c
+ qcom_rpm_request(uint32_t ctx, uint32_t sel0, uint32_t sel1, uint32_t sel2, uint32_t sel3) "ctx 0x%x sel 0x%08x 0x%08x 0x%08x 0x%08x"
+ 
++# qcom_pm8xxx.c
++qcom_pm8xxx_rt_status(uint32_t block, uint32_t bits) "block %u real time status 0x%02x"
++
+ # qcom_msm_iommu.c
+ qcom_msm_iommu_ctx_write(const char *name, int ctx, uint32_t reg, uint32_t val) "%s context %d reg 0x%03x <- 0x%08x"
+ qcom_msm_iommu_translate(int mid, int ctx, uint64_t va, uint64_t pa) "mid %d context %d 0x%" PRIx64 " -> 0x%" PRIx64

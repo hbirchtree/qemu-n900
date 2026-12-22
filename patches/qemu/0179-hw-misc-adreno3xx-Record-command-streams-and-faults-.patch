@@ -1,0 +1,288 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:01:49 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Record command streams and faults to a
+ file
+
+ADRENO3XX_DUMP=file writes what the CP executes: each ring segment,
+each indirect buffer, and each GPU access that faults in the IOMMU,
+tagged with the unit that made it (CP, vertex fetch, texture, resolve,
+...).  With ADRENO3XX_DEBUG bit 0x20 also the registers and shader
+state at every draw.  Records are a small header and the raw data, for
+decoding offline; the file stops growing at 4 GiB.
+
+Memory the CP could not read is zero instead of heap garbage.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c          | 71 +++++++++++++++++++++++++++++++++++-
+ hw/misc/adreno3xx_draw.c     | 12 ++++++
+ hw/misc/adreno3xx_internal.h | 14 +++++++
+ hw/misc/adreno3xx_ir3.c      |  4 ++
+ hw/misc/adreno3xx_tex.c      |  5 ++-
+ 5 files changed, 103 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index 1eb3b13..584d334 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -34,6 +34,51 @@
+ 
+ static Error *adreno3xx_migration_blocker;
+ 
++/* ------------------------------------------------------------------ */
++/* Debug dump                                                          */
++
++static FILE *dump_file;
++static QemuMutex dump_lock;
++static uint32_t dump_seq;
++static uint64_t dump_limit = 4ull << 30;
++
++bool a3xx_dumping(void)
++{
++    return dump_file != NULL;
++}
++
++/*
++ * ADRENO3XX_DUMP=file records what the CP executes, for offline decoding:
++ * u32 type, u32 sequence number, u32 a, u32 b, u32 bytes, then the data
++ * (host byte order), up to 4 GiB in all.
++ */
++void a3xx_dump(int type, uint32_t a, uint32_t b, const void *data,
++               uint32_t bytes)
++{
++    uint32_t hdr[5];
++
++    if (!dump_file) {
++        return;
++    }
++    qemu_mutex_lock(&dump_lock);
++    if (dump_limit < bytes + sizeof(hdr)) {
++        qemu_mutex_unlock(&dump_lock);
++        return;
++    }
++    dump_limit -= bytes + sizeof(hdr);
++    hdr[0] = type;
++    hdr[1] = dump_seq++;
++    hdr[2] = a;
++    hdr[3] = b;
++    hdr[4] = bytes;
++    fwrite(hdr, sizeof(hdr), 1, dump_file);
++    if (bytes) {
++        fwrite(data, bytes, 1, dump_file);
++    }
++    fflush(dump_file);
++    qemu_mutex_unlock(&dump_lock);
++}
++
+ /* ------------------------------------------------------------------ */
+ /* GPU memory                                                          */
+ 
+@@ -131,6 +176,10 @@ static bool a3xx_access(A3xxMem *m, uint32_t addr, void *buf, uint32_t len,
+                     m->fault = true;
+                     m->fault_addr = addr;
+                 }
++                if (dump_file) {
++                    const char *u = m->unit ? m->unit : "?";
++                    a3xx_dump(A3XX_DUMP_FAULT, addr, write, u, strlen(u));
++                }
+                 ok = false;
+             }
+         }
+@@ -489,7 +538,8 @@ static void a3xx_exec_ib(A3xxGpu *g, uint32_t addr, uint32_t dwords,
+         g->regs[REG_CP_IB2_BASE] = addr;
+         g->regs[REG_CP_IB2_BUFSZ] = dwords;
+     }
+-    buf = g_malloc(dwords * 4);
++    buf = g_malloc0(dwords * 4);
++    g->cp_mem.unit = "cp-ib";
+     if (!a3xx_read(&g->cp_mem, addr, buf, dwords * 4)) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "adreno3xx: IB at 0x%08x (%u dwords) not readable\n",
+@@ -498,6 +548,7 @@ static void a3xx_exec_ib(A3xxGpu *g, uint32_t addr, uint32_t dwords,
+     for (uint32_t i = 0; i < dwords; i++) {
+         buf[i] = le32_to_cpu(buf[i]);
+     }
++    a3xx_dump(A3XX_DUMP_IB, addr, level, buf, dwords * 4);
+     st.buf = buf;
+     st.len = dwords;
+     st.gpuaddr = addr;
+@@ -594,8 +645,10 @@ static void a3xx_load_state(A3xxGpu *g, const uint32_t *p, uint32_t count)
+         n = MIN(n, count - 2);
+         d = p + 2;
+     } else if (src == 4 || src == 5 || src == 6) {  /* SS_INDIRECT */
+-        data = g_malloc(MAX(n, 1) * 4);
++        data = g_malloc0(MAX(n, 1) * 4);
++        g->cp_mem.unit = "cp-load-state";
+         a3xx_read(&g->cp_mem, ext, data, n * 4);
++        g->cp_mem.unit = "cp";
+         for (uint32_t i = 0; i < n; i++) {
+             data[i] = le32_to_cpu(data[i]);
+         }
+@@ -1101,6 +1154,15 @@ static void *a3xx_cp_thread(void *opaque)
+         t0 = get_clock_realtime();
+         st.pos = g->rptr;
+         st.len = wptr < st.pos ? wptr + size : wptr;
++        if (dump_file) {
++            g_autofree uint32_t *rd = g_new(uint32_t, st.len - st.pos + 1);
++
++            for (uint32_t i = st.pos; i < st.len; i++) {
++                rd[i - st.pos] = a3xx_ring_dword(g, i);
++            }
++            a3xx_dump(A3XX_DUMP_RING, g->regs[REG_CP_RB_BASE] +
++                      (st.pos % size) * 4, st.pos, rd, (st.len - st.pos) * 4);
++        }
+         st.level = 0;
+         g->submits++;
+         a3xx_exec_stream(g, &st);
+@@ -1244,6 +1306,10 @@ static void adreno3xx_realize(DeviceState *dev, Error **errp)
+     s->priv = g;
+     g->gmem_size = s->gmem_size;
+     g->gmem = g_malloc0(g->gmem_size);
++    if (g_getenv("ADRENO3XX_DUMP") && !dump_file) {
++        qemu_mutex_init(&dump_lock);
++        dump_file = fopen(g_getenv("ADRENO3XX_DUMP"), "wb");
++    }
+     dbg = g_getenv("ADRENO3XX_DEBUG");
+     if (!dbg || qemu_strtoi(dbg, NULL, 0, &g->debug) < 0) {
+         g->debug = 0;
+@@ -1253,6 +1319,7 @@ static void adreno3xx_realize(DeviceState *dev, Error **errp)
+     qemu_cond_init(&g->cp_cond);
+     qemu_cond_init(&g->idle_cond);
+     a3xx_mem_init(&g->cp_mem, &s->dram_as);
++    g->cp_mem.unit = "cp";
+     g->irq_bh = qemu_bh_new(a3xx_irq_bh, g);
+     a3xx_draw_init(g);
+     qemu_thread_create(&g->cp_thread, "adreno-cp", a3xx_cp_thread, g,
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index e289c24..4cc42fc 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -440,6 +440,8 @@ static void fetch_vertex(A3xxGpu *g, A3xxMem *mem, Ir3Thread *t,
+     uint32_t fetched = ~0u;
+     uint32_t vtx_reg = (c1 >> 16) & 0xff, inst_reg = (c1 >> 24) & 0xff;
+ 
++    mem->unit = "vfd";
++
+     for (uint32_t d = 0; d < ndec && d < 16; d++) {
+         uint32_t dec = R(g, REG_VFD_DECODE_INSTR(d));
+         uint32_t wmask = dec & 0xf;
+@@ -1777,6 +1779,7 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+         return;
+     }
+     spitch = bin_w * cpp;
++    mem->unit = "resolve";
+     trace_adreno3xx_resolve(mode, fmt, dbase, dpitch, x0, y0, x1, y1);
+ 
+     for (int y = y0; y < y1; y++) {
+@@ -1841,6 +1844,7 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+ static bool read_index(A3xxGpu *g, A3xxMem *mem, const A3xxDrawParams *dp,
+                        uint32_t i, uint32_t *out)
+ {
++    mem->unit = "index";
+     if (dp->src_sel == 2) {         /* auto index */
+         *out = i;
+         return true;
+@@ -1947,6 +1951,7 @@ static uint64_t hash_mem(A3xxMem *mem, uint64_t h, uint32_t addr,
+ {
+     uint8_t buf[4096];
+ 
++    mem->unit = "vfd-hash";
+     while (len) {
+         uint32_t n = MIN(len, 4096 - (addr & 0xfff));
+         void *p = a3xx_ptr(mem, addr, n, false);
+@@ -2122,6 +2127,12 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     int64_t t0 = get_clock_realtime(), t1;
+ 
+     g->draws++;
++    if (a3xx_dumping() && g->debug & A3XX_DBG_DUMPREGS) {
++        a3xx_dump(A3XX_DUMP_DRAW, dp->prim | (dp->src_sel << 8) |
++                  (dp->index_size << 16), dp->count, g->regs, 0x4000 * 4);
++        a3xx_dump(A3XX_DUMP_STATE, dp->index_addr, dp->instances,
++                  g->stage, sizeof(g->stage));
++    }
+     if (rb_mode == RB_TILING_PASS || gras_mode == RB_TILING_PASS) {
+         return;     /* binning pass: no visibility stream, see above */
+     }
+@@ -2416,6 +2427,7 @@ void a3xx_draw_init(A3xxGpu *g)
+         d->workers[i].d = d;
+         d->workers[i].index = i;
+         a3xx_mem_init(&d->workers[i].mem, &g->s->dram_as);
++        d->workers[i].mem.unit = "draw";
+         d->workers[i].texcache = a3xx_texcache_new();
+     }
+     for (int i = 0; i < d->nworkers; i++) {
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 70b45dd..efdea11 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -357,8 +357,21 @@ typedef struct A3xxMem {
+     A3xxTlbEntry tlb[A3XX_TLB_SIZE];
+     uint32_t fault_addr;
+     bool fault;
++    const char *unit;           /* who is accessing, for debug output */
+ } A3xxMem;
+ 
++/* Debug dump of command streams and draw state (ADRENO3XX_DUMP=file) */
++enum {
++    A3XX_DUMP_RING = 1,         /* ring dwords executed */
++    A3XX_DUMP_IB = 2,           /* an indirect buffer */
++    A3XX_DUMP_DRAW = 3,         /* registers 0x0000-0x3fff at a draw */
++    A3XX_DUMP_FAULT = 4,        /* a GPU access that did not reach memory */
++    A3XX_DUMP_STATE = 5,        /* shader stage state at a draw */
++};
++void a3xx_dump(int type, uint32_t a, uint32_t b, const void *data,
++               uint32_t bytes);
++bool a3xx_dumping(void);
++
+ void a3xx_mem_init(A3xxMem *m, AddressSpace *as);
+ void a3xx_mem_flush(A3xxMem *m);
+ void *a3xx_ptr(A3xxMem *m, uint32_t addr, uint32_t len, bool write);
+@@ -614,6 +627,7 @@ typedef struct A3xxGpu {
+ #define A3XX_DBG_SHADER 0x04
+ #define A3XX_DBG_UNIMP  0x08
+ #define A3XX_DBG_TIME   0x10    /* time spent per submission */
++#define A3XX_DBG_DUMPREGS 0x20  /* registers in ADRENO3XX_DUMP at draws */
+ 
+ uint32_t a3xx_reg(A3xxGpu *g, uint32_t idx);
+ 
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 70ebb1d..4826743 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -510,7 +510,9 @@ Ir3Program *ir3_program_get(A3xxGpu *g, int stage)
+         }
+         len = MIN(len, A3XX_MAX_INSTRS);
+         words = g_malloc(len * 8);
++        g->cp_mem.unit = "sp-instr";
+         a3xx_read(&g->cp_mem, start, words, len * 8);
++        g->cp_mem.unit = "cp";
+         for (uint32_t i = 0; i < len * 2; i++) {
+             words[i] = le32_to_cpu(words[i]);
+         }
+@@ -1695,6 +1697,8 @@ static void exec_cat6(Ir3Env *env, Ir3Thread *t, int tid, const Ir3Op *op)
+     uint32_t addr;
+     int n = MAX(op->size, 1);
+ 
++    env->mem->unit = "sp-ldst";
++
+     switch (op->opc) {
+     case 0:     /* ldg */
+     case 2:     /* ldp */
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index fd237aa..2b7b91d 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1215,7 +1215,10 @@ static void fetch(Ir3Env *env, const TexView *v, int l, int x, int y, int z,
+ {
+     uint32_t addr = texel_addr(v, l, x, y, z);
+     uint8_t buf[16];
+-    uint8_t *p = a3xx_ptr(env->mem, addr, v->tf.cpp, false);
++    uint8_t *p;
++
++    env->mem->unit = "tex";
++    p = a3xx_ptr(env->mem, addr, v->tf.cpp, false);
+ 
+     if (!p) {
+         memset(buf, 0, sizeof(buf));

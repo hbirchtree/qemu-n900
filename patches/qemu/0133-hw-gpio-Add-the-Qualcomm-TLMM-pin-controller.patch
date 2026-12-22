@@ -1,0 +1,355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:22 +0100
+Subject: [PATCH] hw/gpio: Add the Qualcomm TLMM pin controller
+
+The top level mode multiplexer (TLMM) of MSM8960/APQ8064 selects pin
+functions and runs the GPIOs: per GPIO a configuration register (with
+output enable), an input/output register, interrupt configuration
+(enable, polarity, edge or level, raw status) and interrupt status
+(write 1 to acknowledge), plus the interrupt routing registers.  All
+GPIO interrupts are summarised on one line to the GIC.
+
+GPIO inputs give the levels other devices drive onto the pins, GPIO
+outputs the levels Linux drives.  Other registers, like the SDC pad
+controls, keep what is written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/gpio/Kconfig             |   3 +
+ hw/gpio/meson.build         |   1 +
+ hw/gpio/qcom_tlmm.c         | 245 ++++++++++++++++++++++++++++++++++++
+ hw/gpio/trace-events        |   3 +
+ include/hw/gpio/qcom_tlmm.h |  39 ++++++
+ 5 files changed, 291 insertions(+)
+ create mode 100644 hw/gpio/qcom_tlmm.c
+ create mode 100644 include/hw/gpio/qcom_tlmm.h
+
+diff --git a/hw/gpio/Kconfig b/hw/gpio/Kconfig
+index a209294..5b838f8 100644
+--- a/hw/gpio/Kconfig
++++ b/hw/gpio/Kconfig
+@@ -30,3 +30,6 @@ config PCF8574
+ 
+ config ZAURUS_SCOOP
+     bool
++
++config QCOM_TLMM
++    bool
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index 6a63ec5..0e85f6f 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -21,3 +21,4 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_sgpio.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_GPIO', if_true: files('sifive_gpio.c'))
+ system_ss.add(when: 'CONFIG_PCF8574', if_true: files('pcf8574.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4x12_pinctrl.c'))
++system_ss.add(when: 'CONFIG_QCOM_TLMM', if_true: files('qcom_tlmm.c'))
+diff --git a/hw/gpio/qcom_tlmm.c b/hw/gpio/qcom_tlmm.c
+new file mode 100644
+index 0000000..9f50d6c
+--- /dev/null
++++ b/hw/gpio/qcom_tlmm.c
+@@ -0,0 +1,245 @@
++/*
++ * Qualcomm top level mode multiplexer (TLMM), MSM8960/APQ8064 generation
++ *
++ * The TLMM selects the function of every pin and runs the general purpose
++ * I/Os.  GPIO n has four registers at 0x1000 + 0x10 n: configuration
++ * (function, pull, drive strength, output enable), input/output level,
++ * interrupt configuration and interrupt status; its interrupt routing
++ * is at 0x400 + 4 n.  Interrupts of all GPIOs are summarised on one
++ * line to the GIC.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/gpio/qcom_tlmm.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define GPIO_BASE           0x1000
++#define GPIO_STRIDE         0x10
++#define GPIO_CFG            0x0
++#define GPIO_IN_OUT         0x4
++#define GPIO_INTR_CFG       0x8
++#define GPIO_INTR_STATUS    0xc
++
++#define CFG_OE              BIT(9)
++#define IN_OUT_IN           BIT(0)
++#define IN_OUT_OUT          BIT(1)
++#define INTR_ENABLE         BIT(0)
++#define INTR_POL_HIGH       BIT(1)
++#define INTR_EDGE           BIT(2)
++#define INTR_RAW_STATUS_EN  BIT(3)
++#define INTR_STATUS         BIT(0)
++
++static uint32_t *tlmm_reg(QcomTlmmState *s, int gpio, int reg)
++{
++    return &s->regs[(GPIO_BASE + gpio * GPIO_STRIDE + reg) / 4];
++}
++
++static bool tlmm_level(QcomTlmmState *s, int gpio)
++{
++    if (*tlmm_reg(s, gpio, GPIO_CFG) & CFG_OE) {
++        return s->out_level[gpio];
++    }
++    return s->in_level[gpio];
++}
++
++static void tlmm_update_summary(QcomTlmmState *s)
++{
++    int i;
++    bool level = false;
++
++    for (i = 0; i < s->num_gpios && !level; i++) {
++        level = (*tlmm_reg(s, i, GPIO_INTR_CFG) & INTR_ENABLE) &&
++                (*tlmm_reg(s, i, GPIO_INTR_STATUS) & INTR_STATUS);
++    }
++    qemu_set_irq(s->summary_irq, level);
++}
++
++/* Latch the interrupt status of @gpio after its level went from @old */
++static void tlmm_detect(QcomTlmmState *s, int gpio, bool old)
++{
++    uint32_t cfg = *tlmm_reg(s, gpio, GPIO_INTR_CFG);
++    bool now = tlmm_level(s, gpio);
++    bool active_high = cfg & INTR_POL_HIGH;
++
++    if (!(cfg & (INTR_ENABLE | INTR_RAW_STATUS_EN))) {
++        return;
++    }
++    if (cfg & INTR_EDGE) {
++        if (now != old && now == active_high) {
++            *tlmm_reg(s, gpio, GPIO_INTR_STATUS) |= INTR_STATUS;
++        }
++    } else if (now == active_high) {
++        *tlmm_reg(s, gpio, GPIO_INTR_STATUS) |= INTR_STATUS;
++    }
++}
++
++static void tlmm_set_output(QcomTlmmState *s, int gpio)
++{
++    bool old = tlmm_level(s, gpio);
++
++    s->out_level[gpio] = !!(*tlmm_reg(s, gpio, GPIO_IN_OUT) & IN_OUT_OUT);
++    if (*tlmm_reg(s, gpio, GPIO_CFG) & CFG_OE) {
++        qemu_set_irq(s->out[gpio], s->out_level[gpio]);
++    }
++    tlmm_detect(s, gpio, old);
++}
++
++static void tlmm_gpio_in(void *opaque, int gpio, int level)
++{
++    QcomTlmmState *s = opaque;
++    bool old = tlmm_level(s, gpio);
++
++    s->in_level[gpio] = !!level;
++    trace_qcom_tlmm_in(gpio, level);
++    tlmm_detect(s, gpio, old);
++    tlmm_update_summary(s);
++}
++
++static uint64_t tlmm_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomTlmmState *s = opaque;
++    uint32_t val = s->regs[offset / 4];
++
++    if (offset >= GPIO_BASE &&
++        offset < GPIO_BASE + s->num_gpios * GPIO_STRIDE &&
++        (offset & (GPIO_STRIDE - 1)) == GPIO_IN_OUT) {
++        int gpio = (offset - GPIO_BASE) / GPIO_STRIDE;
++
++        val &= ~IN_OUT_IN;
++        if (tlmm_level(s, gpio)) {
++            val |= IN_OUT_IN;
++        }
++    }
++    return val;
++}
++
++static void tlmm_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned size)
++{
++    QcomTlmmState *s = opaque;
++    int gpio;
++    bool old;
++
++    if (offset < GPIO_BASE ||
++        offset >= GPIO_BASE + s->num_gpios * GPIO_STRIDE) {
++        s->regs[offset / 4] = value;
++        return;
++    }
++
++    gpio = (offset - GPIO_BASE) / GPIO_STRIDE;
++    old = tlmm_level(s, gpio);
++    switch (offset & (GPIO_STRIDE - 1)) {
++    case GPIO_CFG:
++        s->regs[offset / 4] = value;
++        tlmm_set_output(s, gpio);
++        if (!(value & CFG_OE)) {
++            tlmm_detect(s, gpio, old);
++        }
++        break;
++    case GPIO_IN_OUT:
++        s->regs[offset / 4] = value & IN_OUT_OUT;
++        tlmm_set_output(s, gpio);
++        break;
++    case GPIO_INTR_CFG:
++        s->regs[offset / 4] = value;
++        /* a level interrupt that is already active is latched at once */
++        if (!(value & INTR_EDGE)) {
++            tlmm_detect(s, gpio, old);
++        }
++        break;
++    case GPIO_INTR_STATUS:
++        /* writing 1 acknowledges; a level that is still active re-latches */
++        if (value & INTR_STATUS) {
++            s->regs[offset / 4] &= ~INTR_STATUS;
++            if (!(*tlmm_reg(s, gpio, GPIO_INTR_CFG) & INTR_EDGE)) {
++                tlmm_detect(s, gpio, old);
++            }
++        }
++        break;
++    }
++    tlmm_update_summary(s);
++}
++
++static const MemoryRegionOps tlmm_ops = {
++    .read = tlmm_read,
++    .write = tlmm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void tlmm_reset(DeviceState *dev)
++{
++    QcomTlmmState *s = QCOM_TLMM(dev);
++
++    /* external input levels are left alone: they belong to other devices */
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->out_level, 0, sizeof(s->out_level));
++    qemu_set_irq(s->summary_irq, 0);
++}
++
++static void tlmm_realize(DeviceState *dev, Error **errp)
++{
++    QcomTlmmState *s = QCOM_TLMM(dev);
++
++    if (!s->num_gpios || s->num_gpios > QCOM_TLMM_MAX_GPIOS) {
++        error_setg(errp, "num-gpios must be between 1 and %d",
++                   QCOM_TLMM_MAX_GPIOS);
++        return;
++    }
++    memory_region_init_io(&s->iomem, OBJECT(s), &tlmm_ops, s, TYPE_QCOM_TLMM,
++                          QCOM_TLMM_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->summary_irq);
++    qdev_init_gpio_in(dev, tlmm_gpio_in, s->num_gpios);
++    qdev_init_gpio_out(dev, s->out, s->num_gpios);
++}
++
++static const VMStateDescription vmstate_tlmm = {
++    .name = TYPE_QCOM_TLMM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, QcomTlmmState, QCOM_TLMM_SIZE / 4),
++        VMSTATE_UINT8_ARRAY(in_level, QcomTlmmState, QCOM_TLMM_MAX_GPIOS),
++        VMSTATE_UINT8_ARRAY(out_level, QcomTlmmState, QCOM_TLMM_MAX_GPIOS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property tlmm_properties[] = {
++    DEFINE_PROP_UINT32("num-gpios", QcomTlmmState, num_gpios, 90),
++};
++
++static void tlmm_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = tlmm_realize;
++    device_class_set_legacy_reset(dc, tlmm_reset);
++    dc->vmsd = &vmstate_tlmm;
++    device_class_set_props(dc, tlmm_properties);
++}
++
++static const TypeInfo tlmm_info = {
++    .name = TYPE_QCOM_TLMM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomTlmmState),
++    .class_init = tlmm_class_init,
++};
++
++static void tlmm_register_types(void)
++{
++    type_register_static(&tlmm_info);
++}
++
++type_init(tlmm_register_types)
+diff --git a/hw/gpio/trace-events b/hw/gpio/trace-events
+index 714ac79..49e0837 100644
+--- a/hw/gpio/trace-events
++++ b/hw/gpio/trace-events
+@@ -51,3 +51,6 @@ stm32l4x5_gpio_pins(char *gpio, uint16_t disconnected, uint16_t high) "GPIO%s di
+ exynos4x12_pinctrl_read(uint32_t id, uint64_t offset, uint32_t val) "pinctrl%u 0x%03" PRIx64 " -> 0x%08" PRIx32
+ exynos4x12_pinctrl_write(uint32_t id, uint64_t offset, uint64_t val) "pinctrl%u 0x%03" PRIx64 " <- 0x%08" PRIx64
+ exynos4x12_pinctrl_pin(uint32_t id, const char *bank, int pin, int level) "pinctrl%u %s-%d = %d"
++
++# qcom_tlmm.c
++qcom_tlmm_in(int gpio, int level) "gpio %d level %d"
+diff --git a/include/hw/gpio/qcom_tlmm.h b/include/hw/gpio/qcom_tlmm.h
+new file mode 100644
+index 0000000..4faf0f4
+--- /dev/null
++++ b/include/hw/gpio/qcom_tlmm.h
+@@ -0,0 +1,39 @@
++/*
++ * Qualcomm top level mode multiplexer (TLMM), MSM8960/APQ8064 generation
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_GPIO_QCOM_TLMM_H
++#define HW_GPIO_QCOM_TLMM_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_TLMM "qcom-tlmm"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomTlmmState, QCOM_TLMM)
++
++#define QCOM_TLMM_MAX_GPIOS 256
++#define QCOM_TLMM_SIZE      0x4000
++
++/*
++ * GPIO inputs 0..n-1: levels driven onto the pins from outside.
++ * GPIO outputs 0..n-1: pin levels while Linux drives them as outputs.
++ * IRQ 0: the summary interrupt.
++ */
++struct QcomTlmmState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq summary_irq;
++    qemu_irq out[QCOM_TLMM_MAX_GPIOS];
++
++    uint32_t num_gpios;
++    uint32_t regs[QCOM_TLMM_SIZE / 4];
++    uint8_t in_level[QCOM_TLMM_MAX_GPIOS];
++    uint8_t out_level[QCOM_TLMM_MAX_GPIOS];
++};
++
++#endif /* HW_GPIO_QCOM_TLMM_H */

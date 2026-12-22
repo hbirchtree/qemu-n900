@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:59:39 +0100
+Subject: [PATCH] hw/misc/mali400: Shade large vertex batches in parallel
+
+The vertex shader interpreter was the bottleneck for vertex heavy scenes:
+one GP thread ran every vertex.  Give the GP three helper threads, each
+with its own MMU translation state, and split draws of 256 vertices or
+more between them.  Vertex shaders that store temporaries share them
+between vertices, so those stay serial.
+
+glmark2 at 640x480 in a TCG guest goes from a score of 25 to 42 (build
+49 -> 118 fps, refract 2 -> 4 fps) with identical pictures.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400.c          | 97 ++++++++++++++++++++++++++++++++++++++
+ hw/misc/mali400_gp.c       | 81 +++++++++++++++++++++++++------
+ hw/misc/mali400_internal.h | 35 ++++++++++++++
+ 3 files changed, 199 insertions(+), 14 deletions(-)
+
+diff --git a/hw/misc/mali400.c b/hw/misc/mali400.c
+index 8bf404c..0766b87 100644
+--- a/hw/misc/mali400.c
++++ b/hw/misc/mali400.c
+@@ -334,6 +334,78 @@ static void *mali_core_thread(void *opaque)
+     return NULL;
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* Helper threads                                                      */
++
++static void *mali_helper_thread(void *opaque)
++{
++    MaliHelper *h = opaque;
++    MaliCore *c = h->core;
++    uint32_t seen = 0;
++
++    rcu_register_thread();
++    qemu_mutex_lock(&c->hlock);
++    for (;;) {
++        while (!c->hquit && (c->hgen == seen || h->part >= c->hparts)) {
++            if (c->hgen != seen) {
++                seen = c->hgen;     /* not needed for this batch */
++                continue;
++            }
++            qemu_cond_wait(&c->hcond, &c->hlock);
++        }
++        if (c->hquit) {
++            break;
++        }
++        seen = c->hgen;
++        qemu_mutex_unlock(&c->hlock);
++
++        mali_mem_begin(&h->mem, c->mem.as, c->mem.paging, c->mem.dte);
++        c->hfn(c, &h->mem, h->part, c->hparts, c->hopaque);
++        mali_mem_end(&h->mem);
++
++        qemu_mutex_lock(&c->hlock);
++        if (--c->hpending == 0) {
++            qemu_cond_broadcast(&c->hcond);
++        }
++    }
++    qemu_mutex_unlock(&c->hlock);
++    rcu_unregister_thread();
++    return NULL;
++}
++
++void mali_core_parallel(MaliCore *c, int nparts, MaliPartFn *fn,
++                        void *opaque)
++{
++    nparts = MIN(MAX(nparts, 1), MALI_HELPERS + 1);
++    if (nparts > 1) {
++        qemu_mutex_lock(&c->hlock);
++        c->hfn = fn;
++        c->hopaque = opaque;
++        c->hparts = nparts;
++        c->hpending = nparts - 1;
++        c->hgen++;
++        qemu_cond_broadcast(&c->hcond);
++        qemu_mutex_unlock(&c->hlock);
++    }
++    fn(c, &c->mem, 0, nparts, opaque);
++    if (nparts > 1) {
++        qemu_mutex_lock(&c->hlock);
++        while (c->hpending) {
++            qemu_cond_wait(&c->hcond, &c->hlock);
++        }
++        qemu_mutex_unlock(&c->hlock);
++        for (int i = 0; i < nparts - 1; i++) {
++            MaliMem *hm = &c->helper[i].mem;
++
++            if (hm->fault && !c->mem.fault) {
++                c->mem.fault = true;
++                c->mem.fault_addr = hm->fault_addr;
++                c->mem.fault_write = hm->fault_write;
++            }
++        }
++    }
++}
++
+ /* Called with BQL held: post the job already stored in the core */
+ static void mali_core_post(Mali400Priv *p, MaliCore *c, MaliMMU *mmu)
+ {
+@@ -1001,6 +1073,20 @@ static void mali400_realize(DeviceState *dev, Error **errp)
+         tname = g_strdup_printf("mali-%s", c->name);
+         qemu_thread_create(&c->thread, tname, mali_core_thread, c,
+                            QEMU_THREAD_JOINABLE);
++        qemu_mutex_init(&c->hlock);
++        qemu_cond_init(&c->hcond);
++        if (i == 0) {
++            /* the GP splits large vertex batches */
++            for (int k = 0; k < MALI_HELPERS; k++) {
++                g_autofree char *hname = g_strdup_printf("mali-gp-%d", k);
++
++                c->helper[k].core = c;
++                c->helper[k].part = k + 1;
++                qemu_thread_create(&c->helper[k].thread, hname,
++                                   mali_helper_thread, &c->helper[k],
++                                   QEMU_THREAD_JOINABLE);
++            }
++        }
+     }
+ }
+ 
+@@ -1018,6 +1104,17 @@ static void mali400_unrealize(DeviceState *dev)
+         qemu_cond_broadcast(&c->cond);
+         qemu_mutex_unlock(&c->lock);
+         qemu_thread_join(&c->thread);
++        if (i == 0) {
++            qemu_mutex_lock(&c->hlock);
++            c->hquit = true;
++            qemu_cond_broadcast(&c->hcond);
++            qemu_mutex_unlock(&c->hlock);
++            for (int k = 0; k < MALI_HELPERS; k++) {
++                qemu_thread_join(&c->helper[k].thread);
++            }
++        }
++        qemu_cond_destroy(&c->hcond);
++        qemu_mutex_destroy(&c->hlock);
+         qemu_bh_delete(c->done_bh);
+         qemu_bh_delete(c->oom_bh);
+         qemu_cond_destroy(&c->cond);
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index 657cf2b..f3a0a94 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -498,6 +498,56 @@ typedef struct VSState {
+     int nr_attr, nr_vary;
+ } VSState;
+ 
++typedef struct GPDraw {
++    const GPInstr *prog;
++    int ninstr;
++    const VSState *st;
++    uint32_t num;
++    const float *temp;
++    uint32_t temp_vec4s;
++    uint32_t (*attr_desc)[2];
++    uint32_t (*vary_desc)[2];
++} GPDraw;
++
++/* Shade vertices [num * part / nparts, num * (part + 1) / nparts) */
++static void gp_vs_part(MaliCore *c, MaliMem *m, int part, int nparts,
++                       void *opaque)
++{
++    GPDraw *d = opaque;
++    const VSState *st = d->st;
++    uint32_t v0 = (uint64_t)d->num * part / nparts;
++    uint32_t v1 = (uint64_t)d->num * (part + 1) / nparts;
++    g_autofree float *temp = NULL;
++    GPVertexState vs;
++
++    vs.temp_vec4s = d->temp_vec4s;
++    if (nparts > 1) {
++        /* private copy: nothing stores to it in parallel runs */
++        temp = g_memdup2(d->temp, d->temp_vec4s * 16);
++        vs.temp = temp;
++    } else {
++        vs.temp = (float *)d->temp;
++    }
++
++    for (uint32_t v = v0; v < v1; v++) {
++        if ((v & 63) == 0 && (mali_core_aborted(c) || m->fault)) {
++            return;
++        }
++        memset(vs.regs, 0, sizeof(vs.regs));
++        memset(vs.attr, 0, sizeof(vs.attr));
++        memset(vs.out, 0, sizeof(vs.out));
++        for (int i = 0; i < st->nr_attr && i < 16; i++) {
++            gp_fetch_attr(m, d->attr_desc[i][0], d->attr_desc[i][1], v,
++                          vs.attr[i]);
++        }
++        gp_run_shader(d->prog, d->ninstr, &vs);
++        for (int i = 0; i < st->nr_vary && i < 16; i++) {
++            gp_store_output(m, d->vary_desc[i][0], d->vary_desc[i][1], v,
++                            vs.out[i]);
++        }
++    }
++}
++
+ static bool gp_vs_draw(MaliCore *c, VSState *st, uint32_t num)
+ {
+     MaliMem *m = &c->mem;
+@@ -554,22 +604,25 @@ static bool gp_vs_draw(MaliCore *c, VSState *st, uint32_t num)
+         st->psize_addr[st->ndraws++] = ps;
+     }
+ 
+-    for (uint32_t v = 0; v < num; v++) {
+-        if ((v & 63) == 0 && mali_core_aborted(c)) {
+-            return false;
+-        }
+-        memset(vs.regs, 0, sizeof(vs.regs));
+-        memset(vs.attr, 0, sizeof(vs.attr));
+-        memset(vs.out, 0, sizeof(vs.out));
+-        for (int i = 0; i < st->nr_attr && i < 16; i++) {
+-            gp_fetch_attr(m, attr_desc[i][0], attr_desc[i][1], v, vs.attr[i]);
+-        }
+-        gp_run_shader(prog, ninstr, &vs);
+-        for (int i = 0; i < st->nr_vary && i < 16; i++) {
+-            gp_store_output(m, vary_desc[i][0], vary_desc[i][1], v, vs.out[i]);
++    {
++        GPDraw d = {
++            .prog = prog, .ninstr = ninstr, .st = st, .num = num,
++            .temp = temp, .temp_vec4s = vs.temp_vec4s,
++            .attr_desc = attr_desc, .vary_desc = vary_desc,
++        };
++        bool temp_stores = false;
++        int parts;
++
++        /* shaders storing temporaries share them: keep those serial */
++        for (int i = 0; i < ninstr; i++) {
++            if (prog[i].store_temp[0] || prog[i].store_temp[1]) {
++                temp_stores = true;
++            }
+         }
++        parts = temp_stores ? 1 : MIN(num / 256, MALI_HELPERS + 1);
++        mali_core_parallel(c, parts, gp_vs_part, &d);
+     }
+-    return true;
++    return !mali_core_aborted(c);
+ }
+ 
+ static bool gp_run_vs(MaliCore *c, uint32_t start, uint32_t end,
+diff --git a/hw/misc/mali400_internal.h b/hw/misc/mali400_internal.h
+index fbd7714..aad45e4 100644
+--- a/hw/misc/mali400_internal.h
++++ b/hw/misc/mali400_internal.h
+@@ -221,6 +221,22 @@ typedef struct MaliPPJob {
+ 
+ typedef struct Mali400Priv Mali400Priv;
+ 
++/*
++ * Helper threads a core can split independent work over (the GP's
++ * vertices): each part gets its own MMU translation state.
++ */
++#define MALI_HELPERS 3
++
++typedef void MaliPartFn(MaliCore *c, MaliMem *mem, int part, int nparts,
++                        void *opaque);
++
++typedef struct MaliHelper {
++    MaliCore *core;
++    QemuThread thread;
++    int part;
++    MaliMem mem;
++} MaliHelper;
++
+ struct MaliCore {
+     Mali400Priv *p;
+     int index;              /* 0 = GP, 1.. = PP0.. */
+@@ -259,6 +275,17 @@ struct MaliCore {
+     uint32_t mmu_dte;
+ 
+     MaliMem mem;
++
++    /* helper pool, see mali_core_parallel() */
++    MaliHelper helper[MALI_HELPERS];
++    QemuMutex hlock;
++    QemuCond hcond;
++    MaliPartFn *hfn;
++    void *hopaque;
++    int hparts;
++    uint32_t hgen;          /* bumped for each batch of work */
++    int hpending;
++    bool hquit;
+ };
+ 
+ typedef struct MaliMMU {
+@@ -295,6 +322,14 @@ struct Mali400Priv {
+     MaliCore core[1 + MALI400_MAX_PP];
+ };
+ 
++/*
++ * Run @fn for parts 0..@nparts-1 (at most MALI_HELPERS + 1), part 0 in
++ * the calling core thread with the core's own MaliMem, the others in
++ * helper threads; a page fault in any part becomes the core's fault.
++ */
++void mali_core_parallel(MaliCore *c, int nparts, MaliPartFn *fn,
++                        void *opaque);
++
+ /* Back ends, called from the core threads */
+ void mali_gp_run(MaliCore *c);
+ void mali_pp_run(MaliCore *c);

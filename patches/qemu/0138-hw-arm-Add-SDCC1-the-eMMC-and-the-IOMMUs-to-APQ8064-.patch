@@ -1,0 +1,203 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:16:14 +0100
+Subject: [PATCH] hw/arm: Add SDCC1, the eMMC and the IOMMUs to APQ8064 and
+ asusflo
+
+Map SDCC1 at 0x12400000 (SPI 104) and the seven multimedia IOMMUs as in
+the device tree (MDP ports 0/1, VFE, video A/B, GFX3D and GFX3D1).  The
+asusflo machine puts an eMMC on SDCC1 when given -drive if=sd,index=0.
+
+  mmci-pl18x 12400000.mmc: mmc0: PL180 manf 51 rev0 at 0x12400000 (pio)
+  mmc0: new high speed MMC card at address 0001
+  msm_iommu: device mapped at (ptrval), irq 34 with 2 ctx banks
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |  2 ++
+ hw/arm/asusflo.c              | 17 +++++++++++++
+ hw/arm/qcom-apq8064.c         | 45 +++++++++++++++++++++++++++++++++++
+ include/hw/arm/qcom-apq8064.h | 16 +++++++++++++
+ 4 files changed, 80 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 780d8fd..3b28ffe 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -368,6 +368,8 @@ config QCOM_APQ8064
+     select QCOM_RPM
+     select QCOM_TLMM
+     select QCOM_PM8XXX
++    select QCOM_SDCC
++    select QCOM_MSM_IOMMU
+ 
+ config ALLWINNER_H3
+     bool
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index c7cdfc1..60a2817 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -19,6 +19,10 @@
+ #include "hw/core/boards.h"
+ #include "hw/core/qdev-properties.h"
+ #include "system/address-spaces.h"
++#include "system/blockdev.h"
++#include "system/block-backend.h"
++#include "hw/core/qdev-properties-system.h"
++#include "hw/sd/sd.h"
+ 
+ /* Linux machine number of the Nexus 7 (2013), for ATAG boots */
+ #define ASUSFLO_BOARD_ID    4392
+@@ -41,6 +45,7 @@ static void asusflo_reset_secondary(ARMCPU *cpu,
+ static void asusflo_init(MachineState *machine)
+ {
+     QcomApq8064State *soc;
++    DriveInfo *dinfo;
+ 
+     if (machine->ram_size > APQ8064_DRAM_MAX_SIZE ||
+         machine->ram_size < 64 * MiB) {
+@@ -57,6 +62,18 @@ static void asusflo_init(MachineState *machine)
+     memory_region_add_subregion(get_system_memory(), APQ8064_DRAM_BASE,
+                                 machine->ram);
+ 
++    /* eMMC on SDCC1: -drive if=sd,index=0 */
++    dinfo = drive_get(IF_SD, 0, 0);
++    if (dinfo) {
++        DeviceState *card = qdev_new(TYPE_EMMC);
++
++        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(dinfo),
++                                &error_fatal);
++        qdev_realize_and_unref(card, qdev_get_child_bus(DEVICE(&soc->sdcc1),
++                                                        "sd-bus"),
++                               &error_fatal);
++    }
++
+     /*
+      * The first 2 MiB of RAM hold shared memory (SMEM) with the RPM and
+      * the other processors; the boot loader gives Linux the rest.
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 309f98a..39b21e3 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -54,6 +54,7 @@
+ #define APQ8064_MMCC            0x04000000
+ #define APQ8064_MMSS_SFPB       0x05700000
+ #define APQ8064_SPS_SIC         0x12100000
++#define APQ8064_SDCC1           0x12400000
+ #define APQ8064_TCSR            0x1a400000
+ #define APQ8064_LCC             0x28000000
+ #define APQ8064_IMEM            0x2a03f000
+@@ -67,6 +68,7 @@
+ #define APQ8064_SPI_RPM_ERR     21
+ #define APQ8064_SPI_RPM_WAKEUP  22
+ #define APQ8064_SPI_TLMM        16
++#define APQ8064_SPI_SDCC1       104
+ 
+ /* TLMM GPIOs carrying the PMIC interrupts (active low) */
+ #define APQ8064_GPIO_PM8921_IRQ 74
+@@ -77,6 +79,21 @@ static const hwaddr apq8064_gsbi_base[APQ8064_NUM_GSBI] = {
+     0x1a200000, 0x16500000, 0x16600000,
+ };
+ 
++static const struct {
++    const char *name;
++    hwaddr base;
++    int spi[2];             /* non-secure and secure fault interrupts */
++    int num_ctx;
++} apq8064_iommu[APQ8064_NUM_IOMMU] = {
++    [APQ8064_IOMMU_MDP_PORT0] = { "mdp-port0", 0x07500000, { 63, 64 }, 2 },
++    [APQ8064_IOMMU_MDP_PORT1] = { "mdp-port1", 0x07600000, { 61, 62 }, 2 },
++    [APQ8064_IOMMU_VFE]       = { "vfe", 0x07900000, { 86, 85 }, 2 },
++    [APQ8064_IOMMU_VIDC_A]    = { "vidc-a", 0x07a00000, { 57, 58 }, 2 },
++    [APQ8064_IOMMU_VIDC_B]    = { "vidc-b", 0x07b00000, { 55, 56 }, 2 },
++    [APQ8064_IOMMU_GFX3D]     = { "gfx3d", 0x07c00000, { 69, 70 }, 3 },
++    [APQ8064_IOMMU_GFX3D1]    = { "gfx3d1", 0x07d00000, { 210, 211 }, 3 },
++};
++
+ static const struct {
+     hwaddr base;
+     int spi;
+@@ -331,6 +348,14 @@ static void apq8064_init(Object *obj)
+     object_initialize_child(obj, "ssbi2", &s->ssbi2, TYPE_QCOM_SSBI);
+     object_initialize_child(obj, "pm8921", &s->pm8921, TYPE_QCOM_PM8921);
+     object_initialize_child(obj, "pm8821", &s->pm8821, TYPE_QCOM_PM8821);
++    object_initialize_child(obj, "sdcc1", &s->sdcc1, TYPE_QCOM_SDCC);
++    for (i = 0; i < APQ8064_NUM_IOMMU; i++) {
++        g_autofree char *name = g_strdup_printf("iommu-%s",
++                                                apq8064_iommu[i].name);
++
++        object_initialize_child(obj, name, &s->iommu[i],
++                                TYPE_QCOM_MSM_IOMMU);
++    }
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -497,6 +522,26 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->ssbi), 0, APQ8064_SSBI_PM8921);
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->ssbi2), 0, APQ8064_SSBI_PM8821);
+ 
++    /* SD card controllers: SDCC1 has the eMMC */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdcc1), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->sdcc1), 0, APQ8064_SDCC1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->sdcc1), 0,
++                       apq8064_spi(s, APQ8064_SPI_SDCC1));
++
++    /* IOMMUs of the multimedia cores */
++    for (i = 0; i < APQ8064_NUM_IOMMU; i++) {
++        sbd = SYS_BUS_DEVICE(&s->iommu[i]);
++        qdev_prop_set_uint32(DEVICE(sbd), "num-ctx", apq8064_iommu[i].num_ctx);
++        if (!sysbus_realize(sbd, errp)) {
++            return;
++        }
++        sysbus_mmio_map(sbd, 0, apq8064_iommu[i].base);
++        sysbus_connect_irq(sbd, 0, apq8064_spi(s, apq8064_iommu[i].spi[0]));
++        sysbus_connect_irq(sbd, 1, apq8064_spi(s, apq8064_iommu[i].spi[1]));
++    }
++
+     /* Plain register files: settings that only need to read back */
+     apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
+     apq8064_ram(s, &s->imem, "apq8064.imem", APQ8064_IMEM, 0x1000);
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 5e63adf..7b2c73a 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -18,6 +18,8 @@
+ #include "hw/misc/qcom_rpm.h"
+ #include "hw/misc/qcom_pm8xxx.h"
+ #include "hw/gpio/qcom_tlmm.h"
++#include "hw/sd/qcom_sdcc.h"
++#include "hw/misc/qcom_msm_iommu.h"
+ #include "target/arm/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -27,6 +29,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomApq8064State, QCOM_APQ8064)
+ #define APQ8064_NCPUS           4
+ #define APQ8064_NUM_GSBI        7
+ #define APQ8064_NUM_UART        2       /* the GSBI7 and GSBI6 UARTs */
++#define APQ8064_NUM_IOMMU       7
++
++/* IOMMU instances, as in the device tree */
++enum {
++    APQ8064_IOMMU_MDP_PORT0,
++    APQ8064_IOMMU_MDP_PORT1,
++    APQ8064_IOMMU_VFE,
++    APQ8064_IOMMU_VIDC_A,
++    APQ8064_IOMMU_VIDC_B,
++    APQ8064_IOMMU_GFX3D,
++    APQ8064_IOMMU_GFX3D1,
++};
+ 
+ #define APQ8064_DRAM_BASE       0x80000000
+ #define APQ8064_DRAM_MAX_SIZE   0x80000000
+@@ -55,6 +69,8 @@ struct QcomApq8064State {
+     QcomSsbiState ssbi2;        /* PM8821 */
+     QcomPm8xxxState pm8921;
+     QcomPm8xxxState pm8821;
++    QcomSdccState sdcc1;        /* eMMC */
++    QcomMsmIommuState iommu[APQ8064_NUM_IOMMU];
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;

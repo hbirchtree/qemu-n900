@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:14:24 +0100
+Subject: [PATCH] hw/display: Exynos4 FIMD shows black while the screen is off
+
+The display kept the last image after Android or Linux turned the
+screen off.  The FIMD now presents black while the controller is off
+(VIDCON0 ENVID clear, as Samsung's s3cfb and exynos-drm leave it) or the
+panel is: a new "panel" input, which the DSI master drives from the
+panel's power commands (sleep in/out, display off/on, sent without
+parameters).  The panel starts lit, as the boot loader leaves it.
+Boards without a panel model are unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst   |  3 +-
+ hw/arm/exynos4412.c          |  6 ++--
+ hw/display/exynos4210_dsim.c | 15 +++++++++-
+ hw/display/exynos4210_fimd.c | 58 +++++++++++++++++++++++++++++++++++-
+ hw/display/trace-events      |  3 ++
+ 5 files changed, 80 insertions(+), 5 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index a076a79..ee23f53 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -145,4 +145,5 @@ property, at the rate Android sets on the codec, for example
+   $ qemu-system-arm -M i9300,audiodev=snd -audiodev pa,id=snd ...
+ 
+ Android suspends the phone a little after its screen turns off; the power
+-key wakes it.
++key wakes it.  While the display controller is off or the panel is told to
++sleep or switch its display off, QEMU's display is black.
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 49e76e5..d73c371 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -683,8 +683,10 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_G2D));
+ 
+     /* MIPI DSI master, with the panel's command interface */
+-    sysbus_create_simple("exynos4210.dsim", EXYNOS4412_DSIM0_ADDR,
+-                         exynos4412_spi(s, SPI_DSIM0));
++    dev = sysbus_create_simple("exynos4210.dsim", EXYNOS4412_DSIM0_ADDR,
++                               exynos4412_spi(s, SPI_DSIM0));
++    qdev_connect_gpio_out_named(dev, "panel-on", 0,
++                                qdev_get_gpio_in_named(s->fimd, "panel", 0));
+ 
+     /* 3D engine */
+     if (!exynos4412_init_g3d(s, errp)) {
+diff --git a/hw/display/exynos4210_dsim.c b/hw/display/exynos4210_dsim.c
+index c7e6a98..2128b37 100644
+--- a/hw/display/exynos4210_dsim.c
++++ b/hw/display/exynos4210_dsim.c
+@@ -108,6 +108,7 @@ struct Exynos4210DsimState {
+ 
+     MemoryRegion iomem;
+     qemu_irq irq;
++    qemu_irq panel_on;      /* the panel shows a picture */
+     QEMUTimer *xfer_timer;
+ 
+     uint32_t reg[DSIM_REGS_SIZE / 4];
+@@ -230,7 +231,10 @@ static void panel_command(Exynos4210DsimState *s, uint8_t cmd)
+     case DCS_DISPLAY_ON:
+         s->display_on = true;
+         break;
++    default:
++        return;
+     }
++    qemu_set_irq(s->panel_on, s->display_on && !s->sleeping);
+ }
+ 
+ static void dsim_send_packet(Exynos4210DsimState *s, uint32_t hdr)
+@@ -272,7 +276,10 @@ static void dsim_send_packet(Exynos4210DsimState *s, uint32_t hdr)
+     case DSI_DT_GENERIC_SHORT_WRITE_1:
+     case DSI_DT_GENERIC_SHORT_WRITE_2:
+     case DSI_DT_GENERIC_LONG_WRITE:
+-        panel_command(s, cmd);
++        /* Power commands have no parameters; longer writes are registers */
++        if (!dsim_is_long(dt) || wc == 1) {
++            panel_command(s, cmd);
++        }
+         break;
+     default:
+         break;
+@@ -433,6 +440,11 @@ static void exynos4210_dsim_reset_hold(Object *obj, ResetType type)
+ static void exynos4210_dsim_reset_exit(Object *obj, ResetType type)
+ {
+     dsim_update_irq(EXYNOS4210_DSIM(obj));
++    /*
++     * The boot loader has lit the panel for its logo, and Samsung's kernels
++     * take it over as it is; it goes dark with display off or sleep in
++     */
++    qemu_set_irq(EXYNOS4210_DSIM(obj)->panel_on, 1);
+ }
+ 
+ static void exynos4210_dsim_init(Object *obj)
+@@ -443,6 +455,7 @@ static void exynos4210_dsim_init(Object *obj)
+                           TYPE_EXYNOS4210_DSIM, DSIM_REGS_SIZE);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->panel_on, "panel-on", 1);
+     fifo8_create(&s->tx_payload, DSI_TX_FIFO_SIZE);
+     fifo8_create(&s->rx, DSI_RX_FIFO_SIZE);
+     s->xfer_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dsim_xfer_done, s);
+diff --git a/hw/display/exynos4210_fimd.c b/hw/display/exynos4210_fimd.c
+index a61588e..70f38ea 100644
+--- a/hw/display/exynos4210_fimd.c
++++ b/hw/display/exynos4210_fimd.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "trace.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/sysbus.h"
+@@ -339,6 +340,8 @@ struct Exynos4210fimdState {
+     uint8_t *ifb;           /* Internal frame buffer */
+     bool invalidate;        /* Image needs to be redrawn */
+     bool enabled;           /* Display controller is enabled */
++    bool panel_on;          /* The panel shows what it gets ("panel" in) */
++    bool blanked;           /* Black presented while off */
+     QEMUTimer *vsync_timer; /* End of frame, whether displayed or not */
+ };
+ 
+@@ -1207,6 +1210,9 @@ error_return:
+ 
+ static void exynos4210_fimd_enable(Exynos4210fimdState *s, bool enabled)
+ {
++    if (s->enabled != enabled) {
++        trace_exynos4210_fimd_screen(enabled, s->panel_on);
++    }
+     if (enabled && !s->enabled) {
+         unsigned w;
+         s->enabled = true;
+@@ -1308,10 +1314,28 @@ static bool exynos4210_fimd_update(void *opaque)
+     uint32_t global_width, global_height;
+     uint32_t window_width;
+ 
+-    if (!s || !s->console || !s->enabled ||
++    if (!s || !s->console ||
+         surface_bits_per_pixel(qemu_console_surface(s->console)) == 0) {
+         return true;
+     }
++    /*
++     * With the controller or the panel off, the screen is dark: present
++     * black once, and the whole image again when it comes back
++     */
++    if (!s->enabled || !s->panel_on) {
++        if (!s->blanked && s->ifb) {
++            surface = qemu_console_surface(s->console);
++            memset(surface_data(surface), 0,
++                   surface_stride(surface) * surface_height(surface));
++            qemu_console_update_full(s->console);
++            s->blanked = true;
++        }
++        return true;
++    }
++    if (s->blanked) {
++        s->blanked = false;
++        s->invalidate = true;
++    }
+ 
+     global_width = exynos4210_fimd_global_width(s);
+     global_height = exynos4210_fimd_global_height(s);
+@@ -2003,6 +2027,23 @@ static const VMStateDescription exynos4210_fimd_window_vmstate = {
+     }
+ };
+ 
++/* Only boards with a panel model ever turn the panel off */
++static bool exynos4210_fimd_panel_needed(void *opaque)
++{
++    return !((Exynos4210fimdState *)opaque)->panel_on;
++}
++
++static const VMStateDescription exynos4210_fimd_panel_vmstate = {
++    .name = "exynos4210.fimd/panel",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = exynos4210_fimd_panel_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(panel_on, Exynos4210fimdState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription exynos4210_fimd_vmstate = {
+     .name = "exynos4210.fimd",
+     .version_id = 1,
+@@ -2029,6 +2070,10 @@ static const VMStateDescription exynos4210_fimd_vmstate = {
+         VMSTATE_STRUCT_ARRAY(window, Exynos4210fimdState, 5, 1,
+                 exynos4210_fimd_window_vmstate, Exynos4210fimdWindow),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &exynos4210_fimd_panel_vmstate,
++        NULL
+     }
+ };
+ 
+@@ -2048,12 +2093,23 @@ static const Property exynos4210_fimd_properties[] = {
+                      TYPE_MEMORY_REGION, MemoryRegion *),
+ };
+ 
++/* The panel's state, for boards with a panel model: off shows black */
++static void exynos4210_fimd_panel(void *opaque, int n, int level)
++{
++    Exynos4210fimdState *s = opaque;
++
++    s->panel_on = level;
++    trace_exynos4210_fimd_screen(s->enabled, s->panel_on);
++}
++
+ static void exynos4210_fimd_init(Object *obj)
+ {
+     Exynos4210fimdState *s = EXYNOS4210_FIMD(obj);
+     SysBusDevice *dev = SYS_BUS_DEVICE(obj);
+ 
+     s->ifb = NULL;
++    s->panel_on = true;     /* boards without a panel model */
++    qdev_init_gpio_in_named(DEVICE(obj), exynos4210_fimd_panel, "panel", 1);
+ 
+     sysbus_init_irq(dev, &s->irq[0]);
+     sysbus_init_irq(dev, &s->irq[1]);
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 9ce893d..188e59b 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -228,6 +228,9 @@ apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p fro
+ apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
+ 
+ 
++# exynos4210_fimd.c
++exynos4210_fimd_screen(bool enabled, bool panel) "controller %d panel %d"
++
+ # exynos4210_dsim.c
+ exynos4210_dsim_reg_read(uint64_t offset, uint32_t val) "0x%02" PRIx64 " -> 0x%08" PRIx32
+ exynos4210_dsim_reg_write(uint64_t offset, uint64_t val) "0x%02" PRIx64 " <- 0x%08" PRIx64

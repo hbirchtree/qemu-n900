@@ -1,0 +1,530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 15:15:06 +0100
+Subject: [PATCH] hw/misc: Add the LSM330DLC accelerometer/gyroscope and AK8975
+ magnetometer
+
+The Galaxy S III's motion sensors, as Samsung's drivers use them:
+
+- LSM330DLC: two I2C register files with their identity registers;
+  the accelerometer reads the gravity set through its "x", "y" and "z"
+  properties (mg, in the convention of the N900's LIS302DL model), as
+  12-bit left-justified values, 1024 to the g; the gyroscope reads still.
+- AK8975: single measurements that complete after 8 ms with DRDY, a
+  fixed field, self-test values and the fuse ROM.  The sensor HAL will
+  not deliver accelerometer data without a magnetometer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig             |   8 ++
+ hw/misc/ak8975.c            | 192 +++++++++++++++++++++++++++++++++
+ hw/misc/lsm330dlc.c         | 207 ++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build         |   2 +
+ hw/misc/trace-events        |   7 ++
+ include/hw/misc/ak8975.h    |  14 +++
+ include/hw/misc/lsm330dlc.h |  14 +++
+ 7 files changed, 444 insertions(+)
+ create mode 100644 hw/misc/ak8975.c
+ create mode 100644 hw/misc/lsm330dlc.c
+ create mode 100644 include/hw/misc/ak8975.h
+ create mode 100644 include/hw/misc/lsm330dlc.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index c2b8650..63644fd 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -271,6 +271,14 @@ config MAX77693
+     bool
+     depends on I2C
+ 
++config AK8975
++    bool
++    depends on I2C
++
++config LSM330DLC
++    bool
++    depends on I2C
++
+ config AN30259A
+     bool
+     depends on I2C
+diff --git a/hw/misc/ak8975.c b/hw/misc/ak8975.c
+new file mode 100644
+index 0000000..9a53265
+--- /dev/null
++++ b/hw/misc/ak8975.c
+@@ -0,0 +1,192 @@
++/*
++ * Asahi Kasei AK8975 3-axis magnetometer
++ *
++ * An I2C register file: the device ID (0x48), single measurements started
++ * through CNTL that complete after 8 ms with ST1.DRDY set and the DRDY
++ * output raised, data registers that read a fixed field (the earth's,
++ * roughly, with the phone flat and pointing north), self-test values in
++ * the range the datasheet gives, and the fuse ROM's sensitivity values.
++ * Reading ST2 ends a measurement, as on the chip.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "hw/misc/ak8975.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define REG_WIA         0x00
++#define REG_INFO        0x01
++#define REG_ST1         0x02
++#define REG_HXL         0x03
++#define REG_ST2         0x09
++#define REG_CNTL        0x0a
++#define REG_ASAX        0x10
++
++#define MODE_POWER_DOWN 0x00
++#define MODE_SINGLE     0x01
++#define MODE_SELF_TEST  0x08
++#define MODE_FUSE       0x0f
++
++#define ST1_DRDY        0x01
++
++typedef struct Ak8975State {
++    I2CSlave parent_obj;
++
++    qemu_irq drdy;
++    QEMUTimer *timer;
++    uint8_t reg[0x13];
++    uint8_t addr;
++    bool addr_set;
++} Ak8975State;
++
++OBJECT_DECLARE_SIMPLE_TYPE(Ak8975State, AK8975)
++
++static void ak8975_done(void *opaque)
++{
++    Ak8975State *s = opaque;
++    /* 0.3 uT per count: about 50 uT, the phone flat, top to the north */
++    static const int16_t field[3] = { 0, 100, -130 };
++    static const int16_t self_test[3] = { 20, -30, -600 };
++    const int16_t *v = s->reg[REG_CNTL] == MODE_SELF_TEST ? self_test : field;
++
++    for (int i = 0; i < 3; i++) {
++        s->reg[REG_HXL + 2 * i] = v[i] & 0xff;
++        s->reg[REG_HXL + 2 * i + 1] = (v[i] >> 8) & 0xff;
++    }
++    s->reg[REG_ST1] |= ST1_DRDY;
++    s->reg[REG_CNTL] = MODE_POWER_DOWN;
++    qemu_irq_raise(s->drdy);
++}
++
++static void ak8975_write(Ak8975State *s, uint8_t reg, uint8_t val)
++{
++    trace_ak8975_write(reg, val);
++    if (reg != REG_CNTL) {
++        return;
++    }
++    s->reg[REG_CNTL] = val & 0x0f;
++    if (val == MODE_SINGLE || val == MODE_SELF_TEST) {
++        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  8 * SCALE_MS);
++    }
++}
++
++static uint8_t ak8975_recv(I2CSlave *i2c)
++{
++    Ak8975State *s = AK8975(i2c);
++    uint8_t reg = s->addr;
++    uint8_t val = 0;
++
++    if (reg >= REG_ASAX && reg < REG_ASAX + 3) {
++        val = s->reg[REG_CNTL] == MODE_FUSE ? 0x80 : 0;
++    } else if (reg < sizeof(s->reg)) {
++        val = s->reg[reg];
++    }
++    if (reg == REG_ST2) {
++        s->reg[REG_ST1] &= ~ST1_DRDY;
++        qemu_irq_lower(s->drdy);
++    }
++    s->addr++;
++    return val;
++}
++
++static int ak8975_send(I2CSlave *i2c, uint8_t data)
++{
++    Ak8975State *s = AK8975(i2c);
++
++    if (!s->addr_set) {
++        s->addr = data;
++        s->addr_set = true;
++    } else {
++        ak8975_write(s, s->addr++, data);
++    }
++    return 0;
++}
++
++static int ak8975_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Ak8975State *s = AK8975(i2c);
++
++    if (event == I2C_START_SEND || event == I2C_START_SEND_ASYNC) {
++        s->addr_set = false;
++    }
++    return 0;
++}
++
++static void ak8975_reset_hold(Object *obj, ResetType type)
++{
++    Ak8975State *s = AK8975(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[REG_WIA] = 0x48;
++    s->reg[REG_INFO] = 0x01;
++    s->addr = 0;
++    s->addr_set = false;
++    timer_del(s->timer);
++}
++
++static void ak8975_reset_exit(Object *obj, ResetType type)
++{
++    qemu_irq_lower(AK8975(obj)->drdy);
++}
++
++static void ak8975_init(Object *obj)
++{
++    Ak8975State *s = AK8975(obj);
++
++    qdev_init_gpio_out_named(DEVICE(obj), &s->drdy, "drdy", 1);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak8975_done, s);
++}
++
++static const VMStateDescription vmstate_ak8975 = {
++    .name = TYPE_AK8975,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Ak8975State),
++        VMSTATE_UINT8_ARRAY(reg, Ak8975State, 0x13),
++        VMSTATE_UINT8(addr, Ak8975State),
++        VMSTATE_BOOL(addr_set, Ak8975State),
++        VMSTATE_TIMER_PTR(timer, Ak8975State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void ak8975_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Asahi Kasei AK8975 magnetometer";
++    dc->vmsd = &vmstate_ak8975;
++    rc->phases.hold = ak8975_reset_hold;
++    rc->phases.exit = ak8975_reset_exit;
++    k->event = ak8975_event;
++    k->recv = ak8975_recv;
++    k->send = ak8975_send;
++}
++
++static const TypeInfo ak8975_info = {
++    .name = TYPE_AK8975,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Ak8975State),
++    .instance_init = ak8975_init,
++    .class_init = ak8975_class_init,
++};
++
++static void ak8975_register_types(void)
++{
++    type_register_static(&ak8975_info);
++}
++
++type_init(ak8975_register_types)
+diff --git a/hw/misc/lsm330dlc.c b/hw/misc/lsm330dlc.c
+new file mode 100644
+index 0000000..0562cf1
+--- /dev/null
++++ b/hw/misc/lsm330dlc.c
+@@ -0,0 +1,207 @@
++/*
++ * ST LSM330DLC accelerometer and gyroscope
++ *
++ * Two I2C devices in one package, as Samsung's drivers for the Galaxy S III
++ * use them: a register file each, with the identity register (0x33 for the
++ * accelerometer, 0xd4 for the gyroscope) and output registers; register
++ * addresses with bit 7 set auto-increment.
++ *
++ * The accelerometer measures what the "x", "y" and "z" properties say, in
++ * mg, in the convention of the N900's LIS302DL model (the phone lying on
++ * its back reads 0, 0, -1000): QEMU's user interfaces can drive both the
++ * same way.  The outputs are 12-bit values, left-justified, 1024 to the g.
++ * The gyroscope always reads still; its FIFO is never filled.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/misc/lsm330dlc.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define REG_WHO_AM_I        0x0f
++#define REG_OUT_X_L         0x28
++#define AUTO_INCREMENT      0x80
++
++#define ACCEL_ID            0x33
++#define GYRO_ID             0xd4
++
++typedef struct Lsm330dlcState {
++    I2CSlave parent_obj;
++
++    bool gyro;
++    uint8_t reg[0x40];
++    uint8_t addr;
++    bool addr_set;
++    int32_t axis[3];            /* mg, N900 convention */
++} Lsm330dlcState;
++
++OBJECT_DECLARE_SIMPLE_TYPE(Lsm330dlcState, LSM330DLC)
++
++static uint8_t lsm330dlc_output(Lsm330dlcState *s, uint8_t reg)
++{
++    int axis = (reg - REG_OUT_X_L) / 2;
++    int32_t counts;
++
++    if (s->gyro) {
++        return 0;
++    }
++    /* Android's frame is the opposite of the N900 convention's */
++    counts = -s->axis[axis] * 1024 / 1000;
++    counts = MIN(MAX(counts, -2048), 2047) << 4;
++    return (reg & 1) ? (counts >> 8) & 0xff : counts & 0xff;
++}
++
++static uint8_t lsm330dlc_recv(I2CSlave *i2c)
++{
++    Lsm330dlcState *s = LSM330DLC(i2c);
++    uint8_t reg = s->addr & 0x3f;
++    uint8_t val;
++
++    if (reg == REG_WHO_AM_I) {
++        val = s->gyro ? GYRO_ID : ACCEL_ID;
++    } else if (reg >= REG_OUT_X_L && reg < REG_OUT_X_L + 6) {
++        val = lsm330dlc_output(s, reg);
++    } else {
++        val = s->reg[reg];
++    }
++    trace_lsm330dlc_read(s->gyro, reg, val);
++    if (s->addr & AUTO_INCREMENT || s->gyro) {
++        s->addr = (s->addr & AUTO_INCREMENT) | ((reg + 1) & 0x3f);
++    }
++    return val;
++}
++
++static int lsm330dlc_send(I2CSlave *i2c, uint8_t data)
++{
++    Lsm330dlcState *s = LSM330DLC(i2c);
++    uint8_t reg;
++
++    if (!s->addr_set) {
++        s->addr = data;
++        s->addr_set = true;
++        return 0;
++    }
++    reg = s->addr & 0x3f;
++    trace_lsm330dlc_write(s->gyro, reg, data);
++    if (reg != REG_WHO_AM_I) {
++        s->reg[reg] = data;
++    }
++    if (s->addr & AUTO_INCREMENT || s->gyro) {
++        s->addr = (s->addr & AUTO_INCREMENT) | ((reg + 1) & 0x3f);
++    }
++    return 0;
++}
++
++static int lsm330dlc_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Lsm330dlcState *s = LSM330DLC(i2c);
++
++    if (event == I2C_START_SEND || event == I2C_START_SEND_ASYNC) {
++        s->addr_set = false;
++    }
++    return 0;
++}
++
++static void lsm330dlc_get_axis(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    Lsm330dlcState *s = LSM330DLC(obj);
++
++    visit_type_int32(v, name, &s->axis[name[0] - 'x'], errp);
++}
++
++static void lsm330dlc_set_axis(Object *obj, Visitor *v, const char *name,
++                               void *opaque, Error **errp)
++{
++    Lsm330dlcState *s = LSM330DLC(obj);
++    int32_t value;
++
++    if (!visit_type_int32(v, name, &value, errp)) {
++        return;
++    }
++    if (value < -8000 || value > 8000) {
++        error_setg(errp, "acceleration must be within +-8000 mg");
++        return;
++    }
++    s->axis[name[0] - 'x'] = value;
++}
++
++static void lsm330dlc_reset_hold(Object *obj, ResetType type)
++{
++    Lsm330dlcState *s = LSM330DLC(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->addr = 0;
++    s->addr_set = false;
++}
++
++static void lsm330dlc_init(Object *obj)
++{
++    Lsm330dlcState *s = LSM330DLC(obj);
++
++    /* Upright in portrait in front of the user, until told otherwise */
++    s->axis[1] = -1000;
++    for (int i = 0; i < 3; i++) {
++        static const char *const names[] = { "x", "y", "z" };
++
++        object_property_add(obj, names[i], "int32", lsm330dlc_get_axis,
++                            lsm330dlc_set_axis, NULL, NULL);
++    }
++}
++
++static const VMStateDescription vmstate_lsm330dlc = {
++    .name = TYPE_LSM330DLC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Lsm330dlcState),
++        VMSTATE_UINT8_ARRAY(reg, Lsm330dlcState, 0x40),
++        VMSTATE_UINT8(addr, Lsm330dlcState),
++        VMSTATE_BOOL(addr_set, Lsm330dlcState),
++        VMSTATE_INT32_ARRAY(axis, Lsm330dlcState, 3),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property lsm330dlc_properties[] = {
++    DEFINE_PROP_BOOL("gyro", Lsm330dlcState, gyro, false),
++};
++
++static void lsm330dlc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    dc->desc = "ST LSM330DLC accelerometer and gyroscope";
++    dc->vmsd = &vmstate_lsm330dlc;
++    device_class_set_props(dc, lsm330dlc_properties);
++    RESETTABLE_CLASS(klass)->phases.hold = lsm330dlc_reset_hold;
++    k->event = lsm330dlc_event;
++    k->recv = lsm330dlc_recv;
++    k->send = lsm330dlc_send;
++}
++
++static const TypeInfo lsm330dlc_info = {
++    .name = TYPE_LSM330DLC,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Lsm330dlcState),
++    .instance_init = lsm330dlc_init,
++    .class_init = lsm330dlc_class_init,
++};
++
++static void lsm330dlc_register_types(void)
++{
++    type_register_static(&lsm330dlc_info);
++}
++
++type_init(lsm330dlc_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 2aa7b25..28dcfd9 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -73,6 +73,8 @@ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))
+ system_ss.add(when: 'CONFIG_AN30259A', if_true: files('an30259a.c'))
++system_ss.add(when: 'CONFIG_LSM330DLC', if_true: files('lsm330dlc.c'))
++system_ss.add(when: 'CONFIG_AK8975', if_true: files('ak8975.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos_sysmmu.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 1805ee8..27f18a7 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -495,3 +495,10 @@ exynos4412_g2d_blit(uint32_t cmd, uint32_t src, uint32_t smode, int sw, int sh,
+ 
+ # exynos4412_adc.c
+ exynos4412_adc_sample(unsigned ch, uint32_t val) "channel %u -> %u"
++
++# lsm330dlc.c
++lsm330dlc_read(bool gyro, uint8_t reg, uint8_t val) "gyro %d reg 0x%02x -> 0x%02x"
++lsm330dlc_write(bool gyro, uint8_t reg, uint8_t val) "gyro %d reg 0x%02x <- 0x%02x"
++
++# ak8975.c
++ak8975_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+diff --git a/include/hw/misc/ak8975.h b/include/hw/misc/ak8975.h
+new file mode 100644
+index 0000000..7b4c45c
+--- /dev/null
++++ b/include/hw/misc/ak8975.h
+@@ -0,0 +1,14 @@
++/*
++ * Asahi Kasei AK8975 3-axis magnetometer
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_AK8975_H
++#define HW_MISC_AK8975_H
++
++#define TYPE_AK8975 "ak8975"
++
++#endif
+diff --git a/include/hw/misc/lsm330dlc.h b/include/hw/misc/lsm330dlc.h
+new file mode 100644
+index 0000000..2f95353
+--- /dev/null
++++ b/include/hw/misc/lsm330dlc.h
+@@ -0,0 +1,14 @@
++/*
++ * ST LSM330DLC accelerometer and gyroscope
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_LSM330DLC_H
++#define HW_MISC_LSM330DLC_H
++
++#define TYPE_LSM330DLC "lsm330dlc"
++
++#endif

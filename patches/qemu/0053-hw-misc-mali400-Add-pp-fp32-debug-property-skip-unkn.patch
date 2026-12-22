@@ -1,0 +1,285 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:52:47 +0100
+Subject: [PATCH] hw/misc/mali400: Add pp-fp32 debug property, skip unknown
+ commands
+
+The PP rounds every register write to half precision, as the hardware
+does.  To tell those precision effects apart from model bugs, add a
+"pp-fp32" property (default off) that keeps PP registers in single
+precision; shader constants stay half precision as the instruction
+encoding has them.
+
+Command list entries the model does not know (none seen from Mesa) are
+now logged with LOG_UNIMP and skipped instead of failing the job, so
+command streams from other drivers get as far as possible.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400.c         |  5 ++++
+ hw/misc/mali400_gp.c      | 11 +++-----
+ hw/misc/mali400_pp.c      | 55 +++++++++++++++++++++------------------
+ include/hw/misc/mali400.h |  1 +
+ 4 files changed, 39 insertions(+), 33 deletions(-)
+
+diff --git a/hw/misc/mali400.c b/hw/misc/mali400.c
+index 9b61225..8bf404c 100644
+--- a/hw/misc/mali400.c
++++ b/hw/misc/mali400.c
+@@ -1050,6 +1050,11 @@ static const Property mali400_properties[] = {
+     DEFINE_PROP_UINT32("pp-version", Mali400State, pp_version, 0xcd070101),
+     /* 128 KiB, 8 ways, 64 byte lines, 128 bit bus */
+     DEFINE_PROP_UINT32("l2-size", Mali400State, l2_size_reg, 0x07110306),
++    /*
++     * Debugging aid: keep PP registers in single precision instead of
++     * the hardware's half precision, to tell precision effects from bugs.
++     */
++    DEFINE_PROP_BOOL("pp-fp32", Mali400State, pp_fp32, false),
+     DEFINE_PROP_LINK("dram", Mali400State, dram_mr, TYPE_MEMORY_REGION,
+                      MemoryRegion *),
+ };
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index 6530492..657cf2b 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -621,10 +621,9 @@ static bool gp_run_vs(MaliCore *c, uint32_t start, uint32_t end,
+         } else if ((hi & 0xff000000) == 0xf0000000) {
+             addr = lo;
+         } else {
+-            qemu_log_mask(LOG_GUEST_ERROR,
++            /* not something Mesa emits; skip it and carry on */
++            qemu_log_mask(LOG_UNIMP,
+                           "mali400: unknown VS command %08x %08x\n", lo, hi);
+-            c->result_irq |= GP_IRQ_VS_INVALID;
+-            return false;
+         }
+     }
+     vst->ndraws = st.ndraws;
+@@ -1136,7 +1135,7 @@ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+                 pl.depth_far = f32(lo);
+                 break;
+             default:
+-                qemu_log_mask(LOG_GUEST_ERROR,
++                qemu_log_mask(LOG_UNIMP,
+                               "mali400: unknown PLBU command %08x %08x\n",
+                               lo, hi);
+                 break;
+@@ -1163,10 +1162,8 @@ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+         } else if ((hi & 0xf0000000) == 0xf0000000) {
+             addr = lo;
+         } else {
+-            qemu_log_mask(LOG_GUEST_ERROR,
++            qemu_log_mask(LOG_UNIMP,
+                           "mali400: unknown PLBU command %08x %08x\n", lo, hi);
+-            c->result_irq |= GP_IRQ_PLB_INVALID;
+-            ok = false;
+         }
+     }
+     if (ok) {
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 3c30a78..8e82386 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1016,6 +1016,8 @@ static void pp_sample_quad(MaliMem *m, const PPTexDesc *t,
+ #define PP_NTEMP 256
+ 
+ typedef struct PPQuad {
++    bool fp16;              /* round register writes to half precision */
++
+     /* per lane */
+     float reg[4][PP_NREG][4];
+     float vmul[4][4], fmul[4];
+@@ -1176,26 +1178,30 @@ static float pp_alu(int op, float a, float b, bool acc)
+     }
+ }
+ 
+-static void pp_write_vec(float (*newreg)[PP_NREG][4], int l, int dest,
+-                         int mask, const float *v, int mod)
++static inline float pp_round(PPQuad *q, float v)
++{
++    return q->fp16 ? mali_round_f16(v) : v;
++}
++
++static void pp_write_vec(PPQuad *q, int l, int dest, int mask,
++                         const float *v, int mod)
+ {
+     if (dest >= 12) {
+         return;
+     }
+     for (int i = 0; i < 4; i++) {
+         if (mask & (1 << i)) {
+-            newreg[l][dest][i] = mali_round_f16(pp_outmod(v[i], mod));
++            q->reg[l][dest][i] = pp_round(q, pp_outmod(v[i], mod));
+         }
+     }
+ }
+ 
+-static void pp_write_scl(float (*newreg)[PP_NREG][4], int l, int idx,
+-                         float v, int mod)
++static void pp_write_scl(PPQuad *q, int l, int idx, float v, int mod)
+ {
+     if ((idx >> 2) >= 12) {
+         return;
+     }
+-    newreg[l][idx >> 2][idx & 3] = mali_round_f16(pp_outmod(v, mod));
++    q->reg[l][idx >> 2][idx & 3] = pp_round(q, pp_outmod(v, mod));
+ }
+ 
+ /* Fetch varying slot @slot for the lane through its weights */
+@@ -1275,8 +1281,7 @@ static void pp_interp_varying(PPState *st, PPQuad *q, int l, int slot,
+     memcpy(out, acc, 16);
+ }
+ 
+-static void pp_exec_varying(PPState *st, PPQuad *q, const PPInstr *in, int l,
+-                            float (*newreg)[PP_NREG][4])
++static void pp_exec_varying(PPState *st, PPQuad *q, const PPInstr *in, int l)
+ {
+     float v[4] = { 0, 0, 0, 0 };
+     float cv[4];            /* the value as the sampler sees it */
+@@ -1374,7 +1379,7 @@ static void pp_exec_varying(PPState *st, PPQuad *q, const PPInstr *in, int l,
+     }
+     memcpy(q->coord[l], cv, 16);
+     if (in->v_dest != 15) {
+-        pp_write_vec(newreg, l, in->v_dest, in->v_mask, v, 0);
++        pp_write_vec(q, l, in->v_dest, in->v_mask, v, 0);
+     }
+ }
+ 
+@@ -1386,13 +1391,12 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+      * by the units after it in the same instruction (the varying unit's
+      * result feeds the ALUs, the ALUs feed the combiner, and so on).
+      */
+-    float (*nr)[PP_NREG][4] = q->reg;
+     PPRsw *r = &st->rsw;
+ 
+     if (in->fields & (1 << F_VARYING)) {
+         for (int l = 0; l < 4; l++) {
+             if (lanes[l]) {
+-                pp_exec_varying(st, q, in, l, nr);
++                pp_exec_varying(st, q, in, l);
+             }
+         }
+     }
+@@ -1418,7 +1422,7 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                            bias, in->s_explicit_lod, out);
+             for (int l = 0; l < 4; l++) {
+                 for (int i = 0; i < 4; i++) {
+-                    q->tex[l][i] = mali_round_f16(out[l][i]);
++                    q->tex[l][i] = pp_round(q, out[l][i]);
+                 }
+             }
+         } else {
+@@ -1465,12 +1469,12 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+             pp_vector(q, in, l, &in->vm_a, a);
+             pp_vector(q, in, l, &in->vm_b, b);
+             for (int i = 0; i < 4; i++) {
+-                res[i] = mali_round_f16(pp_outmod(pp_alu(in->vm_op, a[i],
++                res[i] = pp_round(q, pp_outmod(pp_alu(in->vm_op, a[i],
+                                                          b[i], false),
+                                                   in->vm_mod));
+             }
+             memcpy(q->vmul[l], res, 16);
+-            pp_write_vec(nr, l, in->vm_dest, in->vm_mask, res, 0);
++            pp_write_vec(q, l, in->vm_dest, in->vm_mask, res, 0);
+         }
+     }
+ 
+@@ -1483,10 +1487,10 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+             }
+             res = pp_alu(in->fm_op, pp_scalar(q, in, l, &in->fm_a),
+                          pp_scalar(q, in, l, &in->fm_b), false);
+-            res = mali_round_f16(pp_outmod(res, in->fm_mod));
++            res = pp_round(q, pp_outmod(res, in->fm_mod));
+             q->fmul[l] = res;
+             if (in->fm_out) {
+-                pp_write_scl(nr, l, in->fm_dest, res, 0);
++                pp_write_scl(q, l, in->fm_dest, res, 0);
+             }
+         }
+     }
+@@ -1544,7 +1548,7 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                     break;
+                 }
+             }
+-            pp_write_vec(nr, l, in->va_dest, in->va_mask, res, in->va_mod);
++            pp_write_vec(q, l, in->va_dest, in->va_mask, res, in->va_mod);
+         }
+     }
+ 
+@@ -1589,7 +1593,7 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                 break;
+             }
+             if (in->fa_out) {
+-                pp_write_scl(nr, l, in->fa_dest, res, in->fa_mod);
++                pp_write_scl(q, l, in->fa_dest, res, in->fa_mod);
+             }
+         }
+     }
+@@ -1606,10 +1610,10 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                 for (int i = 0; i < 4; i++) {
+                     v[i] *= s;
+                 }
+-                pp_write_vec(nr, l, in->c_dest, in->c_mask, v, 0);
++                pp_write_vec(q, l, in->c_dest, in->c_mask, v, 0);
+             } else if (!in->c_dest_vec && in->c_src_vec) {
+                 /* atan_pt2: not modelled */
+-                pp_write_scl(nr, l, in->c_dest, 0.0f, in->c_mod);
++                pp_write_scl(q, l, in->c_dest, 0.0f, in->c_mod);
+             } else {
+                 float a = pp_scalar(q, in, l, &in->c_a), res;
+ 
+@@ -1651,9 +1655,9 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                 if (in->c_dest_vec) {
+                     float v[4] = { res, res, res, res };
+ 
+-                    pp_write_vec(nr, l, in->c_dest, in->c_mask, v, 0);
++                    pp_write_vec(q, l, in->c_dest, in->c_mask, v, 0);
+                 } else {
+-                    pp_write_scl(nr, l, in->c_dest, res, in->c_mod);
++                    pp_write_scl(q, l, in->c_dest, res, in->c_mod);
+                 }
+             }
+         }
+@@ -1673,7 +1677,7 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                 } else {
+                     v[0] = v[1] = v[2] = v[3] = st->depth[i] / 16777215.0f;
+                 }
+-                pp_write_vec(nr, l, in->t_fb_dest, 0xf, v, 0);
++                pp_write_vec(q, l, in->t_fb_dest, 0xf, v, 0);
+             } else {
+                 int index = in->t_index, vec;
+ 
+@@ -2726,6 +2730,7 @@ void mali_pp_run(MaliCore *c)
+                                 job->wb[u][6]);
+         }
+     }
++    q->fp16 = !c->p->s->pp_fp32;
+     st->fp16_tb = job->frame[3] & 1;
+     st->flip_sprites = job->frame[21] & (1 << 8);
+     st->flip_fragcoord = job->frame[21] & (1 << 10);
+@@ -2762,11 +2767,9 @@ void mali_pp_run(MaliCore *c)
+         } else if (lo == 0 && hi == 0) {
+             /* nothing */
+         } else {
+-            qemu_log_mask(LOG_GUEST_ERROR,
++            qemu_log_mask(LOG_UNIMP,
+                           "mali400: unknown PP list command %08x %08x\n",
+                           lo, hi);
+-            c->result_irq |= PP_IRQ_INVALID_PLIST;
+-            ok = false;
+         }
+     }
+     if (ok) {
+diff --git a/include/hw/misc/mali400.h b/include/hw/misc/mali400.h
+index 58650a2..b5e86ae 100644
+--- a/include/hw/misc/mali400.h
++++ b/include/hw/misc/mali400.h
+@@ -68,6 +68,7 @@ struct Mali400State {
+     uint32_t gp_version;
+     uint32_t pp_version;
+     uint32_t l2_size_reg;
++    bool pp_fp32;           /* debug: PP registers at single precision */
+     bool powered;
+ 
+     /* Opaque model state, see mali400_internal.h */

@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:39:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Clears and colour conversion as an Adreno
+ 320 does them
+
+Compared with a real Nexus 7 (Adreno 320) by reading pictures back:
+
+ - A GMEM clear writes only the components in RB_COPY_CONTROL bits 8-11
+   (glColorMask); it wrote all four.
+ - Floats convert to unorm rounding half up, not half to even
+   (128.5 -> 129).
+ - Half float targets and R11G11B10F truncate.
+ - RGBA8 targets blend with the 8-bit fields of RB_BLEND_RED..ALPHA,
+   which the driver truncates (0.25 is 63/255).
+ - 8-bit texels are exactly k/255 (the multiplication by 1/255 was one
+   ulp off for some).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 46 +++++++++++++++++++++++++++++++++++-----
+ hw/misc/adreno3xx_tex.c  | 37 ++++++++++++++++++++------------
+ 2 files changed, 65 insertions(+), 18 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index c615e3b..9382e9f 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -110,6 +110,7 @@ typedef struct A3xxJob {
+     uint32_t alpha_func;
+     float alpha_ref;
+     float blend_color[4];
++    float blend_color8[4];          /* the 8-bit fields, for unorm8 */
+     bool z_test, z_write, z_clamp, depth_any;
+     uint32_t zfunc, zfmt, zbase, zpitch;
+     double zmin, zmax;
+@@ -1213,14 +1214,18 @@ static void write_color(A3xxJob *j, A3xxMem *mem, int i, int x, int y,
+                 src[c] = MIN(MAX(src[c], 0.0f), 1.0f);
+             }
+         }
++        /* 8-bit unorm targets blend with the 8-bit constant fields */
++        const float *bc = m->fmt == 8 && !m->srgb ? j->blend_color8 :
++                          j->blend_color;
++
+         for (int c = 0; c < 3; c++) {
+             out[c] = blend_op(rop_, src[c], dst[c],
+-                              blend_factor(rs, c, src, dst, j->blend_color),
+-                              blend_factor(rd, c, src, dst, j->blend_color));
++                              blend_factor(rs, c, src, dst, bc),
++                              blend_factor(rd, c, src, dst, bc));
+         }
+         out[3] = blend_op(aop, src[3], dst[3],
+-                          blend_factor(as, 3, src, dst, j->blend_color),
+-                          blend_factor(ad, 3, src, dst, j->blend_color));
++                          blend_factor(as, 3, src, dst, bc),
++                          blend_factor(ad, 3, src, dst, bc));
+     } else {
+         memcpy(out, src, sizeof(out));
+     }
+@@ -1699,6 +1704,7 @@ static void setup_rb_state(A3xxGpu *g, A3xxJob *j)
+     j->alpha_ref = half_reg(aref >> 16);
+     for (int c = 0; c < 4; c++) {
+         j->blend_color[c] = half_reg(R(g, REG_RB_BLEND_RED + c) >> 16);
++        j->blend_color8[c] = (R(g, REG_RB_BLEND_RED + c) & 0xff) / 255.0f;
+     }
+ 
+     for (int i = 0; i < 4; i++) {
+@@ -1864,6 +1870,7 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+     uint32_t fmt = (info >> 2) & 0x3f, swap = (info >> 8) & 3;
+     uint32_t tile = info & 3;
+     uint32_t cmask = (info >> 14) & 0xf;
++    uint32_t clear_mask = (cc >> 8) & 0xf;
+     uint32_t bin_w = ((R(g, REG_RB_RENDER_CONTROL) >> 4) & 0xff) << 5;
+     int cpp = a3xx_color_cpp(fmt);
+     uint32_t spitch;
+@@ -1916,8 +1923,37 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+             for (int c = 0; c < 4; c++) {
+                 cv[c] = R(g, REG_RB_CLEAR_COLOR_DW0 + c);
+             }
++            /* RB_COPY_CONTROL bits 8-11: the components a clear writes */
++            if (clear_mask == 0) {
++                clear_mask = 0xf;
++            }
+             for (uint32_t k = 0; k < n; k += cpp) {
+-                memcpy(src + k, cv, MIN(cpp, 16));
++                if (clear_mask == 0xf) {
++                    memcpy(src + k, cv, MIN(cpp, 16));
++                } else if (!a3xx_color_cpp(fmt)) {
++                    /* depth/stencil: a component per byte */
++                    for (int c = 0; c < MIN(cpp, 4); c++) {
++                        if (clear_mask & (1 << c)) {
++                            src[k + c] = ((uint8_t *)cv)[c];
++                        }
++                    }
++                } else {
++                    /* glColorMask: keep the disabled components */
++                    float f[4], d[4];
++                    uint32_t iv[4], id[4];
++
++                    a3xx_color_unpack(fmt, 0, (const uint8_t *)cv, f, iv);
++                    a3xx_color_unpack(fmt, 0, src + k, d, id);
++                    for (int c = 0; c < 4; c++) {
++                        if (!(clear_mask & (1 << c))) {
++                            f[c] = d[c];
++                            iv[c] = id[c];
++                        }
++                    }
++                    a3xx_color_pack(fmt, 0, a3xx_color_is_int(fmt) ? NULL : f,
++                                    a3xx_color_is_int(fmt) ? iv : NULL,
++                                    src + k);
++                }
+             }
+             continue;
+         }
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index af0528c..6187a38 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -54,10 +54,11 @@ static uint32_t f32_to_uf(float f, int mbits)
+         return (30u << mbits) | ((1u << mbits) - 1);
+     }
+     if (e <= 0) {
+-        mi = (uint32_t)lrintf(ldexpf(f, 14 + mbits));
++        mi = (uint32_t)ldexpf(f, 14 + mbits);       /* toward zero */
+         return MIN(mi, (1u << mbits));
+     }
+-    mi = (uint32_t)lrintf((m * 2 - 1) * (1 << mbits));
++    /* the RB truncates when it writes small floats */
++    mi = (uint32_t)((m * 2 - 1) * (1 << mbits));
+     if (mi >= (1u << mbits)) {
+         mi = 0;
+         e++;
+@@ -291,7 +292,7 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+             float x = c <= 3 ? rgba[c] : 0;
+ 
+             x = isnan(x) ? 0 : MIN(MAX(x, 0.0f), 1.0f);
+-            dst[i] = c <= 3 ? (uint8_t)lrintf(x * 255.0f) : 0;
++            dst[i] = c <= 3 ? (uint8_t)floorf(x * 255.0f + 0.5f) : 0;
+         }
+         return;
+     }
+@@ -319,7 +320,8 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+         case K_UNORM: {
+             float x = rgba ? rgba[c] : (float)irgba[c];
+             x = isnan(x) ? 0 : MIN(MAX(x, 0.0f), 1.0f);
+-            slot[i] = (uint32_t)lrintf(x * (float)maxu);
++            /* round half up (lrintf's half-to-even differs at ties) */
++            slot[i] = (uint32_t)floorf(x * (float)maxu + 0.5f);
+             if (!rgba) {
+                 slot[i] = MIN(irgba[c], maxu);
+             }
+@@ -351,7 +353,17 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+         }
+         case K_FLOAT: {
+             float x = rgba ? rgba[c] : a3xx_uif(irgba[c]);
+-            slot[i] = bits == 16 ? a3xx_f32_to_f16(x) : a3xx_fui(x);
++            if (bits == 16) {
++                /* toward zero: drop the low mantissa bits first */
++                uint32_t u = a3xx_fui(x);
++
++                if (isfinite(x) && ((u >> 23) & 0xff) >= 127 - 14) {
++                    x = a3xx_uif(u & ~0x1fffu);
++                }
++                slot[i] = a3xx_f32_to_f16(x);
++            } else {
++                slot[i] = a3xx_fui(x);
++            }
+             break;
+         }
+         }
+@@ -1070,21 +1082,20 @@ static void unpack_texel(const TexView *v, const uint8_t *p, float out[4],
+ 
+     /* the common formats directly */
+     if (!v->swap) {
+-        static const float k255 = 1.0f / 255.0f;
+ 
+         switch (v->fmt) {
+         case 0x33:              /* 8_8_8_8_UNORM */
+-            out[0] = p[0] * k255;
+-            out[1] = p[1] * k255;
+-            out[2] = p[2] * k255;
+-            out[3] = p[3] * k255;
++            out[0] = unorm8[p[0]];
++            out[1] = unorm8[p[1]];
++            out[2] = unorm8[p[2]];
++            out[3] = unorm8[p[3]];
+             iout[0] = p[0];
+             iout[1] = p[1];
+             iout[2] = p[2];
+             iout[3] = p[3];
+             return;
+         case 0x2c: case 0x2d: case 0x30:    /* A8, L8, 8_UNORM */
+-            out[0] = p[0] * k255;
++            out[0] = unorm8[p[0]];
+             out[1] = out[2] = 0;
+             out[3] = 1;
+             iout[0] = p[0];
+@@ -1092,8 +1103,8 @@ static void unpack_texel(const TexView *v, const uint8_t *p, float out[4],
+             iout[3] = 1;
+             return;
+         case 0x2f: case 0x31:   /* L8A8, 8_8_UNORM */
+-            out[0] = p[0] * k255;
+-            out[1] = p[1] * k255;
++            out[0] = unorm8[p[0]];
++            out[1] = unorm8[p[1]];
+             out[2] = 0;
+             out[3] = 1;
+             iout[0] = p[0];

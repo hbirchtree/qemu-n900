@@ -1,0 +1,748 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:32:58 +0100
+Subject: [PATCH] hw/display: Add the Qualcomm MDP4 display processor and DSI
+ controller
+
+The MDP4 of MSM8960/APQ8064 fetches up to seven source pipes, blends
+them in stages in a layer mixer and sends the result through a DMA
+channel to a timing engine (DSI, LCDC/LVDS or DTV).  Linux's mdp4 driver
+drives a phone or tablet panel with mixer 0, DMA_P and the DSI timing
+engine.  Model that path: while the DSI timing engine runs, raise the
+primary vsync and DMA_P/overlay 0 done interrupts at 60 Hz, and compose
+mixer 0 onto QEMU's display when it refreshes.  Interleaved RGB pipes
+of 2 to 4 bytes per pixel in any component order are supported, with
+per-pixel alpha and nearest-neighbour scaling; sources are read through
+an IOMMU with the device's bus master ID.  YUV, tiled and solid fill
+sources, cursors, colour conversion and the other interfaces are not.
+
+The DSI block (controller v2, PLL, 28 nm PHY and its regulator) is
+modelled as far as Linux's msm DSI driver needs: version 2, command DMA
+completing at once with CMD_DMA_DONE, a PLL that locks at once and PHY
+calibration that is never busy.  The panel is a plain one: the picture
+comes from the MDP model.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/Kconfig             |   3 +
+ hw/display/meson.build         |   1 +
+ hw/display/qcom_dsi.c          | 155 ++++++++++++
+ hw/display/qcom_mdp4.c         | 423 +++++++++++++++++++++++++++++++++
+ hw/display/trace-events        |   6 +
+ include/hw/display/qcom_dsi.h  |  31 +++
+ include/hw/display/qcom_mdp4.h |  41 ++++
+ 7 files changed, 660 insertions(+)
+ create mode 100644 hw/display/qcom_dsi.c
+ create mode 100644 hw/display/qcom_mdp4.c
+ create mode 100644 include/hw/display/qcom_dsi.h
+ create mode 100644 include/hw/display/qcom_mdp4.h
+
+diff --git a/hw/display/Kconfig b/hw/display/Kconfig
+index f5ae2b3..703c571 100644
+--- a/hw/display/Kconfig
++++ b/hw/display/Kconfig
+@@ -157,3 +157,6 @@ config MAC_PVG_PCI
+ config ACX565AKM
+     bool
+     depends on SSI
++
++config QCOM_MDP4
++    bool
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index f5ffaee..b87b05f 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -145,3 +145,4 @@ system_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3_dss.c', 'omap3_vrfb.c'
+ system_ss.add(when: 'CONFIG_ACX565AKM', if_true: files('acx565akm.c'))
+ 
+ modules += { 'hw-display': hw_display_modules }
++system_ss.add(when: 'CONFIG_QCOM_MDP4', if_true: files('qcom_mdp4.c', 'qcom_dsi.c'))
+diff --git a/hw/display/qcom_dsi.c b/hw/display/qcom_dsi.c
+new file mode 100644
+index 0000000..6a8fc9a
+--- /dev/null
++++ b/hw/display/qcom_dsi.c
+@@ -0,0 +1,155 @@
++/*
++ * Qualcomm MSM8960/APQ8064 MIPI DSI controller, PLL and PHY
++ *
++ * The DSI block of APQ8064 holds the DSI controller (v2), its PLL, the
++ * 28 nm PHY and the PHY's regulator at 0x000, 0x200, 0x300 and 0x500.
++ * The controller sends panel commands by DMA from memory and, in video
++ * mode, streams what the MDP's timing engine produces; the picture
++ * itself is put on QEMU's display by the MDP model, the panel being a
++ * plain one.  Here commands complete at once with the CMD_DMA_DONE
++ * interrupt, the PLL locks at once and PHY calibration is never busy.
++ * Everything else keeps what is written.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/display/qcom_dsi.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define DSI_STATUS0         0x004
++#define DSI_DMA_BASE        0x044
++#define DSI_DMA_LEN         0x048
++#define DSI_TRIG_DMA        0x08c
++#define DSI_INTR_CTRL       0x10c
++#define DSI_CLK_STATUS      0x11c
++#define DSI_VERSION         0x1f0
++#define DSI_PLL_RDY         0x280
++#define DSI_PHY_CAL_STATUS  0x550
++
++#define DSI_VERSION_V2      (2u << 24)
++#define DSI_PLL_RDY_RDY     BIT(0)
++
++/* INTR_CTRL: each event bit has its enable ("mask") bit just above it */
++#define DSI_IRQ_CMD_DMA_DONE    BIT(0)
++#define DSI_IRQ_STATUS_BITS     (BIT(0) | BIT(8) | BIT(16) | BIT(20) | BIT(24))
++
++static void qcom_dsi_update(QcomDsiState *s)
++{
++    uint32_t enabled = (s->regs[DSI_INTR_CTRL / 4] >> 1) & DSI_IRQ_STATUS_BITS;
++
++    qemu_set_irq(s->irq, !!(s->intr & enabled));
++}
++
++static uint64_t qcom_dsi_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomDsiState *s = opaque;
++
++    switch (offset) {
++    case DSI_STATUS0:
++        return 0;   /* nothing is ever busy */
++    case DSI_INTR_CTRL:
++        return (s->regs[offset / 4] & ~DSI_IRQ_STATUS_BITS) | s->intr;
++    case DSI_CLK_STATUS:
++        return 0;
++    case DSI_VERSION:
++        return DSI_VERSION_V2;
++    case DSI_PLL_RDY:
++        return DSI_PLL_RDY_RDY;
++    case DSI_PHY_CAL_STATUS:
++        return 0;
++    default:
++        return s->regs[offset / 4];
++    }
++}
++
++static void qcom_dsi_write(void *opaque, hwaddr offset, uint64_t value,
++                           unsigned size)
++{
++    QcomDsiState *s = opaque;
++
++    switch (offset) {
++    case DSI_INTR_CTRL:
++        s->intr &= ~(value & DSI_IRQ_STATUS_BITS);
++        s->regs[offset / 4] = value & ~DSI_IRQ_STATUS_BITS;
++        break;
++    case DSI_TRIG_DMA:
++        trace_qcom_dsi_command_dma(s->regs[DSI_DMA_BASE / 4],
++                                   s->regs[DSI_DMA_LEN / 4]);
++        s->commands++;
++        s->intr |= DSI_IRQ_CMD_DMA_DONE;
++        break;
++    default:
++        s->regs[offset / 4] = value;
++        break;
++    }
++    qcom_dsi_update(s);
++}
++
++static const MemoryRegionOps qcom_dsi_ops = {
++    .read = qcom_dsi_read,
++    .write = qcom_dsi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_dsi_reset(DeviceState *dev)
++{
++    QcomDsiState *s = QCOM_DSI(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->intr = 0;
++    s->commands = 0;
++    qemu_set_irq(s->irq, 0);
++}
++
++static void qcom_dsi_init(Object *obj)
++{
++    QcomDsiState *s = QCOM_DSI(obj);
++
++    memory_region_init_io(&s->iomem, obj, &qcom_dsi_ops, s, TYPE_QCOM_DSI,
++                          QCOM_DSI_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static const VMStateDescription vmstate_qcom_dsi = {
++    .name = TYPE_QCOM_DSI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, QcomDsiState, QCOM_DSI_SIZE / 4),
++        VMSTATE_UINT32(intr, QcomDsiState),
++        VMSTATE_UINT32(commands, QcomDsiState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void qcom_dsi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, qcom_dsi_reset);
++    dc->vmsd = &vmstate_qcom_dsi;
++}
++
++static const TypeInfo qcom_dsi_info = {
++    .name = TYPE_QCOM_DSI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomDsiState),
++    .instance_init = qcom_dsi_init,
++    .class_init = qcom_dsi_class_init,
++};
++
++static void qcom_dsi_register_types(void)
++{
++    type_register_static(&qcom_dsi_info);
++}
++
++type_init(qcom_dsi_register_types)
+diff --git a/hw/display/qcom_mdp4.c b/hw/display/qcom_mdp4.c
+new file mode 100644
+index 0000000..ebf4692
+--- /dev/null
++++ b/hw/display/qcom_mdp4.c
+@@ -0,0 +1,423 @@
++/*
++ * Qualcomm MDP4 display processor (MSM8960/APQ8064)
++ *
++ * The MDP4 fetches up to seven source pipes (VG1-4 for video, RGB1-3),
++ * blends them in stages in one of three layer mixers (overlays) and sends
++ * the result through a DMA channel to an interface timing engine: DSI,
++ * LCDC/LVDS or DTV (HDMI).  Linux's mdp4 driver uses mixer 0 and DMA_P
++ * for the DSI panel of phones and tablets.
++ *
++ * This model shows mixer 0 on QEMU's display while the DSI timing engine
++ * runs, raising the primary vsync and DMA_P/overlay 0 done interrupts at
++ * 60 Hz.  The display is composed when QEMU refreshes it: interleaved RGB
++ * pipes of 2 to 4 bytes per pixel in any component order, with per-pixel
++ * alpha and nearest-neighbour scaling.  YUV, tiled and solid fill sources,
++ * cursors, colour conversion, dithering and the other interfaces are not
++ * modelled.  Sources are read through an IOMMU (the "dma-memory" link)
++ * with the device's bus master ID.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/display/qcom_mdp4.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "ui/console.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++
++#define MDP4_VERSION            0x00000
++#define MDP4_DISP_STATUS        0x00018
++#define MDP4_INTR_ENABLE        0x00050
++#define MDP4_INTR_STATUS        0x00054
++#define MDP4_INTR_CLEAR         0x00058
++#define MDP4_OVLP0_SIZE         0x10008
++#define MDP4_LAYERMIXER_IN_CFG  0x10100
++#define MDP4_OVLP0_STAGE_OP(i)  (0x10104 + (i) * 0x1c)
++#define MDP4_OVERLAY_FLUSH      0x18000
++#define MDP4_PIPE(p)            (0x20000 + (p) * 0x10000)
++#define MDP4_LVDS_PLL_LOCKED    0xc3080
++#define MDP4_DSI_ENABLE         0xe0000
++
++#define PIPE_SRC_SIZE           0x00
++#define PIPE_SRC_XY             0x04
++#define PIPE_DST_SIZE           0x08
++#define PIPE_DST_XY             0x0c
++#define PIPE_SRCP0_BASE         0x10
++#define PIPE_SRC_STRIDE_A       0x40
++#define PIPE_SRC_FORMAT         0x50
++#define PIPE_SRC_UNPACK         0x54
++#define PIPE_OP_MODE            0x58
++
++#define FMT_G_BPC(f)            ((f) & 3)
++#define FMT_B_BPC(f)            (((f) >> 2) & 3)
++#define FMT_R_BPC(f)            (((f) >> 4) & 3)
++#define FMT_A_BPC(f)            (((f) >> 6) & 3)
++#define FMT_ALPHA_ENABLE        BIT(8)
++#define FMT_CPP(f)              ((((f) >> 9) & 3) + 1)
++#define FMT_SOLID_FILL          BIT(22)
++#define FMT_FRAME_FORMAT(f)     (((f) >> 29) & 3)
++#define OP_MODE_SRC_YCBCR       BIT(9)
++#define STAGE_OP_FG_ALPHA(op)   ((op) & 3)
++#define ALPHA_FG_PIXEL          2
++
++#define IRQ_OVERLAY0_DONE       BIT(0)
++#define IRQ_DMA_P_DONE          BIT(4)
++#define IRQ_PRIMARY_VSYNC       BIT(7)
++
++#define MDP4_NUM_PIPES          7
++#define MDP4_VERSION_4_2        0x04020000
++#define FRAME_NS                (NANOSECONDS_PER_SECOND / 60)
++
++/* component order in SRC_UNPACK */
++enum { COMP_G, COMP_B, COMP_R, COMP_A };
++
++static const uint8_t bpc_bits[4] = { 4, 5, 6, 8 };
++static const uint8_t bpc_alpha_bits[4] = { 1, 4, 6, 8 };
++
++#define REG(s, off)             ((s)->regs[(off) / 4])
++#define WH_W(v)                 ((v) & 0xffff)
++#define WH_H(v)                 ((v) >> 16)
++
++static void mdp4_update_irq(QcomMdp4State *s)
++{
++    qemu_set_irq(s->irq, !!(s->intr_status & REG(s, MDP4_INTR_ENABLE)));
++}
++
++static void mdp4_vsync(void *opaque)
++{
++    QcomMdp4State *s = opaque;
++
++    s->frames++;
++    s->intr_status |= IRQ_PRIMARY_VSYNC | IRQ_DMA_P_DONE | IRQ_OVERLAY0_DONE;
++    mdp4_update_irq(s);
++    if (REG(s, MDP4_DSI_ENABLE) & 1) {
++        timer_mod(s->vsync_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS);
++    } else {
++        s->vsync_running = false;   /* the vsync after disabling was the last */
++    }
++}
++
++static uint8_t expand(uint32_t v, int bits)
++{
++    if (bits >= 8) {
++        return v;
++    }
++    v <<= 8 - bits;
++    return v | (v >> bits);
++}
++
++typedef struct Mdp4Fetch {
++    int cpp;
++    uint8_t elem[4];        /* component of each byte / bit field */
++    uint8_t bits[4];        /* width of each component */
++    bool alpha;
++} Mdp4Fetch;
++
++/* Decode one source pixel into 0xAARRGGBB */
++static uint32_t mdp4_decode(const Mdp4Fetch *f, const uint8_t *p)
++{
++    uint8_t c[4] = { 0, 0, 0, 0xff };
++    int i;
++
++    if (f->cpp == 2) {
++        uint32_t v = lduw_le_p(p);
++        int shift = 0;
++
++        for (i = 0; i < 4 && shift < 16; i++) {
++            int comp = f->elem[i] & 3;
++            int n = f->bits[comp];
++
++            if (comp == COMP_A && !f->alpha) {
++                shift += n;
++                continue;
++            }
++            c[comp] = expand(extract32(v, shift, n), n);
++            shift += n;
++        }
++    } else {
++        for (i = 0; i < f->cpp; i++) {
++            int comp = f->elem[i] & 3;
++
++            if (comp != COMP_A || f->alpha) {
++                c[comp] = p[i];
++            }
++        }
++    }
++    return (uint32_t)c[COMP_A] << 24 | c[COMP_R] << 16 | c[COMP_G] << 8 |
++           c[COMP_B];
++}
++
++static uint32_t blend(uint32_t fg, uint32_t bg)
++{
++    uint32_t a = fg >> 24, out = 0;
++    int shift;
++
++    if (a == 0xff) {
++        return fg;
++    }
++    for (shift = 0; shift < 24; shift += 8) {
++        uint32_t f = (fg >> shift) & 0xff, b = (bg >> shift) & 0xff;
++
++        out |= ((f * a + b * (255 - a)) / 255) << shift;
++    }
++    return out;
++}
++
++static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
++                           uint32_t *dst, int dst_stride, int out_w,
++                           int out_h)
++{
++    hwaddr base = MDP4_PIPE(pipe);
++    uint32_t src_size = REG(s, base + PIPE_SRC_SIZE);
++    uint32_t src_xy = REG(s, base + PIPE_SRC_XY);
++    uint32_t dst_size = REG(s, base + PIPE_DST_SIZE);
++    uint32_t dst_xy = REG(s, base + PIPE_DST_XY);
++    uint32_t fmt = REG(s, base + PIPE_SRC_FORMAT);
++    uint32_t unpack = REG(s, base + PIPE_SRC_UNPACK);
++    uint32_t stride = REG(s, base + PIPE_SRC_STRIDE_A) & 0xffff;
++    uint32_t addr = REG(s, base + PIPE_SRCP0_BASE);
++    uint32_t op = REG(s, MDP4_OVLP0_STAGE_OP(MAX(stage - 2, 0) & 3));
++    int sw = WH_W(src_size), sh = WH_H(src_size);
++    int dw = WH_W(dst_size), dh = WH_H(dst_size);
++    int dx0 = WH_W(dst_xy), dy0 = WH_H(dst_xy);
++    int sx0 = WH_W(src_xy), sy0 = WH_H(src_xy);
++    MemTxAttrs attrs = { .requester_id = s->requester_id };
++    g_autofree uint8_t *line = NULL;
++    bool use_alpha;
++    Mdp4Fetch f;
++    int x, y, i;
++
++    if (!sw || !sh || !dw || !dh || (fmt & FMT_SOLID_FILL) ||
++        FMT_FRAME_FORMAT(fmt) ||
++        (REG(s, base + PIPE_OP_MODE) & OP_MODE_SRC_YCBCR)) {
++        qemu_log_mask(LOG_UNIMP, "qcom-mdp4: pipe %d: unsupported source "
++                      "format 0x%08x\n", pipe, fmt);
++        return;
++    }
++    f.cpp = FMT_CPP(fmt);
++    f.alpha = fmt & FMT_ALPHA_ENABLE;
++    for (i = 0; i < 4; i++) {
++        f.elem[i] = (unpack >> (8 * i)) & 0xff;
++    }
++    f.bits[COMP_G] = bpc_bits[FMT_G_BPC(fmt)];
++    f.bits[COMP_B] = bpc_bits[FMT_B_BPC(fmt)];
++    f.bits[COMP_R] = bpc_bits[FMT_R_BPC(fmt)];
++    f.bits[COMP_A] = bpc_alpha_bits[FMT_A_BPC(fmt)];
++    use_alpha = f.alpha && STAGE_OP_FG_ALPHA(op) == ALPHA_FG_PIXEL;
++
++    line = g_malloc(sw * f.cpp);
++    for (y = 0; y < dh; y++) {
++        int oy = dy0 + y;
++        int sy = sy0 + (int64_t)y * sh / dh;
++        uint32_t *out;
++
++        if (oy >= out_h) {
++            break;
++        }
++        if (address_space_read(&s->dma_as,
++                               addr + (hwaddr)sy * stride + sx0 * f.cpp,
++                               attrs, line, sw * f.cpp) != MEMTX_OK) {
++            continue;
++        }
++        out = dst + oy * dst_stride;
++        for (x = 0; x < dw && dx0 + x < out_w; x++) {
++            int sx = (int64_t)x * sw / dw;
++            uint32_t px = mdp4_decode(&f, line + sx * f.cpp);
++
++            out[dx0 + x] = use_alpha ? blend(px, out[dx0 + x])
++                                     : px | 0xff000000;
++        }
++    }
++}
++
++static bool mdp4_update_display(void *opaque)
++{
++    QcomMdp4State *s = opaque;
++    uint32_t size = REG(s, MDP4_OVLP0_SIZE);
++    uint32_t cfg = REG(s, MDP4_LAYERMIXER_IN_CFG);
++    int w = WH_W(size), h = WH_H(size);
++    DisplaySurface *surface;
++    uint32_t *data;
++    int stride, stage, p, y;
++
++    if (!w || !h) {
++        w = s->width;
++        h = s->height;
++    }
++    surface = qemu_console_surface(s->con);
++    if (!surface || surface_width(surface) != w ||
++        surface_height(surface) != h) {
++        qemu_console_resize(s->con, w, h);
++        surface = qemu_console_surface(s->con);
++    }
++    data = surface_data(surface);
++    stride = surface_stride(surface) / 4;
++
++    for (y = 0; y < h; y++) {
++        memset(data + y * stride, 0, w * 4);
++    }
++    if (REG(s, MDP4_DSI_ENABLE) & 1) {
++        /* mixer 0, from the base stage up */
++        for (stage = 1; stage <= 7; stage++) {
++            for (p = 0; p < MDP4_NUM_PIPES; p++) {
++                uint32_t nib = (cfg >> (4 * p)) & 0xf;
++
++                if ((nib & 7) == stage && !(nib & 8)) {
++                    mdp4_draw_pipe(s, p, stage, data, stride, w, h);
++                }
++            }
++        }
++    }
++    qemu_console_update_full(s->con);
++    return true;
++}
++
++static void mdp4_invalidate_display(void *opaque)
++{
++}
++
++static const GraphicHwOps mdp4_gfx_ops = {
++    .invalidate = mdp4_invalidate_display,
++    .gfx_update = mdp4_update_display,
++};
++
++static uint64_t mdp4_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomMdp4State *s = opaque;
++
++    switch (offset) {
++    case MDP4_VERSION:
++        return MDP4_VERSION_4_2;
++    case MDP4_DISP_STATUS:
++        return 0;
++    case MDP4_INTR_STATUS:
++        return s->intr_status;
++    case MDP4_INTR_CLEAR:
++        return 0;
++    case MDP4_OVERLAY_FLUSH:
++        return 0;   /* flushes complete at once */
++    case MDP4_LVDS_PLL_LOCKED:
++        return 1;
++    default:
++        return REG(s, offset);
++    }
++}
++
++static void mdp4_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned size)
++{
++    QcomMdp4State *s = opaque;
++
++    switch (offset) {
++    case MDP4_VERSION:
++    case MDP4_INTR_STATUS:
++        return;
++    case MDP4_INTR_CLEAR:
++        s->intr_status &= ~value;
++        break;
++    case MDP4_DSI_ENABLE:
++        REG(s, offset) = value;
++        trace_qcom_mdp4_dsi_enable(value & 1);
++        if (!s->vsync_running) {
++            s->vsync_running = true;
++            timer_mod(s->vsync_timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS);
++        }
++        break;
++    default:
++        REG(s, offset) = value;
++        break;
++    }
++    mdp4_update_irq(s);
++}
++
++static const MemoryRegionOps mdp4_ops = {
++    .read = mdp4_read,
++    .write = mdp4_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void mdp4_reset(DeviceState *dev)
++{
++    QcomMdp4State *s = QCOM_MDP4(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->intr_status = 0;
++    s->vsync_running = false;
++    s->frames = 0;
++    timer_del(s->vsync_timer);
++    qemu_set_irq(s->irq, 0);
++}
++
++static void mdp4_realize(DeviceState *dev, Error **errp)
++{
++    QcomMdp4State *s = QCOM_MDP4(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++
++    address_space_init(&s->dma_as, s->dma_mr ? s->dma_mr : get_system_memory(),
++                       "qcom-mdp4-dma");
++    memory_region_init_io(&s->iomem, OBJECT(s), &mdp4_ops, s, TYPE_QCOM_MDP4,
++                          QCOM_MDP4_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mdp4_vsync, s);
++    s->con = qemu_graphic_console_create(dev, 0, &mdp4_gfx_ops, s);
++    qemu_console_resize(s->con, s->width, s->height);
++}
++
++static const VMStateDescription vmstate_mdp4 = {
++    .name = TYPE_QCOM_MDP4,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, QcomMdp4State, QCOM_MDP4_SIZE / 4),
++        VMSTATE_UINT32(intr_status, QcomMdp4State),
++        VMSTATE_BOOL(vsync_running, QcomMdp4State),
++        VMSTATE_UINT32(frames, QcomMdp4State),
++        VMSTATE_TIMER_PTR(vsync_timer, QcomMdp4State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property mdp4_properties[] = {
++    DEFINE_PROP_LINK("dma-memory", QcomMdp4State, dma_mr, TYPE_MEMORY_REGION,
++                     MemoryRegion *),
++    DEFINE_PROP_UINT32("requester-id", QcomMdp4State, requester_id, 0),
++    DEFINE_PROP_UINT32("width", QcomMdp4State, width, 1200),
++    DEFINE_PROP_UINT32("height", QcomMdp4State, height, 1920),
++};
++
++static void mdp4_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = mdp4_realize;
++    device_class_set_legacy_reset(dc, mdp4_reset);
++    dc->vmsd = &vmstate_mdp4;
++    device_class_set_props(dc, mdp4_properties);
++}
++
++static const TypeInfo mdp4_info = {
++    .name = TYPE_QCOM_MDP4,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomMdp4State),
++    .class_init = mdp4_class_init,
++};
++
++static void mdp4_register_types(void)
++{
++    type_register_static(&mdp4_info);
++}
++
++type_init(mdp4_register_types)
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 188e59b..2657217 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -236,3 +236,9 @@ exynos4210_dsim_reg_read(uint64_t offset, uint32_t val) "0x%02" PRIx64 " -> 0x%0
+ exynos4210_dsim_reg_write(uint64_t offset, uint64_t val) "0x%02" PRIx64 " <- 0x%08" PRIx64
+ exynos4210_dsim_packet(uint8_t dt, uint16_t wc, uint8_t cmd) "data type 0x%02x word count %u command 0x%02x"
+ exynos4210_dsim_read(uint8_t cmd, int len) "panel read 0x%02x, %d bytes"
++
++# qcom_dsi.c
++qcom_dsi_command_dma(uint32_t base, uint32_t len) "command DMA from 0x%08x, %u bytes"
++
++# qcom_mdp4.c
++qcom_mdp4_dsi_enable(int on) "DSI timing engine %d"
+diff --git a/include/hw/display/qcom_dsi.h b/include/hw/display/qcom_dsi.h
+new file mode 100644
+index 0000000..d970a28
+--- /dev/null
++++ b/include/hw/display/qcom_dsi.h
+@@ -0,0 +1,31 @@
++/*
++ * Qualcomm MSM8960/APQ8064 MIPI DSI controller, PLL and PHY
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_DISPLAY_QCOM_DSI_H
++#define HW_DISPLAY_QCOM_DSI_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_DSI "qcom-dsi"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomDsiState, QCOM_DSI)
++
++#define QCOM_DSI_SIZE   0x600
++
++struct QcomDsiState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    uint32_t regs[QCOM_DSI_SIZE / 4];
++    uint32_t intr;          /* INTR_CTRL status bits */
++    uint32_t commands;      /* command DMA transfers so far */
++};
++
++#endif /* HW_DISPLAY_QCOM_DSI_H */
+diff --git a/include/hw/display/qcom_mdp4.h b/include/hw/display/qcom_mdp4.h
+new file mode 100644
+index 0000000..79ca34a
+--- /dev/null
++++ b/include/hw/display/qcom_mdp4.h
+@@ -0,0 +1,41 @@
++/*
++ * Qualcomm MDP4 display processor (MSM8960/APQ8064)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_DISPLAY_QCOM_MDP4_H
++#define HW_DISPLAY_QCOM_MDP4_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_MDP4 "qcom-mdp4"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomMdp4State, QCOM_MDP4)
++
++#define QCOM_MDP4_SIZE  0xf0000
++
++struct QcomMdp4State {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    MemoryRegion *dma_mr;       /* what the pipes fetch through */
++    AddressSpace dma_as;
++    qemu_irq irq;
++    QemuConsole *con;
++    QEMUTimer *vsync_timer;
++
++    uint32_t width;             /* panel size before the first mode set */
++    uint32_t height;
++    uint32_t requester_id;      /* bus master ID on dma_mr */
++
++    uint32_t regs[QCOM_MDP4_SIZE / 4];
++    uint32_t intr_status;
++    bool vsync_running;
++    uint32_t frames;
++};
++
++#endif /* HW_DISPLAY_QCOM_MDP4_H */

@@ -1,0 +1,513 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:16:14 +0100
+Subject: [PATCH] hw/misc: Add the Qualcomm MSM IOMMU (SMMU v1)
+
+The multimedia cores of MSM8960/APQ8064 (display, GPU, video, camera)
+reach memory through Qualcomm's first IOMMU: a few context banks with
+ARMv7 translation registers (TTBR0/1, TTBCR, SCTLR) over short-descriptor
+page tables, a master ID (MID) selecting a context bank through the
+M2VCBR registers, and V2P registers translating single addresses for
+the CPU, which Linux's msm_iommu uses at probe time.
+
+Masters read and write through the device's IOMMU memory region with
+their MID in MemTxAttrs.requester_id.  Sections, supersections, large
+and small pages are translated; permissions and attributes are ignored,
+nothing is cached so TLB maintenance does nothing, and a context with
+translation off passes addresses through.  Faults are recorded in FSR
+and FAR and raise the fault interrupt when the context enables it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig                  |   3 +
+ hw/misc/meson.build              |   1 +
+ hw/misc/qcom_msm_iommu.c         | 384 +++++++++++++++++++++++++++++++
+ hw/misc/trace-events             |   3 +
+ include/hw/misc/qcom_msm_iommu.h |  52 +++++
+ 5 files changed, 443 insertions(+)
+ create mode 100644 hw/misc/qcom_msm_iommu.c
+ create mode 100644 include/hw/misc/qcom_msm_iommu.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index f9aa0a6..3f3efa3 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -301,3 +301,6 @@ config QCOM_RPM
+ 
+ config QCOM_PM8XXX
+     bool
++
++config QCOM_MSM_IOMMU
++    bool
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 476cd13..4dca9e7 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -67,6 +67,7 @@ system_ss.add(when: 'CONFIG_QCOM_KPSS', if_true: files('qcom_kpss_acc.c'))
+ system_ss.add(when: 'CONFIG_QCOM_APQ8064_CLK', if_true: files('qcom_apq8064_clk.c'))
+ system_ss.add(when: 'CONFIG_QCOM_RPM', if_true: files('qcom_rpm.c'))
+ system_ss.add(when: 'CONFIG_QCOM_PM8XXX', if_true: files('qcom_pm8xxx.c'))
++system_ss.add(when: 'CONFIG_QCOM_MSM_IOMMU', if_true: files('qcom_msm_iommu.c'))
+ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+diff --git a/hw/misc/qcom_msm_iommu.c b/hw/misc/qcom_msm_iommu.c
+new file mode 100644
+index 0000000..f48835f
+--- /dev/null
++++ b/hw/misc/qcom_msm_iommu.c
+@@ -0,0 +1,384 @@
++/*
++ * Qualcomm MSM IOMMU (SMMU v1) of MSM8960/APQ8064
++ *
++ * The multimedia cores of APQ8064 (display, GPU, video, camera) reach
++ * memory through Qualcomm's first IOMMU design.  Each instance has a few
++ * context banks, each with ARMv7-style translation registers (TTBR0/1,
++ * TTBCR, SCTLR) and short-descriptor page tables; a bus master's ID (MID)
++ * selects its context bank through the M2VCBR registers.  Linux's
++ * msm_iommu driver also translates single addresses through the V2P
++ * registers, at probe time among others.
++ *
++ * Translation: 1 MiB sections, 16 MiB supersections, 64 KiB large and
++ * 4 KiB small pages; permissions and memory attributes are ignored, and
++ * a context with translation disabled passes addresses through.  There
++ * are no TLBs, so the invalidation operations do nothing.  A translation
++ * fault is recorded in the context's FSR/FAR and raises the fault
++ * interrupt if the context asks for it.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/qcom_msm_iommu.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++
++#define IOMMU_SIZE          0x100000
++#define CTX_SHIFT           12
++
++/* Global registers */
++#define M2VCBR_N            0xff000
++#define CBACR_N             0xff800
++#define GLOBAL_CR           0xfff80
++#define M2VCBR_CBNDX(v)     (((v) >> 8) & 0xff)
++
++/* Context bank registers */
++#define CTX_SCTLR           0x000
++#define CTX_TTBR0           0x010
++#define CTX_TTBR1           0x014
++#define CTX_TTBCR           0x018
++#define CTX_PAR             0x01c
++#define CTX_FSR             0x020
++#define CTX_FSRRESTORE      0x024
++#define CTX_FAR             0x028
++#define CTX_V2PPR           0x810
++#define CTX_V2PUW           0x81c
++#define CTX_OPS_START       0x800
++
++#define SCTLR_M             BIT(0)
++#define SCTLR_CFIE          BIT(5)
++#define FSR_TF              BIT(1)  /* translation fault */
++#define FSR_MULTI           BIT(31)
++#define PAR_FAULT           BIT(0)
++
++static uint32_t *ctx_reg(QcomMsmIommuState *s, int ctx, hwaddr reg)
++{
++    return &s->ctx[ctx].regs[reg / 4];
++}
++
++/*
++ * Walk the short-descriptor tables of context @ctx for @va.
++ * Returns true with the physical address and page size mask on success.
++ */
++static bool qcom_iommu_walk(QcomMsmIommuState *s, int ctx, uint32_t va,
++                            hwaddr *pa, hwaddr *mask)
++{
++    uint32_t ttbcr = *ctx_reg(s, ctx, CTX_TTBCR);
++    unsigned n = ttbcr & 7;
++    uint32_t ttbr, desc, l1_index_bits;
++    hwaddr addr;
++
++    if (n && (va >> (32 - n))) {
++        ttbr = *ctx_reg(s, ctx, CTX_TTBR1);
++        n = 0;
++    } else {
++        ttbr = *ctx_reg(s, ctx, CTX_TTBR0);
++    }
++    l1_index_bits = 12 - n;
++    addr = (ttbr & ~((1u << (14 - n)) - 1)) |
++           (((va >> 20) & ((1u << l1_index_bits) - 1)) << 2);
++    desc = address_space_ldl_le(&s->downstream_as, addr,
++                                MEMTXATTRS_UNSPECIFIED, NULL);
++
++    switch (desc & 3) {
++    case 1:     /* page table */
++        addr = (desc & ~0x3ffu) | (((va >> 12) & 0xff) << 2);
++        desc = address_space_ldl_le(&s->downstream_as, addr,
++                                    MEMTXATTRS_UNSPECIFIED, NULL);
++        if (desc & 2) {             /* small page */
++            *mask = 0xfff;
++            *pa = (desc & ~0xfffu) | (va & 0xfff);
++            return true;
++        } else if (desc & 1) {      /* large page */
++            *mask = 0xffff;
++            *pa = (desc & ~0xffffu) | (va & 0xffff);
++            return true;
++        }
++        return false;
++    case 2:
++    case 3:
++        if (desc & BIT(18)) {       /* supersection */
++            *mask = 0xffffff;
++            *pa = (desc & 0xff000000u) | (va & 0xffffff);
++        } else {                    /* section */
++            *mask = 0xfffff;
++            *pa = (desc & 0xfff00000u) | (va & 0xfffff);
++        }
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void qcom_iommu_update_irq(QcomMsmIommuState *s)
++{
++    bool fault = false;
++    int i;
++
++    for (i = 0; i < s->num_ctx; i++) {
++        fault |= (*ctx_reg(s, i, CTX_FSR) != 0) &&
++                 (*ctx_reg(s, i, CTX_SCTLR) & SCTLR_CFIE);
++    }
++    qemu_set_irq(s->irq[0], fault);
++}
++
++static void qcom_iommu_fault(QcomMsmIommuState *s, int ctx, uint32_t va)
++{
++    uint32_t *fsr = ctx_reg(s, ctx, CTX_FSR);
++
++    if (*fsr) {
++        *fsr |= FSR_MULTI;
++    } else {
++        *fsr = FSR_TF;
++        *ctx_reg(s, ctx, CTX_FAR) = va;
++    }
++    qemu_log_mask(LOG_GUEST_ERROR, "%s: translation fault at 0x%08x in "
++                  "context %d\n", object_get_canonical_path_component(
++                  OBJECT(s)), va, ctx);
++    qcom_iommu_update_irq(s);
++}
++
++static IOMMUTLBEntry qcom_iommu_translate(IOMMUMemoryRegion *iommu,
++                                          hwaddr addr, IOMMUAccessFlags flag,
++                                          int iommu_idx)
++{
++    QcomMsmIommuState *s = container_of(iommu, QcomMsmIommuState, iommu);
++    int ctx = M2VCBR_CBNDX(s->m2vcbr[iommu_idx % QCOM_MSM_IOMMU_NUM_MIDS]);
++    IOMMUTLBEntry entry = {
++        .target_as = &s->downstream_as,
++        .iova = addr & ~0xfffULL,
++        .translated_addr = addr & ~0xfffULL,
++        .addr_mask = 0xfff,
++        .perm = IOMMU_RW,
++    };
++    hwaddr pa, mask;
++
++    if (ctx >= s->num_ctx || !(*ctx_reg(s, ctx, CTX_SCTLR) & SCTLR_M)) {
++        return entry;   /* bypass */
++    }
++    if (!qcom_iommu_walk(s, ctx, addr, &pa, &mask)) {
++        qcom_iommu_fault(s, ctx, addr);
++        entry.perm = IOMMU_NONE;
++        return entry;
++    }
++    trace_qcom_msm_iommu_translate(iommu_idx, ctx, addr, pa);
++    entry.iova = addr & ~mask;
++    entry.translated_addr = pa & ~mask;
++    entry.addr_mask = mask;
++    return entry;
++}
++
++static int qcom_iommu_attrs_to_index(IOMMUMemoryRegion *iommu,
++                                     MemTxAttrs attrs)
++{
++    return attrs.requester_id % QCOM_MSM_IOMMU_NUM_MIDS;
++}
++
++static int qcom_iommu_num_indexes(IOMMUMemoryRegion *iommu)
++{
++    return QCOM_MSM_IOMMU_NUM_MIDS;
++}
++
++/* Translate @va for the CPU through V2P*: result in PAR */
++static void qcom_iommu_v2p(QcomMsmIommuState *s, int ctx, uint32_t va)
++{
++    hwaddr pa, mask;
++
++    if (!(*ctx_reg(s, ctx, CTX_SCTLR) & SCTLR_M)) {
++        *ctx_reg(s, ctx, CTX_PAR) = va & ~0xfffu;
++    } else if (qcom_iommu_walk(s, ctx, va, &pa, &mask)) {
++        *ctx_reg(s, ctx, CTX_PAR) = pa & ~0xfffu;
++    } else {
++        *ctx_reg(s, ctx, CTX_PAR) = PAR_FAULT | FSR_TF;
++    }
++}
++
++static uint64_t qcom_iommu_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomMsmIommuState *s = opaque;
++    int ctx = offset >> CTX_SHIFT;
++    hwaddr reg = offset & ((1 << CTX_SHIFT) - 1);
++
++    if (offset >= M2VCBR_N && offset < M2VCBR_N + 4 * QCOM_MSM_IOMMU_NUM_MIDS) {
++        return s->m2vcbr[(offset - M2VCBR_N) / 4];
++    }
++    if (offset >= CBACR_N && offset < CBACR_N + 4 * s->num_ctx) {
++        return s->cbacr[(offset - CBACR_N) / 4];
++    }
++    if (offset == GLOBAL_CR) {
++        return s->cr;
++    }
++    if (ctx < s->num_ctx && reg < CTX_OPS_START) {
++        return *ctx_reg(s, ctx, reg);
++    }
++    return 0;
++}
++
++static void qcom_iommu_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    QcomMsmIommuState *s = opaque;
++    int ctx = offset >> CTX_SHIFT;
++    hwaddr reg = offset & ((1 << CTX_SHIFT) - 1);
++
++    if (offset >= M2VCBR_N && offset < M2VCBR_N + 4 * QCOM_MSM_IOMMU_NUM_MIDS) {
++        s->m2vcbr[(offset - M2VCBR_N) / 4] = value;
++        return;
++    }
++    if (offset >= CBACR_N && offset < CBACR_N + 4 * s->num_ctx) {
++        s->cbacr[(offset - CBACR_N) / 4] = value;
++        return;
++    }
++    if (offset == GLOBAL_CR) {
++        s->cr = value;
++        return;
++    }
++    if (ctx >= s->num_ctx) {
++        return;     /* other global registers, TLB operations */
++    }
++    switch (reg) {
++    case CTX_FSR:
++        *ctx_reg(s, ctx, CTX_FSR) &= ~value;
++        qcom_iommu_update_irq(s);
++        break;
++    case CTX_FSRRESTORE:
++        *ctx_reg(s, ctx, CTX_FSR) = value;
++        qcom_iommu_update_irq(s);
++        break;
++    case CTX_V2PPR ... CTX_V2PUW:
++        qcom_iommu_v2p(s, ctx, value);
++        break;
++    default:
++        if (reg < CTX_OPS_START) {
++            *ctx_reg(s, ctx, reg) = value;
++            if (reg == CTX_SCTLR) {
++                qcom_iommu_update_irq(s);
++            }
++        }
++        /* TLB maintenance: nothing is cached */
++        break;
++    }
++}
++
++static const MemoryRegionOps qcom_iommu_ops = {
++    .read = qcom_iommu_read,
++    .write = qcom_iommu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_iommu_reset(DeviceState *dev)
++{
++    QcomMsmIommuState *s = QCOM_MSM_IOMMU(dev);
++
++    memset(s->m2vcbr, 0, sizeof(s->m2vcbr));
++    memset(s->cbacr, 0, sizeof(s->cbacr));
++    memset(s->ctx, 0, sizeof(s->ctx));
++    s->cr = 0;
++    qemu_set_irq(s->irq[0], 0);
++}
++
++static void qcom_iommu_realize(DeviceState *dev, Error **errp)
++{
++    QcomMsmIommuState *s = QCOM_MSM_IOMMU(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++
++    if (!s->num_ctx || s->num_ctx > QCOM_MSM_IOMMU_MAX_CTX) {
++        error_setg(errp, "num-ctx must be between 1 and %d",
++                   QCOM_MSM_IOMMU_MAX_CTX);
++        return;
++    }
++    if (!s->downstream) {
++        s->downstream = get_system_memory();
++    }
++    address_space_init(&s->downstream_as, s->downstream,
++                       "qcom-msm-iommu-downstream");
++
++    memory_region_init_io(&s->iomem, OBJECT(s), &qcom_iommu_ops, s,
++                          TYPE_QCOM_MSM_IOMMU, IOMMU_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq[0]);
++    sysbus_init_irq(sbd, &s->irq[1]);
++
++    memory_region_init_iommu(&s->iommu, sizeof(s->iommu),
++                             TYPE_QCOM_MSM_IOMMU_MR, OBJECT(s), "iommu",
++                             UINT32_MAX + 1ULL);
++    address_space_init(&s->dma_as, MEMORY_REGION(&s->iommu),
++                       "qcom-msm-iommu-dma");
++}
++
++static const VMStateDescription vmstate_qcom_iommu_ctx = {
++    .name = "qcom-msm-iommu/ctx",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, QcomMsmIommuCtx, QCOM_MSM_IOMMU_CTX_REGS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_qcom_iommu = {
++    .name = TYPE_QCOM_MSM_IOMMU,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(m2vcbr, QcomMsmIommuState,
++                             QCOM_MSM_IOMMU_NUM_MIDS),
++        VMSTATE_UINT32_ARRAY(cbacr, QcomMsmIommuState,
++                             QCOM_MSM_IOMMU_MAX_CTX),
++        VMSTATE_UINT32(cr, QcomMsmIommuState),
++        VMSTATE_STRUCT_ARRAY(ctx, QcomMsmIommuState, QCOM_MSM_IOMMU_MAX_CTX,
++                             1, vmstate_qcom_iommu_ctx, QcomMsmIommuCtx),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property qcom_iommu_properties[] = {
++    DEFINE_PROP_UINT32("num-ctx", QcomMsmIommuState, num_ctx, 2),
++    DEFINE_PROP_LINK("downstream", QcomMsmIommuState, downstream,
++                     TYPE_MEMORY_REGION, MemoryRegion *),
++};
++
++static void qcom_iommu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = qcom_iommu_realize;
++    device_class_set_legacy_reset(dc, qcom_iommu_reset);
++    dc->vmsd = &vmstate_qcom_iommu;
++    device_class_set_props(dc, qcom_iommu_properties);
++}
++
++static void qcom_iommu_mr_class_init(ObjectClass *klass, const void *data)
++{
++    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(klass);
++
++    imrc->translate = qcom_iommu_translate;
++    imrc->attrs_to_index = qcom_iommu_attrs_to_index;
++    imrc->num_indexes = qcom_iommu_num_indexes;
++}
++
++static const TypeInfo qcom_iommu_types[] = {
++    {
++        .name = TYPE_QCOM_MSM_IOMMU,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(QcomMsmIommuState),
++        .class_init = qcom_iommu_class_init,
++    }, {
++        .name = TYPE_QCOM_MSM_IOMMU_MR,
++        .parent = TYPE_IOMMU_MEMORY_REGION,
++        .class_init = qcom_iommu_mr_class_init,
++    },
++};
++
++DEFINE_TYPES(qcom_iommu_types)
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index ba38cf4..843540c 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -506,3 +506,6 @@ ak8975_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+ 
+ # qcom_rpm.c
+ qcom_rpm_request(uint32_t ctx, uint32_t sel0, uint32_t sel1, uint32_t sel2, uint32_t sel3) "ctx 0x%x sel 0x%08x 0x%08x 0x%08x 0x%08x"
++
++# qcom_msm_iommu.c
++qcom_msm_iommu_translate(int mid, int ctx, uint64_t va, uint64_t pa) "mid %d context %d 0x%" PRIx64 " -> 0x%" PRIx64
+diff --git a/include/hw/misc/qcom_msm_iommu.h b/include/hw/misc/qcom_msm_iommu.h
+new file mode 100644
+index 0000000..e7212db
+--- /dev/null
++++ b/include/hw/misc/qcom_msm_iommu.h
+@@ -0,0 +1,52 @@
++/*
++ * Qualcomm MSM IOMMU (SMMU v1) of MSM8960/APQ8064
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_QCOM_MSM_IOMMU_H
++#define HW_MISC_QCOM_MSM_IOMMU_H
++
++#include "hw/core/sysbus.h"
++#include "system/memory.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_MSM_IOMMU "qcom-msm-iommu"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomMsmIommuState, QCOM_MSM_IOMMU)
++
++#define TYPE_QCOM_MSM_IOMMU_MR "qcom-msm-iommu-memory-region"
++
++#define QCOM_MSM_IOMMU_MAX_CTX      4
++#define QCOM_MSM_IOMMU_NUM_MIDS     64
++#define QCOM_MSM_IOMMU_CTX_REGS     (0x1000 / 4)
++
++typedef struct QcomMsmIommuCtx {
++    uint32_t regs[QCOM_MSM_IOMMU_CTX_REGS];
++} QcomMsmIommuCtx;
++
++/*
++ * MMIO 0: registers.  IRQ 0: non-secure fault, 1: secure fault.
++ * Bus masters read and write through the "dma" address space (or the
++ * memory region "iommu"), with their master ID (MID) in
++ * MemTxAttrs.requester_id; the MID picks the context bank.
++ */
++struct QcomMsmIommuState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    IOMMUMemoryRegion iommu;
++    AddressSpace dma_as;
++    MemoryRegion *downstream;
++    AddressSpace downstream_as;
++    qemu_irq irq[2];
++
++    uint32_t num_ctx;
++    uint32_t m2vcbr[QCOM_MSM_IOMMU_NUM_MIDS];
++    uint32_t cbacr[QCOM_MSM_IOMMU_MAX_CTX];
++    uint32_t cr;
++    QcomMsmIommuCtx ctx[QCOM_MSM_IOMMU_MAX_CTX];
++};
++
++#endif /* HW_MISC_QCOM_MSM_IOMMU_H */

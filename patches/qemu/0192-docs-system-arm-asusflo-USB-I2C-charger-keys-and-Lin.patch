@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:05:29 +0100
+Subject: [PATCH] docs/system/arm/asusflo: USB, I2C, charger, keys and Linux
+ 3.4
+
+Document the devices added since: BAM DMA for the eMMC, SMEM, USB1 as
+a host, GSBI1's I2C with the charger and fuel gauge, command mode
+display; the machine properties for the micro-USB port and how to press
+the keys; that the original Linux 3.4 kernel boots too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst | 65 ++++++++++++++++++++++++++++++-------
+ 1 file changed, 54 insertions(+), 11 deletions(-)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 7ab93e8..6294206 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -9,12 +9,14 @@ of RAM.
+ The machine boots an unmodified Linux kernel with the
+ ``qcom-apq8064-asus-nexus7-flo.dtb`` device tree, for instance the
+ postmarketOS kernel for APQ8064 devices (device ``asus-flo``, package
+-``linux-postmarketos-qcom-apq8064``).
++``linux-postmarketos-qcom-apq8064``), and the tablet's original Linux 3.4
++kernel with Android 4.3, which boots with ATAGs (machine number 7801).
+ 
+ As on the tablet, Linux runs in the non-secure world under Qualcomm's
+ TrustZone firmware.  A small stand-in for the secure monitor answers its
+-SCM calls (secondary core boot addresses, availability queries; the rest
+-are "not supported"); no firmware image is needed.  Secondary cores start
++SCM calls (secondary core boot addresses, availability queries, idle
++power collapse, which waits for an interrupt; the rest are "not
++supported"); no firmware image is needed.  Secondary cores start
+ when Linux powers them up through their clock and power controller (ACC),
+ at the address Linux gave the monitor.
+ 
+@@ -31,23 +33,32 @@ Supported devices
+ * Resource power manager (RPM): every request is acknowledged
+ * TLMM pin controller and GPIOs
+ * PM8921 and PM8821 PMICs on SSBI: interrupt controller, GPIOs (volume
+-  keys), power key and RTC; regulators are RPM requests
++  keys), power key, RTC and XOADC; regulators are RPM requests
++* Shared memory (SMEM) laid out as the boot loader leaves it, with the
++  SoC information Linux 3.4 needs, and the hardware mutexes
++* SDCC1 SD controller (Qualcomm's PL180 derivative) with the eMMC, by
++  DMA through its BAM and DML or by programmed I/O
++* BAM-DMA engine
++* USB1, the micro-USB OTG port: a ChipIdea controller whose host side is
++  QEMU's EHCI with an integrated transaction translator, so QEMU USB
++  devices of any speed plug into it
++* GSBI1's QUP as I2C controller, with the SMB345 charger and the bq27541
++  fuel gauge of a full battery
+ * GSBI6 and GSBI7 UART DM serial ports
+-* SDCC1 SD controller (Qualcomm's PL180 derivative) with the eMMC
+ * IOMMUs of the multimedia cores (MSM IOMMU v1)
+ * MDP4 display processor with the DSI controller, PLL and PHY, showing
+-  the 1200x1920 panel on QEMU's display
++  the 1200x1920 panel on QEMU's display, in video mode (mainline) or
++  command mode (Linux 3.4)
+ * Adreno 320 GPU (see :doc:`virt` for the model) behind the GFX3D IOMMU,
+   powered by the MMCC GFX3D footswitch
+ 
+ Missing devices
+ """""""""""""""
+ 
+-* BAM and ADM DMA engines (the SD controller works by programmed I/O)
+-* I2C (QUP) controllers and the devices on them: touchscreen, charger,
+-  fuel gauge, sensors
+-* USB, audio (SLIMbus, WCD9310), Wi-Fi and Bluetooth (Riva), video codec,
+-  camera, HDMI, thermal sensors, shared memory with the RPM and modem
++* ADM DMA engine, the BAMs of other peripherals
++* The other I2C controllers and their devices: touchscreen, sensors
++* USB device mode, audio (SLIMbus, WCD9310), Wi-Fi and Bluetooth (Riva),
++  the DSPS sensor processor, video codec, camera, HDMI, thermal sensors
+ 
+ The rest of the peripheral space reads as zero and ignores writes.
+ 
+@@ -81,3 +92,35 @@ is taken.  When the console is a socket, a client that stays connected
+ without reading lets the socket buffer fill up, and the whole guest stops
+ until the client reads again.  Keep reading the console, or disconnect,
+ when driving it from a script.
++
++The micro-USB port and the keys
++"""""""""""""""""""""""""""""""
++
++Machine properties say what is plugged into the micro-USB port.  They may
++be given with ``-M asusflo,...`` and changed while the guest runs with
++``qom-set /machine <property> on|off``:
++
++``otg-cable``
++  An OTG adapter grounds the ID pin, and USB1 becomes a host for the USB
++  devices on its bus.  For Ethernet:
++
++  .. code-block:: bash
++
++    -M asusflo,otg-cable=on -netdev user,id=n0 -device usb-net,netdev=n0
++
++  Mainline Linux reads the ID pin when it starts; Linux 3.4 only acts on
++  its changes, so plug the adapter with ``qom-set`` once it runs.
++  ``cdc_ether`` names the interface ``eth0`` (as Android 4.3's Ethernet
++  support expects) only for a globally administered MAC address, for
++  example ``usb-net,mac=00:16:3e:00:00:01``.
++
++``charger``
++  A USB charger (dedicated charging port): VBUS, the charger's ACOK and
++  the PHY's charger detection report it, and the battery is held full.
++
++``wireless-charger``
++  The tablet lies on a Qi charging pad.
++
++The power and volume keys take QEMU's keyboard input: ``sendkey power``
++in the monitor presses and releases the power key, for instance to wake
++the screen after Android's screen timeout.

@@ -1,0 +1,460 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:46 +0100
+Subject: [PATCH] hw/i2c: Qualcomm QUP in I2C mode
+
+The GSBI serial engines' QUP in I2C mode, version 1: tags written to
+the output FIFO (START with the address, DATA, STOP, REC for reads) run
+on a QEMU I2C bus, received bytes come back as tagged entries in the
+input FIFO, and the service flags interrupt when a message is done.
+FIFO mode only, which is what mainline's i2c-qup (v1) and Qualcomm's
+3.4 driver use for short transfers.  A NACKed address reports the
+NACK flag; entering the reset state clears flags and errors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/i2c/Kconfig                |   4 +
+ hw/i2c/meson.build            |   1 +
+ hw/i2c/qcom_qup_i2c.c         | 348 ++++++++++++++++++++++++++++++++++
+ hw/i2c/trace-events           |   3 +
+ include/hw/i2c/qcom_qup_i2c.h |  37 ++++
+ 5 files changed, 393 insertions(+)
+ create mode 100644 hw/i2c/qcom_qup_i2c.c
+ create mode 100644 include/hw/i2c/qcom_qup_i2c.h
+
+diff --git a/hw/i2c/Kconfig b/hw/i2c/Kconfig
+index 0766130..40d1257 100644
+--- a/hw/i2c/Kconfig
++++ b/hw/i2c/Kconfig
+@@ -6,6 +6,10 @@ config I2C_DEVICES
+     # to any board's i2c bus
+     bool
+ 
++config QCOM_QUP_I2C
++    bool
++    select I2C
++
+ config SMBUS
+     bool
+     select I2C
+diff --git a/hw/i2c/meson.build b/hw/i2c/meson.build
+index f3e178f..81d8863 100644
+--- a/hw/i2c/meson.build
++++ b/hw/i2c/meson.build
+@@ -20,4 +20,5 @@ i2c_ss.add(when: 'CONFIG_PPC4XX', if_true: files('ppc4xx_i2c.c'))
+ i2c_ss.add(when: 'CONFIG_PCA954X', if_true: files('i2c_mux_pca954x.c'))
+ i2c_ss.add(when: 'CONFIG_PMBUS', if_true: files('pmbus_device.c'))
+ i2c_ss.add(when: 'CONFIG_BCM2835_I2C', if_true: files('bcm2835_i2c.c'))
++i2c_ss.add(when: 'CONFIG_QCOM_QUP_I2C', if_true: files('qcom_qup_i2c.c'))
+ system_ss.add_all(when: 'CONFIG_I2C', if_true: i2c_ss)
+diff --git a/hw/i2c/qcom_qup_i2c.c b/hw/i2c/qcom_qup_i2c.c
+new file mode 100644
+index 0000000..97955b0
+--- /dev/null
++++ b/hw/i2c/qcom_qup_i2c.c
+@@ -0,0 +1,348 @@
++/*
++ * Qualcomm QUP (Qualcomm universal peripheral) in I2C mode, v1
++ *
++ * The serial engines of the GSBIs of Snapdragon S4 SoCs: in I2C mode the
++ * QUP runs "tags" written to its output FIFO, 16-bit entries of a tag and
++ * a byte packed two to a word: START with the address byte, DATA, a STOP
++ * carrying the last byte, and REC asking for a number of bytes, which
++ * arrive in the input FIFO as entries of their own.  Linux's i2c-qup
++ * drivers (mainline's v1 path and Qualcomm's 3.4 one) use it in FIFO
++ * mode with the "service" interrupt flags.
++ *
++ * The bus is instantaneous: tags run when they are written in the RUN
++ * state, or when the QUP enters it, and the service flags are raised
++ * when the out FIFO is empty at the end of a message.  Block mode, DMA
++ * through the BAM and the SPI and UART modes are not modelled.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/i2c/qcom_qup_i2c.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define QUP_CONFIG          0x000
++#define QUP_STATE           0x004
++#define QUP_IO_MODE         0x008
++#define QUP_SW_RESET        0x00c
++#define QUP_OPERATIONAL     0x018
++#define QUP_ERROR_FLAGS     0x01c
++#define QUP_ERROR_FLAGS_EN  0x020
++#define QUP_HW_VERSION      0x030
++#define QUP_MX_OUTPUT_CNT   0x100
++#define QUP_OUT_FIFO_BASE   0x110
++#define QUP_OUT_FIFO_END    0x14c
++#define QUP_MX_WRITE_CNT    0x150
++#define QUP_MX_INPUT_CNT    0x200
++#define QUP_MX_READ_CNT     0x208
++#define QUP_IN_FIFO_BASE    0x218
++#define QUP_IN_FIFO_END     0x254
++#define QUP_I2C_CLK_CTL     0x400
++#define QUP_I2C_STATUS      0x404
++
++#define STATE_RESET         0
++#define STATE_RUN           1
++#define STATE_PAUSE         3
++#define STATE_MASK          3
++#define STATE_VALID         BIT(2)
++#define STATE_I2C_MAST_GEN  BIT(4)
++
++#define CONFIG_MINI_CORE(v) (((v) >> 8) & 0xf)
++#define MINI_CORE_I2C       2
++
++#define OP_OUT_NOT_EMPTY    BIT(4)
++#define OP_IN_NOT_EMPTY     BIT(5)
++#define OP_OUT_SVC          BIT(8)
++#define OP_IN_SVC           BIT(9)
++#define OP_MX_OUTPUT_DONE   BIT(10)
++#define OP_MX_INPUT_DONE    BIT(11)
++#define OP_FLAGS            (0x3f << 8)     /* write 1 to clear */
++
++#define I2C_STATUS_NACK     BIT(3)
++#define I2C_STATUS_ERRORS   0x38000fc
++
++#define TAG_NOP             0
++#define TAG_START           1
++#define TAG_DATA            2
++#define TAG_STOP            3
++#define TAG_REC             4
++#define TAG_IN_DATA         5
++#define TAG_IN_STOP         6
++
++/* 16 byte blocks, FIFOs of 8 blocks (as halves: tags take a byte each) */
++#define IO_MODE_SIZES       (1 | (2 << 2) | (1 << 5) | (2 << 7))
++
++static void qup_update(QcomQupI2cState *s)
++{
++    bool irq = (s->regs[QUP_OPERATIONAL / 4] & (OP_OUT_SVC | OP_IN_SVC)) ||
++               (s->regs[QUP_ERROR_FLAGS / 4] &
++                s->regs[QUP_ERROR_FLAGS_EN / 4]) ||
++               (s->regs[QUP_I2C_STATUS / 4] & I2C_STATUS_ERRORS);
++
++    qemu_set_irq(s->irq, irq);
++}
++
++static void qup_end(QcomQupI2cState *s)
++{
++    if (s->active) {
++        i2c_end_transfer(s->bus);
++        s->active = false;
++    }
++}
++
++static void qup_clear(QcomQupI2cState *s)
++{
++    qup_end(s);
++    fifo32_reset(&s->out);
++    fifo32_reset(&s->in);
++    s->in_count = 0;
++}
++
++static void qup_push_in(QcomQupI2cState *s, uint32_t entry)
++{
++    if (!fifo32_is_full(&s->in)) {
++        fifo32_push(&s->in, entry);
++    }
++}
++
++/* Run the tags in the out FIFO; true when a message ended */
++static bool qup_run(QcomQupI2cState *s)
++{
++    bool ended = false;
++
++    while (!fifo32_is_empty(&s->out)) {
++        uint32_t entry = fifo32_pop(&s->out);
++        uint8_t tag = entry >> 8, byte = entry & 0xff;
++
++        switch (tag) {
++        case TAG_NOP:
++            break;
++        case TAG_START:
++            trace_qcom_qup_i2c_start(byte >> 1, byte & 1);
++            if (i2c_start_transfer(s->bus, byte >> 1, byte & 1)) {
++                /* nobody answered: NACK, and the bus is released */
++                i2c_end_transfer(s->bus);
++                s->active = false;
++                s->regs[QUP_I2C_STATUS / 4] |= I2C_STATUS_NACK;
++                fifo32_reset(&s->out);
++                return true;
++            }
++            s->active = true;
++            break;
++        case TAG_DATA:
++        case TAG_STOP:
++            if (s->active) {
++                i2c_send(s->bus, byte);
++            }
++            if (tag == TAG_STOP) {
++                qup_end(s);
++                ended = true;
++            }
++            break;
++        case TAG_REC: {
++            int n = byte ? byte : 256;
++
++            for (int i = 0; i < n; i++) {
++                uint8_t b = s->active ? i2c_recv(s->bus) : 0xff;
++
++                if (i == n - 1 && s->active) {
++                    i2c_nack(s->bus);
++                }
++                qup_push_in(s, ((i == n - 1 ? TAG_IN_STOP : TAG_IN_DATA)
++                                << 8) | b);
++                s->in_count++;
++            }
++            /* the last byte is NACKed and followed by a STOP */
++            qup_end(s);
++            ended = true;
++            break;
++        }
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR, "qcom-qup-i2c: tag %d\n", tag);
++            break;
++        }
++    }
++    return ended;
++}
++
++static void qup_service(QcomQupI2cState *s)
++{
++    uint32_t *op = &s->regs[QUP_OPERATIONAL / 4];
++    uint32_t want;
++
++    if ((s->regs[QUP_STATE / 4] & STATE_MASK) != STATE_RUN) {
++        return;
++    }
++    if (!qup_run(s) && !(s->regs[QUP_I2C_STATUS / 4] & I2C_STATUS_ERRORS)) {
++        qup_update(s);
++        return;
++    }
++    *op |= OP_OUT_SVC | OP_MX_OUTPUT_DONE;
++    want = s->regs[QUP_MX_READ_CNT / 4] ?: s->regs[QUP_MX_INPUT_CNT / 4];
++    if (s->in_count && s->in_count >= want) {
++        *op |= OP_IN_SVC | OP_MX_INPUT_DONE;
++    }
++    qup_update(s);
++}
++
++static uint64_t qup_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomQupI2cState *s = opaque;
++    uint32_t val;
++
++    switch (offset) {
++    case QUP_STATE:
++        val = s->regs[offset / 4] | STATE_VALID;
++        if (CONFIG_MINI_CORE(s->regs[QUP_CONFIG / 4]) == MINI_CORE_I2C) {
++            val |= STATE_I2C_MAST_GEN;
++        }
++        return val;
++    case QUP_IO_MODE:
++        return (s->regs[offset / 4] & ~0x3ff) | IO_MODE_SIZES;
++    case QUP_OPERATIONAL:
++        val = s->regs[offset / 4];
++        if (!fifo32_is_empty(&s->in)) {
++            val |= OP_IN_NOT_EMPTY;
++        }
++        if (!fifo32_is_empty(&s->out)) {
++            val |= OP_OUT_NOT_EMPTY;
++        }
++        return val;
++    case QUP_HW_VERSION:
++        return 0x10000003;
++    case QUP_IN_FIFO_BASE ... QUP_IN_FIFO_END:
++        val = 0;
++        for (int i = 0; i < 2 && !fifo32_is_empty(&s->in); i++) {
++            val |= fifo32_pop(&s->in) << (16 * i);
++        }
++        return val;
++    default:
++        return s->regs[offset / 4];
++    }
++}
++
++static void qup_write(void *opaque, hwaddr offset, uint64_t value,
++                      unsigned size)
++{
++    QcomQupI2cState *s = opaque;
++
++    switch (offset) {
++    case QUP_STATE:
++        if ((value & STATE_MASK) == STATE_RESET ||
++            (value & STATE_MASK) == 2) {
++            /* the reset state also clears the flags and errors */
++            s->regs[offset / 4] = STATE_RESET;
++            qup_clear(s);
++            s->regs[QUP_OPERATIONAL / 4] = 0;
++            s->regs[QUP_ERROR_FLAGS / 4] = 0;
++            s->regs[QUP_I2C_STATUS / 4] = 0;
++        } else {
++            if ((s->regs[offset / 4] & STATE_MASK) == STATE_RESET) {
++                s->in_count = 0;
++            }
++            s->regs[offset / 4] = value & STATE_MASK;
++            qup_service(s);
++        }
++        break;
++    case QUP_SW_RESET:
++        qup_clear(s);
++        memset(s->regs, 0, sizeof(s->regs));
++        break;
++    case QUP_OPERATIONAL:
++        s->regs[offset / 4] &= ~(value & OP_FLAGS);
++        break;
++    case QUP_ERROR_FLAGS:
++    case QUP_I2C_STATUS:
++        s->regs[offset / 4] &= ~value;
++        break;
++    case QUP_HW_VERSION:
++        break;
++    case QUP_OUT_FIFO_BASE ... QUP_OUT_FIFO_END:
++        for (int i = 0; i < 2; i++) {
++            uint32_t entry = (value >> (16 * i)) & 0xffff;
++
++            if (entry && !fifo32_is_full(&s->out)) {
++                fifo32_push(&s->out, entry);
++            }
++        }
++        qup_service(s);
++        break;
++    default:
++        s->regs[offset / 4] = value;
++        break;
++    }
++    qup_update(s);
++}
++
++static const MemoryRegionOps qup_ops = {
++    .read = qup_read,
++    .write = qup_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qup_reset(DeviceState *dev)
++{
++    QcomQupI2cState *s = QCOM_QUP_I2C(dev);
++
++    qup_clear(s);
++    memset(s->regs, 0, sizeof(s->regs));
++    qup_update(s);
++}
++
++static void qup_init(Object *obj)
++{
++    QcomQupI2cState *s = QCOM_QUP_I2C(obj);
++
++    memory_region_init_io(&s->iomem, obj, &qup_ops, s, TYPE_QCOM_QUP_I2C,
++                          QCOM_QUP_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->bus = i2c_init_bus(DEVICE(obj), "i2c");
++    fifo32_create(&s->out, QCOM_QUP_FIFO_LEN);
++    fifo32_create(&s->in, QCOM_QUP_FIFO_LEN);
++}
++
++static const VMStateDescription vmstate_qup = {
++    .name = TYPE_QCOM_QUP_I2C,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, QcomQupI2cState, QCOM_QUP_SIZE / 4),
++        VMSTATE_FIFO32(out, QcomQupI2cState),
++        VMSTATE_FIFO32(in, QcomQupI2cState),
++        VMSTATE_UINT32(in_count, QcomQupI2cState),
++        VMSTATE_BOOL(active, QcomQupI2cState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void qup_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, qup_reset);
++    dc->vmsd = &vmstate_qup;
++}
++
++static const TypeInfo qup_info = {
++    .name = TYPE_QCOM_QUP_I2C,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomQupI2cState),
++    .instance_init = qup_init,
++    .class_init = qup_class_init,
++};
++
++static void qup_register_types(void)
++{
++    type_register_static(&qup_info);
++}
++
++type_init(qup_register_types)
+diff --git a/hw/i2c/trace-events b/hw/i2c/trace-events
+index 1ad0e95..500257c 100644
+--- a/hw/i2c/trace-events
++++ b/hw/i2c/trace-events
+@@ -1,5 +1,8 @@
+ # See docs/devel/tracing.rst for syntax documentation.
+ 
++# qcom_qup_i2c.c
++qcom_qup_i2c_start(uint32_t addr, int read) "address 0x%02x read %d"
++
+ # bitbang_i2c.c
+ bitbang_i2c_state(const char *old_state, const char *new_state) "state %s -> %s"
+ bitbang_i2c_addr(uint8_t addr) "Address 0x%02x"
+diff --git a/include/hw/i2c/qcom_qup_i2c.h b/include/hw/i2c/qcom_qup_i2c.h
+new file mode 100644
+index 0000000..f82456b
+--- /dev/null
++++ b/include/hw/i2c/qcom_qup_i2c.h
+@@ -0,0 +1,37 @@
++/*
++ * Qualcomm QUP (Qualcomm universal peripheral) in I2C mode, v1
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_I2C_QCOM_QUP_I2C_H
++#define HW_I2C_QCOM_QUP_I2C_H
++
++#include "hw/core/sysbus.h"
++#include "hw/i2c/i2c.h"
++#include "qemu/fifo32.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_QUP_I2C "qcom-qup-i2c"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomQupI2cState, QCOM_QUP_I2C)
++
++#define QCOM_QUP_SIZE       0x1000
++#define QCOM_QUP_FIFO_LEN   256     /* 16-bit tag entries */
++
++struct QcomQupI2cState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    I2CBus *bus;
++    qemu_irq irq;
++
++    uint32_t regs[QCOM_QUP_SIZE / 4];
++    Fifo32 out;                 /* tag entries waiting to be run */
++    Fifo32 in;                  /* tag entries received */
++    uint32_t in_count;          /* bytes received in this run */
++    bool active;                /* a transfer is open on the bus */
++};
++
++#endif /* HW_I2C_QCOM_QUP_I2C_H */

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:27:13 +0100
+Subject: [PATCH] hw/misc/qcom_apq8064_clk: Start with the GPU footswitch on
+
+Boot loaders leave the GFX3D footswitch on, and kernels without a GFX3D
+power domain driver (the postmarketOS 7.2 kernel, for one) never touch
+it: starting it off and clamped keeps the GPU's command processor
+stopped, and drm/msm times out draining its first ring buffer:
+
+  [drm:adreno_idle] *ERROR* 03020002: timeout waiting to drain
+  ringbuffer 0 rptr/wptr = 0/12
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_apq8064_clk.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+index 09e4ae8..c74420e 100644
+--- a/hw/misc/qcom_apq8064_clk.c
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -194,8 +194,11 @@ static const QcomClkReset gcc_resets[] = {
+ static const QcomClkReset mmcc_resets[] = {
+     { 0x031c, PLL_RUNNING }, { 0x0320, 29 }, { 0x0324, 17 }, { 0x0328, 27 },
+     { 0x0338, PLL_RUNNING }, { 0x033c, 36 }, { 0x0340, 1 }, { 0x0344, 9 },
+-    /* GPU footswitch off and clamped */
+-    { 0x0188, GFX3D_GFS_CLAMP },
++    /*
++     * GPU footswitch on: boot loaders leave it so, and Linux kernels
++     * without a GFX3D power domain driver rely on that
++     */
++    { 0x0188, GFX3D_GFS_ENABLE },
+     /* DSI1 clocks from the DSI1 PLL, as a boot loader showing a logo leaves */
+     { 0x0054, 3 },          /* dsi1_src: DSI1 PLL */
+     { 0x00b0, 1 },          /* dsi1_byte_src: DSI1 PLL byte clock */

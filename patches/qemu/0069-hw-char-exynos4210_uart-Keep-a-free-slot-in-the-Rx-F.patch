@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:46:47 +0100
+Subject: [PATCH] hw/char/exynos4210_uart: Keep a free slot in the Rx FIFO
+
+The Rx FIFO is a ring that tells full from empty by its two indices
+being equal, but can_receive offered all of its free space.  A burst
+that filled the last slot left the indices equal, so the FIFO read as
+empty and everything in it was lost: typing a line into an Android
+console shell over a socket kept only its tail.
+
+Report one slot less of free space so the ring never fills completely,
+and give UFSTAT the plain count, which now always fits its field.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/char/exynos4210_uart.c | 12 +++++++-----
+ 1 file changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/hw/char/exynos4210_uart.c b/hw/char/exynos4210_uart.c
+index d9959c2..41c5397 100644
+--- a/hw/char/exynos4210_uart.c
++++ b/hw/char/exynos4210_uart.c
+@@ -201,9 +201,14 @@ static int fifo_elements_number(const Exynos4210UartFIFO *q)
+     return q->sp - q->rp;
+ }
+ 
++/*
++ * The ring tells full from empty by sp != rp, so one slot always stays
++ * free: filling the last one would make a full FIFO read as empty and
++ * lose everything in it.
++ */
+ static int fifo_empty_elements_number(const Exynos4210UartFIFO *q)
+ {
+-    return q->size - fifo_elements_number(q);
++    return q->size - 1 - fifo_elements_number(q);
+ }
+ 
+ static void fifo_reset(Exynos4210UartFIFO *q)
+@@ -495,11 +500,8 @@ static uint64_t exynos4210_uart_read(void *opaque, hwaddr offset,
+                                exynos4210_uart_regname(offset), res);
+         return res;
+     case UFSTAT: /* Read Only */
++        /* at most size - 1 bytes are held, so the count always fits */
+         s->reg[I_(UFSTAT)] = fifo_elements_number(&s->rx) & 0xff;
+-        if (fifo_empty_elements_number(&s->rx) == 0) {
+-            s->reg[I_(UFSTAT)] |= UFSTAT_Rx_FIFO_FULL;
+-            s->reg[I_(UFSTAT)] &= ~0xff;
+-        }
+         trace_exynos_uart_read(s->channel, offset,
+                                exynos4210_uart_regname(offset),
+                                s->reg[I_(UFSTAT)]);

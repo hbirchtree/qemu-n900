@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:13:28 +0100
+Subject: [PATCH] hw/misc/adreno3xx: What Qualcomm's KGSL driver needs from the
+ CP and RBBM
+
+From the KGSL sources of the Nexus 7 2013 kernels (Android 4.3 and 6):
+
+- CP_COND_EXEC takes dword addresses and a mask; CP_TEST_TWO_MEMS (the
+  GPU side of KGSL's lock around IOMMU updates) waits while the CPU
+  holds its turn.
+- Bit 5 of CP_STATE_DEBUG_INDEX (KGSL's "bank change") sends the CP's
+  memory accesses through the IOMMU's privileged context bank: a new
+  "dram-priv" link gives the region for it.
+- The ring read pointer is written back to memory after every packet
+  when CP_RB_CNTL.NO_UPDATE is clear (Android 4.3 KGSL relies on it).
+- RBBM_PERFCTR_LOAD_CMD0/1 read as zero; VBIF_XIN_HALT_CTRL1
+  acknowledges halt requests.
+- The "power" input is the GPU rail: switching it off loses the
+  registers and the CP state, as after KGSL's power collapse.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c          | 91 ++++++++++++++++++++++++++++++------
+ hw/misc/adreno3xx_internal.h |  2 +
+ include/hw/misc/adreno3xx.h  | 14 ++++--
+ 3 files changed, 90 insertions(+), 17 deletions(-)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index 397fdb2..841a938 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -232,6 +232,21 @@ static void a3xx_cp_reg_write(A3xxGpu *g, uint32_t idx, uint32_t val)
+         return;
+     }
+     g->regs[idx] = val;
++    if (idx == REG_CP_STATE_DEBUG_INDEX) {
++        /*
++         * KGSL's "bank change": bit 5 sends the CP's own memory traffic
++         * through the IOMMU's privileged context bank (MID 16-31), where
++         * the IOMMU registers are mapped for pagetable switches.
++         */
++        A3xxMem *m = &g->cp_mem;
++        AddressSpace *as = (val & 0x20) ? &g->s->dram_priv_as
++                                        : &g->s->dram_as;
++
++        if (m->as != as) {
++            a3xx_mem_flush(m);
++            m->as = as;
++        }
++    }
+     if (idx >= REG_CP_SCRATCH_REG0 && idx <= REG_CP_SCRATCH_REG7) {
+         int i = idx - REG_CP_SCRATCH_REG0;
+ 
+@@ -378,6 +393,13 @@ static void a3xx_mmio_write(void *opaque, hwaddr addr, uint64_t value,
+     case REG_RBBM_HW_VERSION:
+     case REG_RBBM_STATUS:
+     case REG_CP_STAT:
++    case REG_RBBM_PERFCTR_LOAD_CMD0:    /* self-clearing commands */
++    case REG_RBBM_PERFCTR_LOAD_CMD1:
++        break;
++    case REG_VBIF_XIN_HALT_CTRL0:
++        /* halt requests are acknowledged at once in CTRL1 */
++        g->regs[idx] = val;
++        g->regs[REG_VBIF_XIN_HALT_CTRL1] = val & 0x3f;
+         break;
+     default:
+         g->regs[idx] = val;
+@@ -442,6 +464,7 @@ static void a3xx_cp_unimpl(A3xxGpu *g, const char *what, uint32_t op)
+ }
+ 
+ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st);
++static void a3xx_write_rptr_shadow(A3xxGpu *g);
+ 
+ static void a3xx_exec_ib(A3xxGpu *g, uint32_t addr, uint32_t dwords,
+                          int level)
+@@ -887,18 +910,37 @@ static void a3xx_exec_type3(A3xxGpu *g, A3xxStream *st, uint32_t op,
+         break;
+     case CP_COND_EXEC:
+         /*
+-         * a3xx (KGSL): two addresses, reference and a dword count; the
+-         * following packets run if (*addr0 & *addr1) is non-zero.
++         * a3xx (KGSL): two dword addresses (address >> 2), a mask and a
++         * dword count; the next 'count' dwords run only if the two
++         * memory words, ANDed together and with the mask, are non-zero.
+          */
+         if (count >= 4) {
+-            uint32_t a = a3xx_rd32(&g->cp_mem, p[0]);
+-            uint32_t b = a3xx_rd32(&g->cp_mem, p[1]);
++            uint32_t a = a3xx_rd32(&g->cp_mem, p[0] << 2);
++            uint32_t b = a3xx_rd32(&g->cp_mem, p[1] << 2);
+ 
+-            if (!(a & b)) {
++            if (!(a & b & p[2])) {
+                 st->pos += p[3];
+             }
+         }
+         break;
++    case CP_TEST_TWO_MEMS:
++        /*
++         * The GPU half of KGSL's Peterson lock around IOMMU updates:
++         * wait while *addr0 == 1 (the CPU wants the lock) and
++         * *addr1 == p[2] (it is the CPU's turn).
++         */
++        if (count >= 3) {
++            for (int i = 0; i < 1000; i++) {
++                if (a3xx_rd32(&g->cp_mem, p[0]) != 1 ||
++                    a3xx_rd32(&g->cp_mem, p[1]) != p[2] ||
++                    !a3xx_cp_running(g)) {
++                    break;
++                }
++                a3xx_mem_flush(&g->cp_mem);
++                g_usleep(1000);
++            }
++        }
++        break;
+     case CP_SET_BIN:
+         if (count >= 3) {
+             g->bin_x1 = p[1] & 0xffff;
+@@ -929,6 +971,16 @@ static void a3xx_exec_type3(A3xxGpu *g, A3xxStream *st, uint32_t op,
+     }
+ }
+ 
++static void a3xx_write_rptr_shadow(A3xxGpu *g)
++{
++    uint32_t cntl = g->regs[REG_CP_RB_CNTL];
++    uint32_t addr = g->regs[REG_CP_RB_RPTR_ADDR] & ~3u;
++
++    if (!(cntl & (1u << 27)) && addr) {     /* !NO_UPDATE */
++        a3xx_wr32(&g->cp_mem, addr, qatomic_read(&g->rptr));
++    }
++}
++
+ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st)
+ {
+     while (st->pos < st->len) {
+@@ -986,19 +1038,11 @@ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st)
+         if (!st->buf) {
+             /* the ring: publish progress after each packet */
+             qatomic_set(&g->rptr, st->pos % a3xx_ring_size(g));
++            a3xx_write_rptr_shadow(g);
+         }
+     }
+ }
+ 
+-static void a3xx_write_rptr_shadow(A3xxGpu *g)
+-{
+-    uint32_t cntl = g->regs[REG_CP_RB_CNTL];
+-    uint32_t addr = g->regs[REG_CP_RB_RPTR_ADDR] & ~3u;
+-
+-    if (!(cntl & (1u << 27)) && addr) {     /* !NO_UPDATE */
+-        a3xx_wr32(&g->cp_mem, addr, qatomic_read(&g->rptr));
+-    }
+-}
+ 
+ static void *a3xx_cp_thread(void *opaque)
+ {
+@@ -1099,11 +1143,22 @@ static void a3xx_cp_reset(A3xxGpu *g)
+ /* ------------------------------------------------------------------ */
+ /* Device                                                              */
+ 
++static void adreno3xx_reset_hold(Object *obj, ResetType type);
++
++/*
++ * The GPU's power rail (the "fs_gfx3d" footswitch): when it goes off the
++ * registers and the command processor's state are lost, as KGSL expects
++ * after it powers the GPU down when idle.
++ */
+ static void a3xx_power(void *opaque, int n, int level)
+ {
+     Adreno3xxState *s = opaque;
++    bool was = s->powered;
+ 
+     s->powered = level;
++    if (s->priv && was && !level) {
++        adreno3xx_reset_hold(OBJECT(s), RESET_TYPE_COLD);
++    }
+     if (s->priv && level) {
+         a3xx_cp_kick(s->priv);
+     }
+@@ -1122,6 +1177,7 @@ static void adreno3xx_reset_hold(Object *obj, ResetType type)
+     memset(g->regs, 0, sizeof(g->regs));
+     g->pending_irq = 0;
+     g->regs[REG_CP_ME_CNTL] = 1u << 28;     /* halted until started */
++    g->cp_mem.as = &s->dram_as;
+     qemu_mutex_unlock(&g->lock);
+     memset(g->stage, 0, sizeof(g->stage));
+     ir3_program_cache_clear(g);
+@@ -1149,6 +1205,10 @@ static void adreno3xx_realize(DeviceState *dev, Error **errp)
+     address_space_init(&s->dram_as,
+                        s->dram_mr ? s->dram_mr : get_system_memory(),
+                        "adreno320-dram");
++    address_space_init(&s->dram_priv_as,
++                       s->dram_priv_mr ? s->dram_priv_mr :
++                       s->dram_mr ? s->dram_mr : get_system_memory(),
++                       "adreno320-dram-priv");
+ 
+     g = g_new0(A3xxGpu, 1);
+     g->s = s;
+@@ -1184,6 +1244,7 @@ static void adreno3xx_unrealize(DeviceState *dev)
+     qemu_cond_destroy(&g->idle_cond);
+     qemu_cond_destroy(&g->cp_cond);
+     qemu_mutex_destroy(&g->lock);
++    address_space_destroy(&s->dram_priv_as);
+     address_space_destroy(&s->dram_as);
+     g_free(g->gmem);
+     g_free(g);
+@@ -1209,6 +1270,8 @@ static const Property adreno3xx_properties[] = {
+     DEFINE_PROP_UINT32("threads", Adreno3xxState, threads, 0),
+     DEFINE_PROP_LINK("dram", Adreno3xxState, dram_mr, TYPE_MEMORY_REGION,
+                      MemoryRegion *),
++    DEFINE_PROP_LINK("dram-priv", Adreno3xxState, dram_priv_mr,
++                     TYPE_MEMORY_REGION, MemoryRegion *),
+ };
+ 
+ static void adreno3xx_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 750cd75..70b45dd 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -74,6 +74,7 @@
+ #define REG_CP_ME_RAM_RADDR             0x01f9
+ #define REG_CP_ME_RAM_DATA              0x01fa
+ #define REG_CP_DEBUG                    0x01fc
++#define REG_CP_STATE_DEBUG_INDEX        0x01ec
+ #define REG_CP_CSQ_RB_STAT              0x01fd
+ #define REG_CP_CSQ_IB1_STAT             0x01fe
+ #define REG_CP_CSQ_IB2_STAT             0x01ff
+@@ -288,6 +289,7 @@ enum {
+     CP_WAIT_IB_PFD_COMPLETE = 0x5d,
+     CP_CONTEXT_UPDATE = 0x5e,
+     CP_SET_PROTECTED_MODE = 0x5f,
++    CP_TEST_TWO_MEMS = 0x71,
+ };
+ 
+ /* vgt_event_type values used here */
+diff --git a/include/hw/misc/adreno3xx.h b/include/hw/misc/adreno3xx.h
+index 4d7a41e..8910241 100644
+--- a/include/hw/misc/adreno3xx.h
++++ b/include/hw/misc/adreno3xx.h
+@@ -18,12 +18,18 @@
+  *  - one IRQ line (sysbus IRQ 0), "kgsl_3d0_irq", level high
+  *  - "dram" link property: the memory region the GPU masters into
+  *    (defaults to system memory).  GPU addresses are looked up in it as
+- *    they are; a board with an IOMMU passes the IOMMU's output region.
++ *    they are; a board with an IOMMU passes the IOMMU's output region for
++ *    the GPU's user context bank (MIDs 0-15 on the APQ8064).
++ *  - "dram-priv" link property: the same for the privileged context bank
++ *    (MIDs 16-31), which the command processor uses while bit 5 of
++ *    CP_STATE_DEBUG_INDEX is set (KGSL's pagetable switch); defaults to
++ *    "dram".
+  *  - "chip-id" property: RBBM/KGSL chip id, default 0x03020002 (A320
+  *    patch 2, as on the Nexus 7 2013)
+  *  - "gmem-size" property: on-chip tile memory in bytes, default 512 KiB
+- *  - GPIO input "power" (default high): when low, the command processor
+- *    does not advance (register writes still land)
++ *  - GPIO input "power" (default high), the GPU rail's footswitch: when
++ *    it goes low the GPU loses its registers and CP state (as after a
++ *    power collapse); while low the command processor does not run
+  */
+ 
+ #ifndef HW_MISC_ADRENO3XX_H
+@@ -44,7 +50,9 @@ struct Adreno3xxState {
+     qemu_irq irq;
+ 
+     MemoryRegion *dram_mr;
++    MemoryRegion *dram_priv_mr;
+     AddressSpace dram_as;
++    AddressSpace dram_priv_as;
+ 
+     uint32_t chip_id;
+     uint32_t gmem_size;

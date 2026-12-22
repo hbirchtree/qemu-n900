@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:46 +0100
+Subject: [PATCH] hw/misc: bq27541 fuel gauge and SMB345 charger
+
+Two I2C devices of the Nexus 7 (2013).  The bq27541 answers the
+standard commands of a full 3950 mAh pack at 25 C, discharging at
+300 mA or held full while a "charging" GPIO input is high.  The SMB345
+is a register file whose status registers report an input and charging
+done while its "input" GPIO input is high.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig     |   8 ++
+ hw/misc/bq27541.c   | 198 ++++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build |   2 +
+ hw/misc/smb345.c    | 149 +++++++++++++++++++++++++++++++++
+ 4 files changed, 357 insertions(+)
+ create mode 100644 hw/misc/bq27541.c
+ create mode 100644 hw/misc/smb345.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 314c89a..10bbd86 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -299,6 +299,14 @@ config QCOM_APQ8064_CLK
+ config QCOM_RPM
+     bool
+ 
++config BQ27541
++    bool
++    depends on I2C
++
++config SMB345
++    bool
++    depends on I2C
++
+ config QCOM_PM8XXX
+     bool
+ 
+diff --git a/hw/misc/bq27541.c b/hw/misc/bq27541.c
+new file mode 100644
+index 0000000..8f4e36c
+--- /dev/null
++++ b/hw/misc/bq27541.c
+@@ -0,0 +1,198 @@
++/*
++ * Texas Instruments bq27541 battery fuel gauge
++ *
++ * The gauge answers standard commands on I2C: a command byte selects a
++ * little-endian 16-bit register, reads go on from there.  This one sits on
++ * a healthy, fully charged 3950 mAh pack at 25 C; with the "charging"
++ * property on, the charger holds it full, otherwise it discharges at a
++ * constant 300 mA (but stays at 100 %: time does not pass for batteries).
++ * The board drives "charging" as a GPIO input.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++
++#define TYPE_BQ27541 "bq27541"
++OBJECT_DECLARE_SIMPLE_TYPE(Bq27541State, BQ27541)
++
++#define BQ_CNTL             0x00
++#define BQ_TEMP             0x06
++#define BQ_VOLT             0x08
++#define BQ_FLAGS            0x0a
++#define BQ_NAC              0x0c
++#define BQ_FAC              0x0e
++#define BQ_RM               0x10
++#define BQ_FCC              0x12
++#define BQ_AI               0x14
++#define BQ_TTE              0x16
++#define BQ_TTF              0x18
++#define BQ_SI               0x1a
++#define BQ_STTE             0x1c
++#define BQ_AE               0x22
++#define BQ_AP               0x24
++#define BQ_TTECP            0x26
++#define BQ_CYCT             0x2a
++#define BQ_SOC              0x2c
++#define BQ_DCAP             0x3c
++
++#define CNTL_STATUS         0x0000
++#define CNTL_DEVICE_TYPE    0x0001
++#define CNTL_FW_VERSION     0x0002
++#define CNTL_HW_VERSION     0x0003
++
++#define FLAGS_DSG           BIT(0)
++#define FLAGS_FC            BIT(9)
++
++#define CAPACITY_MAH        3950
++#define VOLTAGE_MV          4200
++
++struct Bq27541State {
++    I2CSlave parent_obj;
++
++    bool charging;
++    uint8_t cmd;
++    uint8_t len;            /* bytes received in this write */
++    uint16_t subcmd;
++};
++
++static uint16_t bq27541_reg(Bq27541State *s, uint8_t reg)
++{
++    int16_t current = s->charging ? 0 : -300;
++
++    switch (reg) {
++    case BQ_CNTL:
++        switch (s->subcmd) {
++        case CNTL_DEVICE_TYPE:
++            return 0x0541;
++        case CNTL_FW_VERSION:
++            return 0x0200;
++        case CNTL_HW_VERSION:
++            return 0x0060;
++        default:
++            return 0;
++        }
++    case BQ_TEMP:
++        return 2982;                        /* 0.1 K */
++    case BQ_VOLT:
++        return VOLTAGE_MV;
++    case BQ_FLAGS:
++        return FLAGS_FC | (s->charging ? 0 : FLAGS_DSG);
++    case BQ_NAC:
++    case BQ_FAC:
++    case BQ_RM:
++    case BQ_FCC:
++    case BQ_DCAP:
++        return CAPACITY_MAH;
++    case BQ_AI:
++    case BQ_SI:
++        return (uint16_t)current;
++    case BQ_TTE:
++    case BQ_STTE:
++    case BQ_TTECP:
++        return s->charging ? 0xffff : CAPACITY_MAH * 60 / 300;
++    case BQ_TTF:
++        return 0xffff;
++    case BQ_AE:
++        return CAPACITY_MAH * VOLTAGE_MV / 10000;   /* 10 mWh units */
++    case BQ_AP:
++        return (uint16_t)(current * VOLTAGE_MV / 10000);
++    case BQ_CYCT:
++        return 12;
++    case BQ_SOC:
++        return 100;
++    default:
++        return 0;
++    }
++}
++
++static int bq27541_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Bq27541State *s = BQ27541(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->len = 0;
++    }
++    return 0;
++}
++
++static uint8_t bq27541_recv(I2CSlave *i2c)
++{
++    Bq27541State *s = BQ27541(i2c);
++    uint16_t v = bq27541_reg(s, s->cmd & ~1);
++    uint8_t b = (s->cmd & 1) ? v >> 8 : v & 0xff;
++
++    s->cmd++;
++    return b;
++}
++
++static int bq27541_send(I2CSlave *i2c, uint8_t data)
++{
++    Bq27541State *s = BQ27541(i2c);
++
++    if (s->len == 0) {
++        s->cmd = data;
++    } else if (s->cmd + s->len - 1 == BQ_CNTL) {
++        s->subcmd = (s->subcmd & 0xff00) | data;
++    } else if (s->cmd + s->len - 1 == BQ_CNTL + 1) {
++        s->subcmd = (s->subcmd & 0x00ff) | (data << 8);
++    }
++    s->len++;
++    return 0;
++}
++
++static void bq27541_set_charging(void *opaque, int n, int level)
++{
++    BQ27541(opaque)->charging = level;
++}
++
++static void bq27541_init(Object *obj)
++{
++    qdev_init_gpio_in_named(DEVICE(obj), bq27541_set_charging, "charging", 1);
++}
++
++static const VMStateDescription vmstate_bq27541 = {
++    .name = TYPE_BQ27541,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Bq27541State),
++        VMSTATE_BOOL(charging, Bq27541State),
++        VMSTATE_UINT8(cmd, Bq27541State),
++        VMSTATE_UINT8(len, Bq27541State),
++        VMSTATE_UINT16(subcmd, Bq27541State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void bq27541_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    k->event = bq27541_event;
++    k->recv = bq27541_recv;
++    k->send = bq27541_send;
++    dc->vmsd = &vmstate_bq27541;
++}
++
++static const TypeInfo bq27541_info = {
++    .name = TYPE_BQ27541,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Bq27541State),
++    .instance_init = bq27541_init,
++    .class_init = bq27541_class_init,
++};
++
++static void bq27541_register_types(void)
++{
++    type_register_static(&bq27541_info);
++}
++
++type_init(bq27541_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 7e78cc1..aac6412 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -196,3 +196,5 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ 
+ # HPPA devices
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
++system_ss.add(when: 'CONFIG_BQ27541', if_true: files('bq27541.c'))
++system_ss.add(when: 'CONFIG_SMB345', if_true: files('smb345.c'))
+diff --git a/hw/misc/smb345.c b/hw/misc/smb345.c
+new file mode 100644
+index 0000000..0a825a8
+--- /dev/null
++++ b/hw/misc/smb345.c
+@@ -0,0 +1,149 @@
++/*
++ * Summit (Microchip) SMB345 battery charger
++ *
++ * An I2C register file: configuration (0x00-0x0e), commands (0x30-0x33),
++ * and interrupt and status registers (0x35-0x3f) that report the input:
++ * with the "input" GPIO input high, a charger on the USB input charges a full
++ * battery (charging done); otherwise the input is under voltage.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/i2c/i2c.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++
++#define TYPE_SMB345 "smb345"
++OBJECT_DECLARE_SIMPLE_TYPE(Smb345State, SMB345)
++
++#define SMB_IRQSTAT_C       0x37    /* charging done in bit 0 (taper) */
++#define SMB_IRQSTAT_E       0x39    /* USBIN under voltage in bit 0 */
++#define SMB_IRQSTAT_F       0x3a    /* power OK in bit 0 */
++#define SMB_STAT_A          0x3b
++#define SMB_STAT_B          0x3c
++#define SMB_STAT_C          0x3d
++#define SMB_STAT_D          0x3e
++#define SMB_STAT_E          0x3f
++
++#define STAT_C_CHG_ENABLED  BIT(0)
++#define STAT_C_CHG_DONE     BIT(5)
++
++struct Smb345State {
++    I2CSlave parent_obj;
++
++    bool input;
++    uint8_t ptr;
++    bool first;
++    uint8_t regs[256];
++};
++
++static uint8_t smb345_reg(Smb345State *s, uint8_t reg)
++{
++    switch (reg) {
++    case SMB_IRQSTAT_C:
++        return s->input ? 0x01 : 0;
++    case SMB_IRQSTAT_E:
++        return s->input ? 0 : 0x01;
++    case SMB_IRQSTAT_F:
++        return s->input ? 0x01 : 0;
++    case SMB_STAT_C:
++        return s->input ? STAT_C_CHG_ENABLED | STAT_C_CHG_DONE : 0;
++    case SMB_STAT_E:
++        return s->input ? 0x80 : 0;          /* USBIN in use */
++    default:
++        return s->regs[reg];
++    }
++}
++
++static int smb345_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Smb345State *s = SMB345(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->first = true;
++    }
++    return 0;
++}
++
++static uint8_t smb345_recv(I2CSlave *i2c)
++{
++    Smb345State *s = SMB345(i2c);
++
++    return smb345_reg(s, s->ptr++);
++}
++
++static int smb345_send(I2CSlave *i2c, uint8_t data)
++{
++    Smb345State *s = SMB345(i2c);
++
++    if (s->first) {
++        s->ptr = data;
++        s->first = false;
++    } else {
++        s->regs[s->ptr++] = data;
++    }
++    return 0;
++}
++
++static void smb345_reset(DeviceState *dev)
++{
++    Smb345State *s = SMB345(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->ptr = 0;
++}
++
++static void smb345_set_input(void *opaque, int n, int level)
++{
++    SMB345(opaque)->input = level;
++}
++
++static void smb345_init(Object *obj)
++{
++    qdev_init_gpio_in_named(DEVICE(obj), smb345_set_input, "input", 1);
++}
++
++static const VMStateDescription vmstate_smb345 = {
++    .name = TYPE_SMB345,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Smb345State),
++        VMSTATE_BOOL(input, Smb345State),
++        VMSTATE_UINT8(ptr, Smb345State),
++        VMSTATE_BOOL(first, Smb345State),
++        VMSTATE_UINT8_ARRAY(regs, Smb345State, 256),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void smb345_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    k->event = smb345_event;
++    k->recv = smb345_recv;
++    k->send = smb345_send;
++    device_class_set_legacy_reset(dc, smb345_reset);
++    dc->vmsd = &vmstate_smb345;
++}
++
++static const TypeInfo smb345_info = {
++    .name = TYPE_SMB345,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Smb345State),
++    .instance_init = smb345_init,
++    .class_init = smb345_class_init,
++};
++
++static void smb345_register_types(void)
++{
++    type_register_static(&smb345_info);
++}
++
++type_init(smb345_register_types)

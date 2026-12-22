@@ -1,0 +1,800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:29:47 +0100
+Subject: [PATCH] hw/misc: Add the Exynos4412 FIMG2D 2D graphics accelerator
+
+Samsung's Android stack for the Galaxy S III composes with FIMG2D: its
+hardware composer converts and copies every layer into overlay window
+buffers with the 2D engine, its boot animation is converted from RGB565
+the same way, and apps scale bitmaps with it.  Without the engine every
+window stayed black.
+
+Model the bit blit engine as Samsung's fimg2d4x driver programs it:
+memory, foreground and background colour sources and destinations; the
+RGB colour formats with their four component orders, A8 and L8; alpha
+blending with the BLEND_FUNCTION coefficients (one, zero, source and
+destination alpha and colour, global alpha and colour, inverses, per
+pixel alpha combined with the global alpha), darken and lighten;
+premultiply and depremultiply; ROP3 with a colour third operand; solid
+fill; clipping window; mirrored directions; and nearest neighbour
+scaling.  A blit runs to completion when BITBLT_START is written; the
+blit done flag and interrupt follow.  Batch mode, masks, patterns,
+rotation, YCbCr formats and colour keys are not modelled.
+
+The engine sits at 0x10800000 behind its own System MMU at 0x10a40000,
+interrupt SPI 89.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c      |  18 +-
+ hw/misc/exynos4412_g2d.c | 680 +++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build      |   2 +-
+ hw/misc/trace-events     |   5 +
+ 4 files changed, 703 insertions(+), 2 deletions(-)
+ create mode 100644 hw/misc/exynos4412_g2d.c
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 583e35e..abe57a9 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -58,6 +58,8 @@
+ #define EXYNOS4412_FIMD0_ADDR           0x11c00000
+ #define EXYNOS4412_DSIM0_ADDR           0x11c80000
+ #define EXYNOS4412_SYSMMU_FIMD0_ADDR    0x11e20000
++#define EXYNOS4412_G2D_ADDR             0x10800000
++#define EXYNOS4412_SYSMMU_G2D_ADDR      0x10a40000
+ #define EXYNOS4412_SDHCI_ADDR(n)        (0x12510000 + 0x10000 * (n))
+ #define EXYNOS4412_MSHC_ADDR            0x12550000
+ #define EXYNOS4412_EHCI_ADDR            0x12580000
+@@ -89,6 +91,7 @@ static const hwaddr exynos4412_pinctrl_addr[EXYNOS4412_NUM_PINCTRL] = {
+ #define SPI_MDMA            34
+ #define SPI_USB_HOST        70
+ #define SPI_DSIM0           79
++#define SPI_G2D             89
+ #define SPI_GPIO_LEFT       47      /* pinctrl 0 */
+ #define SPI_GPIO_RIGHT      46      /* pinctrl 1 */
+ #define SPI_GPIO_C2C        72      /* pinctrl 3 */
+@@ -414,7 +417,7 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     Exynos4412State *s = EXYNOS4412_SOC(socdev);
+     MemoryRegion *sysmem = get_system_memory();
+     SysBusDevice *sbd;
+-    DeviceState *dev, *uart[4], *pdma0, *pdma1;
++    DeviceState *dev, *dev2, *uart[4], *pdma0, *pdma1;
+     int i, n;
+ 
+     /* CPUs; the secondaries wait for the PMU to power them up */
+@@ -662,6 +665,19 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     }
+     s->fimd = dev;
+ 
++    /* 2D graphics accelerator, behind its System MMU */
++    dev = qdev_new(TYPE_EXYNOS_SYSMMU);
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_SYSMMU_G2D_ADDR);
++    dev2 = qdev_new("exynos4412.g2d");
++    object_property_set_link(OBJECT(dev2), "dma-memory",
++                             OBJECT(&EXYNOS_SYSMMU(dev)->iommu), &error_fatal);
++    sbd = SYS_BUS_DEVICE(dev2);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_G2D_ADDR);
++    sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_G2D));
++
+     /* MIPI DSI master, with the panel's command interface */
+     sysbus_create_simple("exynos4210.dsim", EXYNOS4412_DSIM0_ADDR,
+                          exynos4412_spi(s, SPI_DSIM0));
+diff --git a/hw/misc/exynos4412_g2d.c b/hw/misc/exynos4412_g2d.c
+new file mode 100644
+index 0000000..3948690
+--- /dev/null
++++ b/hw/misc/exynos4412_g2d.c
+@@ -0,0 +1,680 @@
++/*
++ * Samsung Exynos4412 FIMG2D 4.x 2D graphics accelerator
++ *
++ * The bit blit engine as Samsung's own driver and its Android stack use
++ * it: copies with colour format conversion, alpha blending with the
++ * coefficient set of BLEND_FUNCTION, ROP3, solid fill, clipping, mirroring
++ * and nearest neighbour scaling.  Memory goes through the accelerator's
++ * System MMU.  A blit runs to completion when BITBLT_START is written; the
++ * blit done flag and interrupt follow at once.  Batch (DMA) mode, masks,
++ * patterns, rotation, YCbCr formats and colour keying are not modelled.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "system/address-spaces.h"
++#include "system/memory.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_EXYNOS4412_G2D "exynos4412.g2d"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412G2DState, EXYNOS4412_G2D)
++
++#define G2D_REGS_SIZE       0x1000
++#define G2D_NREGS           (0x900 / 4)
++
++#define SOFT_RESET          0x000
++#define   SFR_CLEAR             (1 << 1)
++#define   SOFT_RESET_BIT        (1 << 0)
++#define INTEN               0x004
++#define INTC_PEND           0x00c
++#define FIFO_STAT           0x010
++#define   BLIT_FINISHED         (1 << 0)
++#define DMA_COMMAND         0x084
++#define BITBLT_START        0x100
++#define   START_BITBLT          (1 << 0)
++#define BITBLT_COMMAND      0x104
++#define   CMD_SOLID_FILL        (1 << 28)
++#define   CMD_DST_WR_DEPREMULT  (1 << 27)
++#define   CMD_DST_RD_PREMULT    (1 << 26)
++#define   CMD_SRC_PREMULT       (1 << 24)
++#define   CMD_ALPHA_BLEND       (1 << 20)
++#define   CMD_ENABLE_CW         (1 << 8)
++#define BLEND_FUNCTION      0x108
++#define ROTATE              0x200
++#define SRC_MSK_DIRECT      0x204
++#define DST_PAT_DIRECT      0x208
++#define SRC_SELECT          0x300
++#define SRC_BASE_ADDR       0x304
++#define SRC_STRIDE          0x308
++#define SRC_COLOR_MODE      0x30c
++#define SRC_LEFT_TOP        0x310
++#define SRC_RIGHT_BOTTOM    0x314
++#define SRC_REPEAT_MODE     0x31c
++#define SRC_A8_RGB_EXT      0x324
++#define SRC_SCALE_CTRL      0x328
++#define SRC_XSCALE          0x32c
++#define SRC_YSCALE          0x330
++#define DST_SELECT          0x400
++#define DST_BASE_ADDR       0x404
++#define DST_STRIDE          0x408
++#define DST_COLOR_MODE      0x40c
++#define DST_LEFT_TOP        0x410
++#define DST_RIGHT_BOTTOM    0x414
++#define DST_A8_RGB_EXT      0x41c
++#define CW_LT               0x600
++#define CW_RB               0x604
++#define THIRD_OPERAND       0x610
++#define ROP4                0x614
++#define ALPHA               0x618
++#define FG_COLOR            0x700
++#define BG_COLOR            0x704
++#define SF_COLOR            0x70c
++
++enum {
++    COEFF_ONE, COEFF_ZERO, COEFF_SA, COEFF_SC, COEFF_DA, COEFF_DC,
++    COEFF_GA, COEFF_GC,
++};
++
++struct Exynos4412G2DState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    MemoryRegion *dma_mr;
++    AddressSpace dma_as;
++    qemu_irq irq;
++
++    uint32_t regs[G2D_NREGS];
++};
++
++typedef struct G2DPixel {
++    int a, r, g, b;
++} G2DPixel;
++
++static inline uint32_t g2d_reg(Exynos4412G2DState *s, hwaddr off)
++{
++    return s->regs[off >> 2];
++}
++
++static void g2d_update_irq(Exynos4412G2DState *s)
++{
++    qemu_set_irq(s->irq, (g2d_reg(s, INTEN) & 1) &&
++                         (g2d_reg(s, INTC_PEND) & 1));
++}
++
++static int g2d_bpp(uint32_t mode)
++{
++    switch (mode & 0xf) {
++    case 0: case 1:
++        return 4;
++    case 2: case 3: case 4: case 5: case 6:
++        return 2;
++    case 7:
++        return 3;
++    case 11: case 12:
++        return 1;
++    default:
++        return 0;
++    }
++}
++
++static inline int g2d_expand(uint32_t v, int bits)
++{
++    v &= (1 << bits) - 1;
++    return bits == 8 ? v : (v << (8 - bits)) | (v >> (2 * bits - 8));
++}
++
++/*
++ * The order field names the components from the most significant end:
++ * 0 AXRGB, 1 RGBAX, 2 AXBGR, 3 BGRAX.
++ */
++static G2DPixel g2d_decode(uint32_t mode, uint32_t ext, const uint8_t *p)
++{
++    int fmt = mode & 0xf, order = (mode >> 4) & 3;
++    bool bgr = order >= 2, alpha_low = order & 1;
++    G2DPixel px = { 255, 0, 0, 0 };
++    uint32_t v;
++    int c[3], a = 255;
++
++    switch (fmt) {
++    case 0: case 1:
++        v = ldl_le_p(p);
++        if (alpha_low) {
++            a = v & 0xff;
++            v >>= 8;
++        } else {
++            a = v >> 24;
++        }
++        c[0] = (v >> 16) & 0xff;
++        c[1] = (v >> 8) & 0xff;
++        c[2] = v & 0xff;
++        if (fmt == 0) {
++            a = 255;
++        }
++        break;
++    case 2:
++        v = lduw_le_p(p);
++        c[0] = g2d_expand(v >> 11, 5);
++        c[1] = g2d_expand(v >> 5, 6);
++        c[2] = g2d_expand(v, 5);
++        break;
++    case 3: case 4:
++        v = lduw_le_p(p);
++        if (alpha_low) {
++            a = (v & 1) ? 255 : 0;
++            v >>= 1;
++        } else {
++            a = (v & 0x8000) ? 255 : 0;
++        }
++        c[0] = g2d_expand(v >> 10, 5);
++        c[1] = g2d_expand(v >> 5, 5);
++        c[2] = g2d_expand(v, 5);
++        if (fmt == 3) {
++            a = 255;
++        }
++        break;
++    case 5: case 6:
++        v = lduw_le_p(p);
++        if (alpha_low) {
++            a = g2d_expand(v, 4);
++            v >>= 4;
++        } else {
++            a = g2d_expand(v >> 12, 4);
++        }
++        c[0] = g2d_expand(v >> 8, 4);
++        c[1] = g2d_expand(v >> 4, 4);
++        c[2] = g2d_expand(v, 4);
++        if (fmt == 5) {
++            a = 255;
++        }
++        break;
++    case 7:
++        c[0] = p[2];
++        c[1] = p[1];
++        c[2] = p[0];
++        break;
++    case 11:
++        a = p[0];
++        c[0] = (ext >> 16) & 0xff;
++        c[1] = (ext >> 8) & 0xff;
++        c[2] = ext & 0xff;
++        bgr = false;
++        break;
++    case 12:
++        c[0] = c[1] = c[2] = p[0];
++        break;
++    default:
++        c[0] = c[1] = c[2] = 0;
++        break;
++    }
++    px.a = a;
++    px.r = bgr ? c[2] : c[0];
++    px.g = c[1];
++    px.b = bgr ? c[0] : c[2];
++    return px;
++}
++
++static void g2d_encode(uint32_t mode, G2DPixel px, uint8_t *p)
++{
++    int fmt = mode & 0xf, order = (mode >> 4) & 3;
++    bool bgr = order >= 2, alpha_low = order & 1;
++    int c0 = bgr ? px.b : px.r, c2 = bgr ? px.r : px.b;
++    uint32_t v;
++
++    switch (fmt) {
++    case 0: case 1:
++        v = (c0 << 16) | (px.g << 8) | c2;
++        v = alpha_low ? (v << 8) | px.a : v | ((uint32_t)px.a << 24);
++        stl_le_p(p, v);
++        break;
++    case 2:
++        stw_le_p(p, ((c0 >> 3) << 11) | ((px.g >> 2) << 5) | (c2 >> 3));
++        break;
++    case 3: case 4:
++        v = ((c0 >> 3) << 10) | ((px.g >> 3) << 5) | (c2 >> 3);
++        v = alpha_low ? (v << 1) | (px.a >> 7) : v | ((px.a >> 7) << 15);
++        stw_le_p(p, v);
++        break;
++    case 5: case 6:
++        v = ((c0 >> 4) << 8) | ((px.g >> 4) << 4) | (c2 >> 4);
++        v = alpha_low ? (v << 4) | (px.a >> 4) : v | ((px.a >> 4) << 12);
++        stw_le_p(p, v);
++        break;
++    case 7:
++        p[0] = c2;
++        p[1] = px.g;
++        p[2] = c0;
++        break;
++    case 11:
++        p[0] = px.a;
++        break;
++    case 12:
++        p[0] = (px.r * 77 + px.g * 150 + px.b * 29) >> 8;
++        break;
++    default:
++        break;
++    }
++}
++
++static G2DPixel g2d_color(uint32_t v)
++{
++    G2DPixel px = { v >> 24, (v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff };
++
++    return px;
++}
++
++static inline int g2d_mul(int a, int b)
++{
++    return (a * b + 127) / 255;
++}
++
++static G2DPixel g2d_premult(G2DPixel p)
++{
++    p.r = g2d_mul(p.r, p.a);
++    p.g = g2d_mul(p.g, p.a);
++    p.b = g2d_mul(p.b, p.a);
++    return p;
++}
++
++static int g2d_alpha_op(int x, int op, int ga)
++{
++    switch (op) {
++    case 1:
++        return MIN(x + ga, 255);
++    case 2:
++        return g2d_mul(x, ga);
++    default:
++        return x;
++    }
++}
++
++static int g2d_coeff(int sel, bool inv, int c, int sa, int da,
++                     G2DPixel s, G2DPixel d, int ga, uint32_t gc)
++{
++    const int *sc = c == 0 ? &s.a : c == 1 ? &s.r : c == 2 ? &s.g : &s.b;
++    const int *dc = c == 0 ? &d.a : c == 1 ? &d.r : c == 2 ? &d.g : &d.b;
++    int v;
++
++    switch (sel) {
++    case COEFF_ONE:
++        v = 255;
++        break;
++    case COEFF_ZERO:
++        v = 0;
++        break;
++    case COEFF_SA:
++        v = sa;
++        break;
++    case COEFF_SC:
++        v = *sc;
++        break;
++    case COEFF_DA:
++        v = da;
++        break;
++    case COEFF_DC:
++        v = *dc;
++        break;
++    case COEFF_GA:
++        v = ga;
++        break;
++    case COEFF_GC:
++        v = c == 0 ? ga : (gc >> (8 * (3 - c))) & 0xff;
++        break;
++    default:
++        v = 255;
++        break;
++    }
++    return inv ? 255 - v : v;
++}
++
++static G2DPixel g2d_blend(Exynos4412G2DState *s, G2DPixel src, G2DPixel dst)
++{
++    uint32_t bf = g2d_reg(s, BLEND_FUNCTION);
++    uint32_t alpha = g2d_reg(s, ALPHA);
++    int ga = alpha & 0xff;
++    G2DPixel out;
++    int *o[4] = { &out.a, &out.r, &out.g, &out.b };
++    const int sv[4] = { src.a, src.r, src.g, src.b };
++    const int dv[4] = { dst.a, dst.r, dst.g, dst.b };
++
++    if (bf & (3 << 20)) {
++        /* darken (bit 21) and lighten (bit 20) of premultiplied colours */
++        bool darken = bf & (1 << 21);
++
++        for (int c = 1; c < 4; c++) {
++            int x = sv[c] + g2d_mul(dv[c], 255 - src.a);
++            int y = dv[c] + g2d_mul(sv[c], 255 - dst.a);
++
++            *o[c] = MIN(darken ? MIN(x, y) : MAX(x, y), 255);
++        }
++        out.a = MIN(src.a + g2d_mul(dst.a, 255 - src.a), 255);
++        return out;
++    }
++    for (int c = 0; c < 4; c++) {
++        int fs = g2d_coeff(bf & 0xf, bf & (1 << 16), c,
++                           g2d_alpha_op(src.a, (bf >> 4) & 3, ga),
++                           g2d_alpha_op(dst.a, (bf >> 6) & 3, ga),
++                           src, dst, ga, alpha >> 8);
++        int fd = g2d_coeff((bf >> 8) & 0xf, bf & (1 << 18), c,
++                           g2d_alpha_op(src.a, (bf >> 12) & 3, ga),
++                           g2d_alpha_op(dst.a, (bf >> 14) & 3, ga),
++                           src, dst, ga, alpha >> 8);
++
++        *o[c] = MIN((sv[c] * fs + dv[c] * fd + 127) / 255, 255);
++    }
++    return out;
++}
++
++static G2DPixel g2d_rop(Exynos4412G2DState *s, G2DPixel src, G2DPixel dst)
++{
++    uint32_t rop = g2d_reg(s, ROP4) & 0xff;
++    uint32_t sel = g2d_reg(s, THIRD_OPERAND) & 3;
++    uint32_t p = sel == 2 ? g2d_reg(s, BG_COLOR) : g2d_reg(s, FG_COLOR);
++    uint32_t sw = (src.a << 24) | (src.r << 16) | (src.g << 8) | src.b;
++    uint32_t dw = (dst.a << 24) | (dst.r << 16) | (dst.g << 8) | dst.b;
++    uint32_t r = 0;
++
++    for (int i = 0; i < 8; i++) {
++        if (rop & (1 << i)) {
++            uint32_t m = ((i & 4) ? p : ~p) & ((i & 2) ? sw : ~sw) &
++                         ((i & 1) ? dw : ~dw);
++
++            r |= m;
++        }
++    }
++    return g2d_color(r);
++}
++
++static G2DPixel g2d_fetch(Exynos4412G2DState *s, hwaddr sel_off,
++                          uint32_t mode, uint32_t ext, const uint8_t *row,
++                          int x)
++{
++    switch (g2d_reg(s, sel_off) & 3) {
++    case 1:
++        return g2d_color(g2d_reg(s, FG_COLOR));
++    case 2:
++        return g2d_color(g2d_reg(s, BG_COLOR));
++    default:
++        return g2d_decode(mode, ext, row + x * g2d_bpp(mode));
++    }
++}
++
++static void g2d_blit(Exynos4412G2DState *s)
++{
++    uint32_t cmd = g2d_reg(s, BITBLT_COMMAND);
++    uint32_t smode = g2d_reg(s, SRC_COLOR_MODE);
++    uint32_t dmode = g2d_reg(s, DST_COLOR_MODE);
++    int sbpp = g2d_bpp(smode), dbpp = g2d_bpp(dmode);
++    int sx0 = g2d_reg(s, SRC_LEFT_TOP) & 0x1fff;
++    int sy0 = (g2d_reg(s, SRC_LEFT_TOP) >> 16) & 0x1fff;
++    int sx1 = g2d_reg(s, SRC_RIGHT_BOTTOM) & 0x1fff;
++    int sy1 = (g2d_reg(s, SRC_RIGHT_BOTTOM) >> 16) & 0x1fff;
++    int dx0 = g2d_reg(s, DST_LEFT_TOP) & 0x1fff;
++    int dy0 = (g2d_reg(s, DST_LEFT_TOP) >> 16) & 0x1fff;
++    int dx1 = g2d_reg(s, DST_RIGHT_BOTTOM) & 0x1fff;
++    int dy1 = (g2d_reg(s, DST_RIGHT_BOTTOM) >> 16) & 0x1fff;
++    int cx0 = 0, cy0 = 0, cx1 = 0x2000, cy1 = 0x2000;
++    uint32_t sstride = g2d_reg(s, SRC_STRIDE), dstride = g2d_reg(s, DST_STRIDE);
++    uint32_t sbase = g2d_reg(s, SRC_BASE_ADDR), dbase = g2d_reg(s, DST_BASE_ADDR);
++    bool src_mem = !(g2d_reg(s, SRC_SELECT) & 3) && !(cmd & CMD_SOLID_FILL);
++    bool dst_mem = !(g2d_reg(s, DST_SELECT) & 3);
++    bool sflipx = g2d_reg(s, SRC_MSK_DIRECT) & 1;
++    bool sflipy = g2d_reg(s, SRC_MSK_DIRECT) & 2;
++    bool dflipx = g2d_reg(s, DST_PAT_DIRECT) & 1;
++    bool dflipy = g2d_reg(s, DST_PAT_DIRECT) & 2;
++    int sw = sx1 - sx0, sh = sy1 - sy0, dw = dx1 - dx0, dh = dy1 - dy0;
++    uint64_t xstep, ystep;
++    uint8_t *srow, *drow;
++
++    trace_exynos4412_g2d_blit(cmd, sbase, smode, sw, sh, dbase, dmode, dw, dh);
++    if (dw <= 0 || dh <= 0 || !dbpp || (src_mem && (sw <= 0 || sh <= 0 ||
++                                                     !sbpp))) {
++        qemu_log_mask(LOG_GUEST_ERROR, "exynos4412.g2d: blit with bad "
++                      "rectangles or formats (src mode 0x%x, dst mode 0x%x)\n",
++                      smode, dmode);
++        return;
++    }
++    if (g2d_reg(s, ROTATE) & 1) {
++        qemu_log_mask(LOG_UNIMP, "exynos4412.g2d: rotation\n");
++    }
++    if (cmd & CMD_ENABLE_CW) {
++        cx0 = g2d_reg(s, CW_LT) & 0x1fff;
++        cy0 = (g2d_reg(s, CW_LT) >> 16) & 0x1fff;
++        cx1 = g2d_reg(s, CW_RB) & 0x1fff;
++        cy1 = (g2d_reg(s, CW_RB) >> 16) & 0x1fff;
++    }
++    /* source step per destination pixel, 16.16 */
++    if ((g2d_reg(s, SRC_SCALE_CTRL) & 3) && g2d_reg(s, SRC_XSCALE) &&
++        g2d_reg(s, SRC_YSCALE)) {
++        xstep = g2d_reg(s, SRC_XSCALE);
++        ystep = g2d_reg(s, SRC_YSCALE);
++    } else if (src_mem) {
++        xstep = ((uint64_t)sw << 16) / dw;
++        ystep = ((uint64_t)sh << 16) / dh;
++    } else {
++        xstep = ystep = 1 << 16;
++    }
++
++    srow = g_malloc(src_mem ? (size_t)(sx1 + 1) * sbpp : 1);
++    drow = g_malloc((size_t)dx1 * dbpp);
++    for (int j = 0; j < dh; j++) {
++        int dy = dflipy ? dy1 - 1 - j : dy0 + j;
++        int sy = 0;
++
++        if (dy < cy0 || dy >= cy1) {
++            continue;
++        }
++        if (src_mem) {
++            sy = MIN((int)(((uint64_t)j * ystep) >> 16), sh - 1);
++            sy = sflipy ? sy1 - 1 - sy : sy0 + sy;
++            address_space_read(&s->dma_as, sbase + (hwaddr)sy * sstride,
++                               MEMTXATTRS_UNSPECIFIED, srow,
++                               (size_t)sx1 * sbpp);
++        }
++        address_space_read(&s->dma_as, dbase + (hwaddr)dy * dstride,
++                           MEMTXATTRS_UNSPECIFIED, drow, (size_t)dx1 * dbpp);
++        for (int i = 0; i < dw; i++) {
++            int dx = dflipx ? dx1 - 1 - i : dx0 + i;
++            G2DPixel sp, dp, out;
++
++            if (dx < cx0 || dx >= cx1) {
++                continue;
++            }
++            if (cmd & CMD_SOLID_FILL) {
++                /* the fill colour is in the destination's format */
++                uint8_t raw[4];
++
++                stl_le_p(raw, g2d_reg(s, SF_COLOR));
++                out = g2d_decode(dmode, 0, raw);
++                g2d_encode(dmode, out, drow + dx * dbpp);
++                continue;
++            }
++            if (src_mem) {
++                int sx = MIN((int)(((uint64_t)i * xstep) >> 16), sw - 1);
++
++                sx = sflipx ? sx1 - 1 - sx : sx0 + sx;
++                sp = g2d_decode(smode, g2d_reg(s, SRC_A8_RGB_EXT),
++                                srow + sx * sbpp);
++            } else {
++                sp = g2d_fetch(s, SRC_SELECT, smode, 0, NULL, 0);
++            }
++            dp = dst_mem ? g2d_decode(dmode, g2d_reg(s, DST_A8_RGB_EXT),
++                                      drow + dx * dbpp)
++                         : g2d_fetch(s, DST_SELECT, dmode, 0, NULL, 0);
++            if (cmd & CMD_SRC_PREMULT) {
++                sp = g2d_premult(sp);
++            }
++            if (cmd & CMD_DST_RD_PREMULT) {
++                dp = g2d_premult(dp);
++            }
++            out = (cmd & CMD_ALPHA_BLEND) ? g2d_blend(s, sp, dp)
++                                          : g2d_rop(s, sp, dp);
++            if ((cmd & CMD_DST_WR_DEPREMULT) && out.a) {
++                out.r = MIN(out.r * 255 / out.a, 255);
++                out.g = MIN(out.g * 255 / out.a, 255);
++                out.b = MIN(out.b * 255 / out.a, 255);
++            }
++            g2d_encode(dmode, out, drow + dx * dbpp);
++        }
++        address_space_write(&s->dma_as, dbase + (hwaddr)dy * dstride,
++                            MEMTXATTRS_UNSPECIFIED, drow, (size_t)dx1 * dbpp);
++    }
++    g_free(srow);
++    g_free(drow);
++}
++
++static void g2d_reset_regs(Exynos4412G2DState *s)
++{
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[FIFO_STAT >> 2] = BLIT_FINISHED;
++    s->regs[ALPHA >> 2] = 0xffffffff;
++    s->regs[ROP4 >> 2] = 0xcccc;
++}
++
++static uint64_t g2d_read(void *opaque, hwaddr off, unsigned size)
++{
++    Exynos4412G2DState *s = opaque;
++    uint32_t v = off < G2D_NREGS * 4 ? s->regs[off >> 2] : 0;
++
++    trace_exynos4412_g2d_read(off, v);
++    return v;
++}
++
++static void g2d_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
++{
++    Exynos4412G2DState *s = opaque;
++
++    trace_exynos4412_g2d_write(off, val);
++    if (off >= G2D_NREGS * 4) {
++        qemu_log_mask(LOG_GUEST_ERROR, "exynos4412.g2d: bad write offset "
++                      "0x%" HWADDR_PRIx "\n", off);
++        return;
++    }
++    switch (off) {
++    case SOFT_RESET:
++        if (val & (SOFT_RESET_BIT | SFR_CLEAR)) {
++            uint32_t inten = g2d_reg(s, INTEN);
++
++            g2d_reset_regs(s);
++            if (!(val & SOFT_RESET_BIT)) {
++                s->regs[INTEN >> 2] = inten;
++            }
++            g2d_update_irq(s);
++        }
++        return;
++    case INTC_PEND:
++        s->regs[INTC_PEND >> 2] &= ~val;
++        g2d_update_irq(s);
++        return;
++    case FIFO_STAT:
++        return;
++    case DMA_COMMAND:
++        if (val & 1) {
++            qemu_log_mask(LOG_UNIMP, "exynos4412.g2d: batch blits\n");
++        }
++        return;
++    case BITBLT_START:
++        if (val & START_BITBLT) {
++            g2d_blit(s);
++            s->regs[FIFO_STAT >> 2] |= BLIT_FINISHED;
++            s->regs[INTC_PEND >> 2] |= 1;
++            g2d_update_irq(s);
++        }
++        return;
++    case INTEN:
++        s->regs[INTEN >> 2] = val;
++        g2d_update_irq(s);
++        return;
++    default:
++        s->regs[off >> 2] = val;
++        return;
++    }
++}
++
++static const MemoryRegionOps g2d_ops = {
++    .read = g2d_read,
++    .write = g2d_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void g2d_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4412G2DState *s = EXYNOS4412_G2D(obj);
++
++    g2d_reset_regs(s);
++    qemu_set_irq(s->irq, 0);
++}
++
++static void g2d_realize(DeviceState *dev, Error **errp)
++{
++    Exynos4412G2DState *s = EXYNOS4412_G2D(dev);
++
++    address_space_init(&s->dma_as, s->dma_mr ? s->dma_mr : get_system_memory(),
++                       "exynos4412.g2d-dma");
++}
++
++static void g2d_init(Object *obj)
++{
++    Exynos4412G2DState *s = EXYNOS4412_G2D(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &g2d_ops, s, TYPE_EXYNOS4412_G2D,
++                          G2D_REGS_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++}
++
++static const VMStateDescription vmstate_g2d = {
++    .name = TYPE_EXYNOS4412_G2D,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, Exynos4412G2DState, G2D_NREGS),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static const Property g2d_properties[] = {
++    DEFINE_PROP_LINK("dma-memory", Exynos4412G2DState, dma_mr,
++                     TYPE_MEMORY_REGION, MemoryRegion *),
++};
++
++static void g2d_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = g2d_realize;
++    dc->vmsd = &vmstate_g2d;
++    rc->phases.hold = g2d_reset_hold;
++    device_class_set_props(dc, g2d_properties);
++}
++
++static const TypeInfo g2d_info = {
++    .name = TYPE_EXYNOS4412_G2D,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412G2DState),
++    .instance_init = g2d_init,
++    .class_init = g2d_class_init,
++};
++
++static void g2d_register_types(void)
++{
++    type_register_static(&g2d_info);
++}
++
++type_init(g2d_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 3ddf602..acc5394 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -68,7 +68,7 @@ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+   'exynos4412_pmu.c', 'exynos4412_cmu.c', 'exynos4412_dmc.c',
+-  'exynos4412_adc.c', 'exynos4412_tmu.c'))
++  'exynos4412_adc.c', 'exynos4412_g2d.c', 'exynos4412_tmu.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 5b07157..8fb85dd 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -485,5 +485,10 @@ mali400_pp_tile(int pp, int tx, int ty) "pp%d tile %d,%d"
+ mali400_pp_jump(uint32_t from, uint32_t to) "polygon list jump at 0x%08x to 0x%08x"
+ mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
+ 
++# exynos4412_g2d.c
++exynos4412_g2d_read(uint64_t off, uint32_t val) "offset 0x%03" PRIx64 " -> 0x%08x"
++exynos4412_g2d_write(uint64_t off, uint64_t val) "offset 0x%03" PRIx64 " <- 0x%08" PRIx64
++exynos4412_g2d_blit(uint32_t cmd, uint32_t src, uint32_t smode, int sw, int sh, uint32_t dst, uint32_t dmode, int dw, int dh) "command 0x%08x src 0x%08x mode 0x%x %dx%d dst 0x%08x mode 0x%x %dx%d"
++
+ # exynos4412_adc.c
+ exynos4412_adc_sample(unsigned ch, uint32_t val) "channel %u -> %u"

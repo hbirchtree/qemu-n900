@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:55:38 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Shade quads in batches, faster half floats
+ and RGBA8
+
+The fragment shader ran on one quad (four pixels) at a time.  Batch up
+to 16 quads of a triangle (64 pixels) after early depth/stencil and run
+the shader on them together, then do late tests and colour writes per
+quad; derivatives and texture LOD now use each thread's own quad within
+a batch.  Half to single precision conversion is a table, and RGBA8
+unorm, the usual window and texture format, unpacks and packs without
+the generic format loop.
+
+Android 4.4's home screen, swiping: raster 78 -> 56 ns per pixel, the
+fragment shader 774 -> 578 ns per quad (thread time); with
+-global adreno320.threads=8 raster takes 34 ns per pixel.  kmscube on
+mainline: 8.5 -> 11-12 fps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 171 ++++++++++++++++++++++++---------------
+ hw/misc/adreno3xx_ir3.c  |  28 +++++--
+ hw/misc/adreno3xx_tex.c  |  33 ++++++++
+ 3 files changed, 161 insertions(+), 71 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 3a84029..c615e3b 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -138,12 +138,27 @@ typedef struct A3xxJob {
+     uint64_t pixels;
+ } A3xxJob;
+ 
++/*
++ * Fragment quads wait in a batch until FS_BATCH of them (of one triangle)
++ * run the shader together: the interpreter decodes each instruction once
++ * for all of them.
++ */
++#define FS_BATCH 16
++
++typedef struct A3xxQuad {
++    int qx, qy;
++    uint8_t pass;
++    float zq[4];
++} A3xxQuad;
++
+ typedef struct A3xxWorker {
+     struct A3xxDraw *d;
+     int index;
+     QemuThread thread;
+     A3xxMem mem;
+-    Ir3Thread th[4];
++    Ir3Thread th[4 * FS_BATCH];
++    A3xxQuad quad[FS_BATCH];
++    int nquads;
+     Ir3Thread vs_th[VS_BATCH];
+     uint64_t samples;
+     uint64_t ns_fs, ns_rb, quads;
+@@ -1243,14 +1258,11 @@ typedef struct A3xxEdge {
+     int64_t a, b, c;        /* a*x + b*y + c, 8 fractional bits */
+ } A3xxEdge;
+ 
+-static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+-                       const A3xxPrim *pr, int qx, int qy, uint8_t cov,
+-                       const float *l1, const float *l2)
++/* Run the fragment shader on the batched quads and write their pixels */
++static void shade_batch(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
++                        const A3xxPrim *pr)
+ {
+     A3xxGpu *g = j->g;
+-    const A3xxVert *v0 = pr->v[0], *v1 = pr->v[1], *v2 = pr->v[2];
+-    Ir3Thread *th = w->th;
+-    float zq[4];
+     Ir3Env env = {
+         .g = g,
+         .mem = &w->mem,
+@@ -1265,6 +1277,87 @@ static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+         .pvt_stride = 0,
+         .texcache = w->texcache,
+     };
++
++    if (!w->nquads) {
++        return;
++    }
++    if (j->fs) {
++        if (g->debug & A3XX_DBG_TIME) {
++            int64_t t0 = get_clock_realtime();
++            ir3_run(&env, j->fs, w->th, 4 * w->nquads);
++            w->ns_fs += get_clock_realtime() - t0;
++            w->quads += w->nquads;
++        } else {
++            ir3_run(&env, j->fs, w->th, 4 * w->nquads);
++        }
++    }
++    for (int b = 0; b < w->nquads; b++) {
++        Ir3Thread *th = &w->th[4 * b];
++        int qx = w->quad[b].qx, qy = w->quad[b].qy;
++        uint8_t pass = w->quad[b].pass;
++        const float *zq = w->quad[b].zq;
++
++        for (int k = 0; k < 4; k++) {
++            int x = qx + (k & 1), y = qy + (k >> 1);
++            float col[4][4];
++            uint32_t icol[4][4];
++            double z = zq[k];
++
++            if (!(pass & (1 << k)) || th[k].killed) {
++                continue;
++            }
++            for (int i = 0; i < j->nmrt; i++) {
++                const A3xxMrt *m = &j->mrt[i];
++
++                for (int c = 0; c < 4; c++) {
++                    int r = (m->regid + c) & 255;
++
++                    if (m->half) {
++                        icol[i][c] = th[k].h[r];
++                        col[i][c] = a3xx_f16_to_f32(th[k].h[r]);
++                        if (m->is_int) {
++                            icol[i][c] = (m->fmt & 0x3) == 0x3 ? th[k].h[r] :
++                                         (uint32_t)(int16_t)th[k].h[r];
++                        }
++                    } else {
++                        icol[i][c] = th[k].r[r];
++                        col[i][c] = a3xx_uif(th[k].r[r]);
++                    }
++                }
++            }
++            if (j->alpha_test && j->nmrt > 0 &&
++                !cmp_func(j->alpha_func, col[0][3], j->alpha_ref)) {
++                continue;
++            }
++            if (j->frag_z) {
++                z = a3xx_uif(th[k].r[j->z_regid & 255]);
++            }
++            if (!depth_stencil(j, x, y, z, t->front, true)) {
++                continue;
++            }
++            w->samples++;
++            if (j->color_disable) {
++                continue;
++            }
++            for (int i = 0; i < j->nmrt; i++) {
++                if (j->mrt[i].enabled) {
++                    write_color(j, &w->mem, i, x, y, col[i], icol[i]);
++                }
++            }
++        }
++    }
++    w->nquads = 0;
++}
++
++/* Set a quad's shader inputs up and queue it, unless early Z drops it */
++static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
++                       const A3xxPrim *pr, int qx, int qy, uint8_t cov,
++                       const float *l1, const float *l2)
++{
++    const A3xxVert *v0 = pr->v[0], *v1 = pr->v[1], *v2 = pr->v[2];
++    A3xxQuad *q = &w->quad[w->nquads];
++    Ir3Thread *th = &w->th[4 * w->nquads];
++    float *zq = q->zq;
+     uint8_t pass = cov;
+ 
+     for (int k = 0; k < 4; k++) {
+@@ -1354,64 +1447,11 @@ static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+         }
+     }
+ 
+-    if (j->fs) {
+-        if (g->debug & A3XX_DBG_TIME) {
+-            int64_t t0 = get_clock_realtime();
+-            ir3_run(&env, j->fs, th, 4);
+-            w->ns_fs += get_clock_realtime() - t0;
+-            w->quads++;
+-        } else {
+-            ir3_run(&env, j->fs, th, 4);
+-        }
+-    }
+-
+-    for (int k = 0; k < 4; k++) {
+-        int x = qx + (k & 1), y = qy + (k >> 1);
+-        float col[4][4];
+-        uint32_t icol[4][4];
+-        double z = zq[k];
+-
+-        if (!(pass & (1 << k)) || th[k].killed) {
+-            continue;
+-        }
+-        for (int i = 0; i < j->nmrt; i++) {
+-            const A3xxMrt *m = &j->mrt[i];
+-
+-            for (int c = 0; c < 4; c++) {
+-                int r = (m->regid + c) & 255;
+-
+-                if (m->half) {
+-                    icol[i][c] = th[k].h[r];
+-                    col[i][c] = a3xx_f16_to_f32(th[k].h[r]);
+-                    if (m->is_int) {
+-                        icol[i][c] = (m->fmt & 0x3) == 0x3 ? th[k].h[r] :
+-                                     (uint32_t)(int16_t)th[k].h[r];
+-                    }
+-                } else {
+-                    icol[i][c] = th[k].r[r];
+-                    col[i][c] = a3xx_uif(th[k].r[r]);
+-                }
+-            }
+-        }
+-        if (j->alpha_test && j->nmrt > 0 &&
+-            !cmp_func(j->alpha_func, col[0][3], j->alpha_ref)) {
+-            continue;
+-        }
+-        if (j->frag_z) {
+-            z = a3xx_uif(th[k].r[j->z_regid & 255]);
+-        }
+-        if (!depth_stencil(j, x, y, z, t->front, true)) {
+-            continue;
+-        }
+-        w->samples++;
+-        if (j->color_disable) {
+-            continue;
+-        }
+-        for (int i = 0; i < j->nmrt; i++) {
+-            if (j->mrt[i].enabled) {
+-                write_color(j, &w->mem, i, x, y, col[i], icol[i]);
+-            }
+-        }
++    q->qx = qx;
++    q->qy = qy;
++    q->pass = pass;
++    if (++w->nquads == FS_BATCH) {
++        shade_batch(j, w, t, pr);
+     }
+ }
+ 
+@@ -1499,6 +1539,7 @@ static void raster_tri(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+             }
+         }
+     }
++    shade_batch(j, w, t, &pr);
+ }
+ 
+ static void run_tile(A3xxJob *j, A3xxWorker *w, int tile)
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index fdb3456..18c1d7f 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -79,7 +79,9 @@ uint16_t a3xx_f32_to_f16(float f)
+     }
+ }
+ 
+-float a3xx_f16_to_f32(uint16_t h)
++static float f16_table[65536];
++
++static float f16_to_f32_slow(uint16_t h)
+ {
+     uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+     uint32_t exp = (h >> 10) & 0x1f;
+@@ -102,6 +104,19 @@ float a3xx_f16_to_f32(uint16_t h)
+     return a3xx_uif(sign | ((exp + 112) << 23) | (mant << 13));
+ }
+ 
++/* Half to single is exact: a table of all 65536 */
++static void __attribute__((constructor)) f16_table_init(void)
++{
++    for (uint32_t h = 0; h < 65536; h++) {
++        f16_table[h] = f16_to_f32_slow(h);
++    }
++}
++
++float a3xx_f16_to_f32(uint16_t h)
++{
++    return f16_table[h];
++}
++
+ static const uint32_t flut32[16] = {
+     0x00000000, 0x3f000000, 0x3f800000, 0x40000000, 0x402df854, 0x40490fdb,
+     0x3ea2f983, 0x3f317218, 0x3fb8aa3b, 0x3e9a209b, 0x40549a78, 0x40800000,
+@@ -1563,7 +1578,7 @@ static void exec_cat5(Ir3Env *env, Ir3Thread *th, const uint8_t *mask, int n,
+     bool full = op->full;
+     int src1 = op->src[0].num, src2 = op->src[1].num;
+     bool is_int = op->dst_type >= 2;
+-    float coords[4][6];
++    float coords[64][6];
+ 
+     switch (op->opc) {
+     case 14: case 15: case 24: case 25: {       /* dsx, dsy */
+@@ -1576,8 +1591,9 @@ static void exec_cat5(Ir3Env *env, Ir3Thread *th, const uint8_t *mask, int n,
+             if (!mask[i]) {
+                 continue;
+             }
+-            if (env->quad && n == 4) {
+-                base = i & (x ? 2 : 1);
++            if (env->quad && !(n & 3)) {
++                /* the thread's quad: four threads each, from 0 */
++                base = (i & ~3) | (i & (x ? 2 : 1));
+                 nb = base | (x ? 1 : 2);
+             } else {
+                 base = nb = i;
+@@ -1686,8 +1702,8 @@ static void exec_cat5(Ir3Env *env, Ir3Thread *th, const uint8_t *mask, int n,
+             break;
+         }
+         if (op->opc != 6 && lod_mode != 2) {
+-            if (env->quad && n == 4) {
+-                int bx = i & 2, by = i & 1;
++            if (env->quad && !(n & 3)) {
++                int bx = (i & ~3) | (i & 2), by = (i & ~3) | (i & 1);
+ 
+                 for (int j = 0; j < nc; j++) {
+                     ddx[j] = coords[bx | 1][j] - coords[bx][j];
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index ff4b76a..af0528c 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -173,6 +173,17 @@ static void st_bytes(uint8_t *p, int n, uint64_t v)
+     }
+ }
+ 
++#define FMT_8888_UNORM 0x08
++
++static float unorm8[256];
++
++static void __attribute__((constructor)) unorm8_init(void)
++{
++    for (int u = 0; u < 256; u++) {
++        unorm8[u] = u / (float)255;
++    }
++}
++
+ void a3xx_color_unpack(uint32_t fmt, uint32_t swap, const uint8_t *src,
+                        float *rgba, uint32_t *irgba)
+ {
+@@ -182,6 +193,18 @@ void a3xx_color_unpack(uint32_t fmt, uint32_t swap, const uint8_t *src,
+     uint32_t slot[4] = { 0 };
+     int nslots = f->nc;
+ 
++    if ((fmt & 63) == FMT_8888_UNORM) {
++        /* the usual window and texture format: straight from a table */
++        for (int i = 0; i < 4; i++) {
++            int c = swap_slots[swap & 3][i];
++
++            if (c <= 3) {
++                fv[c] = unorm8[src[i]];
++                iv[c] = src[i];
++            }
++        }
++        goto out;
++    }
+     if (!f->cpp) {
+         goto out;
+     }
+@@ -262,6 +285,16 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+     if (!f->cpp) {
+         return;
+     }
++    if ((fmt & 63) == FMT_8888_UNORM && rgba) {
++        for (int i = 0; i < 4; i++) {
++            int c = swap_slots[swap & 3][i];
++            float x = c <= 3 ? rgba[c] : 0;
++
++            x = isnan(x) ? 0 : MIN(MAX(x, 0.0f), 1.0f);
++            dst[i] = c <= 3 ? (uint8_t)lrintf(x * 255.0f) : 0;
++        }
++        return;
++    }
+     if (f->kind == K_R11G11B10) {
+         uint32_t v;
+         float c[3] = { 0, 0, 0 };

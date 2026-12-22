@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:54:23 +0100
+Subject: [PATCH] hw/misc/qcom_rpm: IPC bits for the other processors as
+ outputs
+
+The KPSS GCC's IPC register interrupts the RPM, the modem, the audio DSP
+and WCNSS.  The bits other than the RPM's pulse a named output each, so
+that a model of another processor can take them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_rpm.c         | 8 +++++++-
+ include/hw/misc/qcom_rpm.h | 3 +++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/qcom_rpm.c b/hw/misc/qcom_rpm.c
+index 0201c36..486696d 100644
+--- a/hw/misc/qcom_rpm.c
++++ b/hw/misc/qcom_rpm.c
+@@ -108,7 +108,12 @@ static void qcom_rpm_apcs_write(void *opaque, hwaddr offset, uint64_t value,
+         if (value & APCS_IPC_RPM) {
+             qcom_rpm_request(s);
+         }
+-        /* IPC to the modem, DSP and WCNSS goes nowhere */
++        /* the others go to whatever is connected: the DSP, for one */
++        for (int i = 0; i < 32; i++) {
++            if (i != ctz32(APCS_IPC_RPM) && (value & BIT(i))) {
++                qemu_irq_pulse(s->ipc[i]);
++            }
++        }
+         return;
+     }
+     s->apcs_regs[offset / 4] = value;
+@@ -146,6 +151,7 @@ static void qcom_rpm_init(Object *obj)
+     sysbus_init_irq(sbd, &s->irq_ack);
+     sysbus_init_irq(sbd, &s->irq_err);
+     sysbus_init_irq(sbd, &s->irq_wakeup);
++    qdev_init_gpio_out_named(DEVICE(obj), s->ipc, "ipc", 32);
+ }
+ 
+ static const VMStateDescription vmstate_qcom_rpm = {
+diff --git a/include/hw/misc/qcom_rpm.h b/include/hw/misc/qcom_rpm.h
+index 1b47640..e88476e 100644
+--- a/include/hw/misc/qcom_rpm.h
++++ b/include/hw/misc/qcom_rpm.h
+@@ -22,6 +22,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomRpmState, QCOM_RPM)
+  * MMIO 0: message RAM; MMIO 1: the application processor's global clock
+  * block (KPSS GCC) whose IPC register interrupts the RPM.
+  * IRQ 0: ack, 1: error, 2: wakeup.
++ * Named outputs "ipc" 0..31: a pulse for each other bit written to the
++ * IPC register, to the processor it interrupts.
+  */
+ struct QcomRpmState {
+     SysBusDevice parent_obj;
+@@ -31,6 +33,7 @@ struct QcomRpmState {
+     qemu_irq irq_ack;
+     qemu_irq irq_err;
+     qemu_irq irq_wakeup;
++    qemu_irq ipc[32];
+ 
+     uint32_t version[3];
+     uint32_t ram[QCOM_RPM_MSG_RAM_SIZE / 4];

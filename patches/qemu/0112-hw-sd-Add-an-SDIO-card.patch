@@ -1,0 +1,667 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:06:42 +0100
+Subject: [PATCH] hw/sd: Add an SDIO card
+
+The SD bus side of an SDIO device: CMD5/CMD3/CMD7 initialisation, the
+CCCR and FBRs of function 0 with the CIS that the device supplies, and
+CMD52/CMD53 transfers, which go to the device's functions through
+SDIOCardOps.  Devices signal the host out of band; card interrupts on
+DAT1 are not modelled.  The card has no power until the device says so,
+and answers nothing meanwhile, as if absent.
+
+The card is a subtype of the common SD card type; its state follows the
+common state, whose size sd.c now exports.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/sd/meson.build      |   2 +-
+ hw/sd/sd.c             |   2 +
+ hw/sd/sdio.c           | 537 +++++++++++++++++++++++++++++++++++++++++
+ hw/sd/sdmmc-internal.h |   3 +
+ hw/sd/trace-events     |   3 +
+ include/hw/sd/sdio.h   |  41 ++++
+ 6 files changed, 587 insertions(+), 1 deletion(-)
+ create mode 100644 hw/sd/sdio.c
+ create mode 100644 include/hw/sd/sdio.h
+
+diff --git a/hw/sd/meson.build b/hw/sd/meson.build
+index 2273948..27f25e5 100644
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -1,5 +1,5 @@
+ system_ss.add(when: 'CONFIG_PL181', if_true: files('pl181.c'))
+-system_ss.add(when: 'CONFIG_SD', if_true: files('sd.c', 'core.c'))
++system_ss.add(when: 'CONFIG_SD', if_true: files('sd.c', 'core.c', 'sdio.c'))
+ system_ss.add(when: 'CONFIG_SDHCI', if_true: files('sdhci.c'))
+ system_ss.add(when: 'CONFIG_SDHCI_PCI', if_true: files('sdhci-pci.c'))
+ system_ss.add(when: 'CONFIG_SSI_SD', if_true: files('ssi-sd.c'))
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index b2de0d8..2c667d3 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -3319,6 +3319,8 @@ static void emmc_class_init(ObjectClass *klass, const void *data)
+     sc->set_csd = emmc_set_csd;
+ }
+ 
++const size_t sdmmc_common_state_size = sizeof(SDState);
++
+ static const TypeInfo sd_types[] = {
+     {
+         .name           = TYPE_SDMMC_COMMON,
+diff --git a/hw/sd/sdio.c b/hw/sd/sdio.c
+new file mode 100644
+index 0000000..3636866
+--- /dev/null
++++ b/hw/sd/sdio.c
+@@ -0,0 +1,537 @@
++/*
++ * SDIO card
++ *
++ * The SD bus side of an SDIO device (SD Specifications Part E1, SDIO
++ * Simplified Specification 3.00): initialisation (CMD5, CMD3, CMD7), the
++ * CCCR and FBRs of function 0 with the CIS that the device supplies, and
++ * CMD52/CMD53 transfers, which go to the device's functions through
++ * SDIOCardOps.  Card interrupts on DAT1 are not modelled: devices signal
++ * the host out of band.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/bswap.h"
++#include "hw/sd/sd.h"
++#include "hw/sd/sdio.h"
++#include "sdmmc-internal.h"
++#include "trace.h"
++
++/* CCCR */
++#define CCCR_REV            0x00
++#define CCCR_SDREV          0x01
++#define CCCR_IOEN           0x02
++#define CCCR_IORDY          0x03
++#define CCCR_INTEN          0x04
++#define CCCR_INTPEND        0x05
++#define CCCR_ABORT          0x06
++#define CCCR_BUSCTRL        0x07
++#define CCCR_CAPS           0x08
++#define CCCR_CIS            0x09
++#define CCCR_BLKSIZE        0x10
++#define CCCR_POWER          0x12
++#define CCCR_SPEED          0x13
++#define CCCR_UHS            0x14
++#define CCCR_DRIVE          0x15
++
++#define CIS_COMMON          0x1000  /* where the common CIS lives */
++#define CIS_FUNC(n)         (0x1000 + 0x100 * (n))
++
++#define R4_READY            (1u << 31)
++#define R4_OCR              0x00ff8000  /* 2.7 to 3.6 V */
++#define R5_ERROR            0x0800
++#define R5_FUNCTION         0x0200
++#define R5_OUT_OF_RANGE     0x0100
++#define R5_STATE_CMD        0x1000
++#define R5_STATE_TRN        0x2000
++
++typedef struct SDIOCardState {
++    const SDIOCardOps *ops;
++    void *opaque;
++    int num_funcs;
++    uint8_t cis[SDIO_MAX_FUNCS + 1][SDIO_CIS_SIZE];
++    bool powered;
++    bool selected;
++    uint16_t rca;
++    uint8_t cccr[0x100];
++    uint16_t blksize[SDIO_MAX_FUNCS + 1];
++
++    /* CMD53 in progress */
++    bool reading;
++    bool writing;
++    int fn;
++    uint32_t addr;
++    bool incr;
++    uint32_t left;          /* bytes */
++    uint8_t buf[2048];
++    uint32_t pos, len;
++} SDIOCardState;
++
++static size_t sdio_offset;
++
++static SDIOCardState *SDIO(SDState *sd)
++{
++    return (SDIOCardState *)((char *)sd + sdio_offset);
++}
++
++static SDIOCardState *SDIO_DEV(DeviceState *dev)
++{
++    return SDIO(SDMMC_COMMON(dev));
++}
++
++void sdio_card_set_ops(DeviceState *dev, const SDIOCardOps *ops,
++                       void *opaque, int num_funcs)
++{
++    SDIOCardState *s = SDIO_DEV(dev);
++
++    s->ops = ops;
++    s->opaque = opaque;
++    s->num_funcs = MIN(num_funcs, SDIO_MAX_FUNCS);
++}
++
++void sdio_card_set_cis(DeviceState *dev, int fn, const uint8_t *cis,
++                       size_t len)
++{
++    SDIOCardState *s = SDIO_DEV(dev);
++
++    memset(s->cis[fn], 0xff, SDIO_CIS_SIZE);
++    memcpy(s->cis[fn], cis, MIN(len, SDIO_CIS_SIZE));
++}
++
++static void sdio_reset_state(SDIOCardState *s)
++{
++    memset(s->cccr, 0, sizeof(s->cccr));
++    s->cccr[CCCR_REV] = 0x43;       /* CCCR 3.00, SDIO 3.00 */
++    s->cccr[CCCR_SDREV] = 0x03;     /* SD physical 3.01 */
++    s->cccr[CCCR_BUSCTRL] = 0x00;
++    s->cccr[CCCR_CAPS] = 0x17;      /* SDC, SMB, SRW, S4MI */
++    s->cccr[CCCR_CIS] = CIS_COMMON & 0xff;
++    s->cccr[CCCR_CIS + 1] = CIS_COMMON >> 8;
++    s->cccr[CCCR_POWER] = 0x01;     /* SMPC */
++    s->cccr[CCCR_SPEED] = 0x01;     /* SHS */
++    memset(s->blksize, 0, sizeof(s->blksize));
++    s->selected = false;
++    s->rca = 0;
++    s->reading = s->writing = false;
++}
++
++void sdio_card_set_power(DeviceState *dev, bool on)
++{
++    SDIOCardState *s = SDIO_DEV(dev);
++
++    if (on && !s->powered) {
++        sdio_reset_state(s);
++    }
++    s->powered = on;
++}
++
++void sdio_card_function_ready(DeviceState *dev, int fn, bool ready)
++{
++    SDIOCardState *s = SDIO_DEV(dev);
++
++    if (ready) {
++        s->cccr[CCCR_IORDY] |= 1 << fn;
++    } else {
++        s->cccr[CCCR_IORDY] &= ~(1 << fn);
++    }
++}
++
++bool sdio_card_function_enabled(DeviceState *dev, int fn)
++{
++    return SDIO_DEV(dev)->cccr[CCCR_IOEN] & (1 << fn);
++}
++
++/* Function 0: CCCR, FBRs and the CIS */
++static uint8_t sdio_f0_read(SDIOCardState *s, uint32_t addr)
++{
++    int fn;
++
++    if (addr < 0x100) {
++        if (addr >= 0xf0 && s->ops && s->ops->read) {
++            uint8_t v = 0;
++
++            s->ops->read(s->opaque, 0, addr, &v, 1);
++            return v;
++        }
++        return s->cccr[addr];
++    }
++    if (addr < 0x800) {
++        fn = addr >> 8;
++        if (fn > s->num_funcs) {
++            return 0;
++        }
++        switch (addr & 0xff) {
++        case 0x00:
++            return fn == 1 || fn == 2 ? 0x00 : 0x00;    /* no standard class */
++        case 0x09:
++            return CIS_FUNC(fn) & 0xff;
++        case 0x0a:
++            return (CIS_FUNC(fn) >> 8) & 0xff;
++        case 0x0b:
++            return 0;
++        case 0x10:
++            return s->blksize[fn] & 0xff;
++        case 0x11:
++            return s->blksize[fn] >> 8;
++        }
++        return 0;
++    }
++    if (addr >= CIS_COMMON && addr < CIS_FUNC(0) + SDIO_CIS_SIZE) {
++        return s->cis[0][addr - CIS_COMMON];
++    }
++    for (fn = 1; fn <= s->num_funcs; fn++) {
++        if (addr >= CIS_FUNC(fn) && addr < CIS_FUNC(fn) + SDIO_CIS_SIZE) {
++            return s->cis[fn][addr - CIS_FUNC(fn)];
++        }
++    }
++    return 0;
++}
++
++static void sdio_f0_write(SDIOCardState *s, uint32_t addr, uint8_t val)
++{
++    int fn;
++
++    if (addr < 0x100) {
++        switch (addr) {
++        case CCCR_IOEN:
++            s->cccr[addr] = val & (((2 << s->num_funcs) - 1) & ~1);
++            if (s->ops && s->ops->enable) {
++                s->ops->enable(s->opaque, s->cccr[addr]);
++            }
++            return;
++        case CCCR_INTEN:
++        case CCCR_BUSCTRL:
++        case CCCR_BLKSIZE:
++        case CCCR_BLKSIZE + 1:
++            s->cccr[addr] = val;
++            if (addr >= CCCR_BLKSIZE) {
++                s->blksize[0] = s->cccr[CCCR_BLKSIZE] |
++                                s->cccr[CCCR_BLKSIZE + 1] << 8;
++            }
++            return;
++        case CCCR_ABORT:
++            if (val & 8) {          /* RES: reset the I/O portion */
++                sdio_reset_state(s);
++            }
++            s->reading = s->writing = false;
++            return;
++        case CCCR_SPEED:
++            s->cccr[addr] = (s->cccr[addr] & 1) | (val & 0x0e);
++            return;
++        case CCCR_DRIVE:
++            s->cccr[addr] = val;
++            return;
++        }
++        if (addr >= 0xf0 && s->ops && s->ops->write) {
++            s->ops->write(s->opaque, 0, addr, &val, 1);
++        }
++        return;
++    }
++    if (addr < 0x800) {
++        fn = addr >> 8;
++        if (fn <= s->num_funcs && (addr & 0xff) == 0x10) {
++            s->blksize[fn] = (s->blksize[fn] & 0xff00) | val;
++        } else if (fn <= s->num_funcs && (addr & 0xff) == 0x11) {
++            s->blksize[fn] = (s->blksize[fn] & 0xff) | val << 8;
++        }
++    }
++}
++
++static int sdio_fn_read(SDIOCardState *s, int fn, uint32_t addr, uint8_t *buf,
++                        int len)
++{
++    if (fn == 0) {
++        for (int i = 0; i < len; i++) {
++            buf[i] = sdio_f0_read(s, addr + i);
++        }
++        return 0;
++    }
++    if (!s->ops || !s->ops->read) {
++        return -1;
++    }
++    return s->ops->read(s->opaque, fn, addr, buf, len);
++}
++
++static int sdio_fn_write(SDIOCardState *s, int fn, uint32_t addr,
++                         const uint8_t *buf, int len)
++{
++    if (fn == 0) {
++        for (int i = 0; i < len; i++) {
++            sdio_f0_write(s, addr + i, buf[i]);
++        }
++        return 0;
++    }
++    if (!s->ops || !s->ops->write) {
++        return -1;
++    }
++    return s->ops->write(s->opaque, fn, addr, buf, len);
++}
++
++static size_t sdio_r5(uint8_t *resp, uint16_t flags, uint8_t data)
++{
++    stl_be_p(resp, flags | data);
++    return 4;
++}
++
++/* Load the next stretch of a CMD53 read into the buffer */
++static void sdio_read_chunk(SDIOCardState *s)
++{
++    uint32_t n = MIN(s->left, sizeof(s->buf));
++
++    if (!s->incr) {
++        /* FIFO-style: the device takes the whole transfer at one address */
++        n = MIN(s->left, sizeof(s->buf));
++    }
++    memset(s->buf, 0, n);
++    sdio_fn_read(s, s->fn, s->addr, s->buf, n);
++    if (s->incr) {
++        s->addr += n;
++    }
++    s->left -= n;
++    s->pos = 0;
++    s->len = n;
++}
++
++static size_t sdio_do_command(SDState *sd, SDRequest *req, uint8_t *resp,
++                              size_t respsz)
++{
++    SDIOCardState *s = SDIO(sd);
++    uint32_t arg = req->arg;
++
++    if (!s->powered) {
++        return 0;
++    }
++    trace_sdio_command(req->cmd, arg);
++    switch (req->cmd) {
++    case 0:
++        return 0;
++    case 5:
++        stl_be_p(resp, R4_READY | (s->num_funcs << 28) | R4_OCR);
++        return 4;
++    case 3:
++        s->rca = 0x0001;
++        stl_be_p(resp, s->rca << 16);
++        return 4;
++    case 7:
++        s->selected = (arg >> 16) == s->rca;
++        stl_be_p(resp, 0x00000f00);
++        return 4;
++    case 52: {
++        bool write = arg & (1u << 31);
++        int fn = (arg >> 28) & 7;
++        bool raw = arg & (1 << 27);
++        uint32_t addr = (arg >> 9) & 0x1ffff;
++        uint8_t data = arg & 0xff;
++
++        if (fn > s->num_funcs) {
++            return sdio_r5(resp, R5_FUNCTION | R5_STATE_CMD, 0);
++        }
++        if (write) {
++            sdio_fn_write(s, fn, addr, &data, 1);
++            if (!raw) {
++                return sdio_r5(resp, R5_STATE_CMD, 0);
++            }
++        }
++        data = 0;
++        sdio_fn_read(s, fn, addr, &data, 1);
++        return sdio_r5(resp, R5_STATE_CMD, data);
++    }
++    case 53: {
++        bool write = arg & (1u << 31);
++        int fn = (arg >> 28) & 7;
++        bool block = arg & (1 << 27);
++        uint32_t count = arg & 0x1ff;
++        uint32_t bs;
++
++        if (fn > s->num_funcs) {
++            return sdio_r5(resp, R5_FUNCTION | R5_STATE_CMD, 0);
++        }
++        bs = s->blksize[fn] ? s->blksize[fn] : 512;
++        if (block) {
++            count = (count ? count : 512) * bs;
++        } else if (!count) {
++            count = 512;
++        }
++        s->fn = fn;
++        s->addr = (arg >> 9) & 0x1ffff;
++        s->incr = arg & (1 << 26);
++        s->left = count;
++        s->pos = s->len = 0;
++        s->reading = !write;
++        s->writing = write;
++        if (s->ops && s->ops->begin) {
++            s->ops->begin(s->opaque, fn, s->addr, count, write);
++        }
++        if (!write) {
++            sdio_read_chunk(s);
++        }
++        return sdio_r5(resp, R5_STATE_TRN, 0);
++    }
++    default:
++        qemu_log_mask(LOG_UNIMP, "sdio: CMD%d not handled\n", req->cmd);
++        return 0;
++    }
++}
++
++static size_t sdio_read_data(SDState *sd, void *buf, size_t len)
++{
++    SDIOCardState *s = SDIO(sd);
++    uint8_t *out = buf;
++    size_t done = 0;
++
++    while (done < len && s->reading) {
++        if (s->pos == s->len) {
++            if (!s->left) {
++                s->reading = false;
++                break;
++            }
++            sdio_read_chunk(s);
++        }
++        size_t n = MIN(len - done, s->len - s->pos);
++        memcpy(out + done, s->buf + s->pos, n);
++        s->pos += n;
++        done += n;
++        if (s->pos == s->len && !s->left) {
++            s->reading = false;
++        }
++    }
++    if (!done) {
++        memset(buf, 0, len);
++        done = len;
++    }
++    return done;
++}
++
++static void sdio_flush_write(SDIOCardState *s, bool last)
++{
++    if (s->len) {
++        sdio_fn_write(s, s->fn, s->addr, s->buf, s->len);
++        if (s->incr) {
++            s->addr += s->len;
++        }
++        s->len = 0;
++    }
++    if (last) {
++        s->writing = false;
++        if (s->ops && s->ops->end) {
++            s->ops->end(s->opaque, s->fn, true);
++        }
++    }
++}
++
++static size_t sdio_write_data(SDState *sd, const void *buf, size_t len)
++{
++    SDIOCardState *s = SDIO(sd);
++    const uint8_t *in = buf;
++    size_t done = 0;
++
++    while (done < len && s->writing) {
++        size_t n = MIN(MIN(len - done, sizeof(s->buf) - s->len), s->left);
++
++        memcpy(s->buf + s->len, in + done, n);
++        s->len += n;
++        s->left -= n;
++        done += n;
++        if (!s->left) {
++            sdio_flush_write(s, true);
++        } else if (s->len == sizeof(s->buf)) {
++            sdio_flush_write(s, false);
++        }
++    }
++    return done ? done : len;
++}
++
++static bool sdio_data_ready(SDState *sd)
++{
++    return SDIO(sd)->reading;
++}
++
++static bool sdio_receive_ready(SDState *sd)
++{
++    return SDIO(sd)->writing;
++}
++
++static bool sdio_get_inserted(SDState *sd)
++{
++    return true;
++}
++
++static bool sdio_get_readonly(SDState *sd)
++{
++    return false;
++}
++
++static uint8_t sdio_get_dat_lines(SDState *sd)
++{
++    return 0xf;
++}
++
++static bool sdio_get_cmd_line(SDState *sd)
++{
++    return true;
++}
++
++static void sdio_set_voltage(SDState *sd, uint16_t millivolts)
++{
++}
++
++static void sdio_realize(DeviceState *dev, Error **errp)
++{
++    SDIOCardState *s = SDIO_DEV(dev);
++
++    for (int fn = 0; fn <= SDIO_MAX_FUNCS; fn++) {
++        memset(s->cis[fn], 0xff, SDIO_CIS_SIZE);
++    }
++    sdio_reset_state(s);
++}
++
++static void sdio_reset(DeviceState *dev)
++{
++    SDIOCardState *s = SDIO_DEV(dev);
++
++    sdio_reset_state(s);
++}
++
++static void sdio_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    SDCardClass *sc = SDMMC_COMMON_CLASS(klass);
++
++    dc->desc = "SDIO card";
++    dc->realize = sdio_realize;
++    dc->vmsd = NULL;
++    dc->user_creatable = false;
++    device_class_set_legacy_reset(dc, sdio_reset);
++    sc->do_command = sdio_do_command;
++    sc->read_data = sdio_read_data;
++    sc->write_data = sdio_write_data;
++    sc->data_ready = sdio_data_ready;
++    sc->receive_ready = sdio_receive_ready;
++    sc->get_inserted = sdio_get_inserted;
++    sc->get_readonly = sdio_get_readonly;
++    sc->get_dat_lines = sdio_get_dat_lines;
++    sc->get_cmd_line = sdio_get_cmd_line;
++    sc->set_voltage = sdio_set_voltage;
++    sc->proto = NULL;
++}
++
++static TypeInfo sdio_info = {
++    .name = TYPE_SDIO_CARD,
++    .parent = TYPE_SDMMC_COMMON,
++    .class_init = sdio_class_init,
++};
++
++static void sdio_register_types(void)
++{
++    /* The SDIO state follows the common card state */
++    sdio_offset = ROUND_UP(sdmmc_common_state_size, 16);
++    sdio_info.instance_size = sdio_offset + sizeof(SDIOCardState);
++    type_register_static(&sdio_info);
++}
++
++type_init(sdio_register_types)
+diff --git a/hw/sd/sdmmc-internal.h b/hw/sd/sdmmc-internal.h
+index f9282a9..236f091 100644
+--- a/hw/sd/sdmmc-internal.h
++++ b/hw/sd/sdmmc-internal.h
+@@ -14,6 +14,9 @@
+ #define TYPE_SDMMC_COMMON "sdmmc-common"
+ DECLARE_OBJ_CHECKERS(SDState, SDCardClass, SDMMC_COMMON, TYPE_SDMMC_COMMON)
+ 
++/* For card types outside sd.c: their own state follows this much */
++extern const size_t sdmmc_common_state_size;
++
+ /*
+  * EXT_CSD Modes segment
+  *
+diff --git a/hw/sd/trace-events b/hw/sd/trace-events
+index 410d27e..3076f66 100644
+--- a/hw/sd/trace-events
++++ b/hw/sd/trace-events
+@@ -81,3 +81,6 @@ dw_mmc_read(uint64_t offset, uint32_t val) "0x%03" PRIx64 " -> 0x%08" PRIx32
+ dw_mmc_write(uint64_t offset, uint64_t val) "0x%03" PRIx64 " <- 0x%08" PRIx64
+ dw_mmc_command(uint8_t cmd, uint32_t arg, size_t rlen) "CMD%u arg 0x%08" PRIx32 " response %zu bytes"
+ dw_mmc_desc(uint64_t addr, uint32_t des0, uint32_t des1, uint32_t des2, uint32_t des3) "descriptor at 0x%" PRIx64 ": 0x%08" PRIx32 " 0x%08" PRIx32 " 0x%08" PRIx32 " 0x%08" PRIx32
++
++# sdio.c
++sdio_command(uint8_t cmd, uint32_t arg) "CMD%u arg 0x%08x"
+diff --git a/include/hw/sd/sdio.h b/include/hw/sd/sdio.h
+new file mode 100644
+index 0000000..83817d8
+--- /dev/null
++++ b/include/hw/sd/sdio.h
+@@ -0,0 +1,41 @@
++/*
++ * SDIO card
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_SD_SDIO_H
++#define HW_SD_SDIO_H
++
++#define TYPE_SDIO_CARD "sdio-card"
++
++#define SDIO_MAX_FUNCS  7
++#define SDIO_CIS_SIZE   0x100
++
++/*
++ * What the device behind the card does with function 1-7 accesses (and
++ * function 0's vendor registers 0xf0-0xff).  @begin announces a CMD53 of
++ * @count bytes before its data moves; @end follows the last write.
++ */
++typedef struct SDIOCardOps {
++    int (*read)(void *opaque, int fn, uint32_t addr, uint8_t *buf, int len);
++    int (*write)(void *opaque, int fn, uint32_t addr, const uint8_t *buf,
++                 int len);
++    void (*begin)(void *opaque, int fn, uint32_t addr, uint32_t count,
++                  bool write);
++    void (*end)(void *opaque, int fn, bool write);
++    void (*enable)(void *opaque, uint8_t ioen);
++} SDIOCardOps;
++
++void sdio_card_set_ops(DeviceState *dev, const SDIOCardOps *ops, void *opaque,
++                       int num_funcs);
++void sdio_card_set_cis(DeviceState *dev, int fn, const uint8_t *cis,
++                       size_t len);
++/* Without power the card does not answer, as if absent */
++void sdio_card_set_power(DeviceState *dev, bool on);
++void sdio_card_function_ready(DeviceState *dev, int fn, bool ready);
++bool sdio_card_function_enabled(DeviceState *dev, int fn);
++
++#endif

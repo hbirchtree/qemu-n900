@@ -1,0 +1,121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:22:21 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Timing model: per-pass costs once, LOD
+ before clamping
+
+Qualcomm's KitKat driver sets the screen scissor to each GMEM bin, so it
+does not tell the target's size: vertex and binning costs (once a pass)
+went to every bin, triangles cost 81 ns instead of the device's 11.
+Charge them with the bin at the origin, the first of a pass.
+
+The driver turns mipmapping off with a maximum LOD of 0, which clamped
+the LOD a minified texture's derivatives give to 0: textures read at
+4:1 and 16:1 without mipmaps cost as if read 1:1.  Take the LOD before
+clamping for the cache misses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 30 ++++++++++--------------------
+ hw/misc/adreno3xx_tex.c  | 18 +++++++++++-------
+ 2 files changed, 21 insertions(+), 27 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 53df914..82b8265 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -2755,28 +2755,18 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         return;         /* the binning pass: in the triangles' cost */
+     }
+     /*
+-     * Vertices and the binning of triangles happen once a pass: each bin
+-     * of a GMEM pass pays its share.  Triangles in a bin then cost the
+-     * rest of a visible one's time.
++     * Vertices and the binning of triangles happen once a pass: charged
++     * with the pass's first bin (at the origin; drivers set the screen
++     * scissor to each bin, so it does not tell the target's size).
++     * Triangles in a bin then cost the rest of a visible one's time.
+      */
+-    {
+-        uint32_t stl = R(g, REG_GRAS_SC_SCREEN_SCISSOR_TL);
+-        uint32_t sbr = R(g, REG_GRAS_SC_SCREEN_SCISSOR_BR);
+-        double sw = (int)(sbr & 0x7fff) - (int)(stl & 0x7fff) + 1;
+-        double sh = (int)((sbr >> 16) & 0x7fff) -
+-                    (int)((stl >> 16) & 0x7fff) + 1;
+-        double share = 1;
+-
+-        if (sw > 0 && sh > 0 && j->sx1 > j->sx0 && j->sy1 > j->sy0) {
+-            share = MIN((double)(j->sx1 - j->sx0) * (j->sy1 - j->sy0) /
+-                        (sw * sh), 1.0);
+-        }
+-        ns = A3XX_T_DRAW + share * j->tri_in * A3XX_T_TRI_CULLED +
+-             j->ntris * (A3XX_T_TRI_VISIBLE - A3XX_T_TRI_CULLED);
++    ns = A3XX_T_DRAW + j->ntris * (A3XX_T_TRI_VISIBLE - A3XX_T_TRI_CULLED);
++    if (j->ox == 0 && j->oy == 0) {
++        ns += j->tri_in * A3XX_T_TRI_CULLED;
+         if (j->vs) {
+-            ns += share * j->nuniq * (A3XX_T_VERTEX +
+-                                      A3XX_T_VERTEX_ALU * j->vs->t_slots +
+-                                      A3XX_T_VERTEX_MEM * j->vs->t_mem);
++            ns += j->nuniq * (A3XX_T_VERTEX +
++                              A3XX_T_VERTEX_ALU * j->vs->t_slots +
++                              A3XX_T_VERTEX_MEM * j->vs->t_mem);
+         }
+     }
+     for (int i = 0; i <= MAX_WORKERS; i++) {
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 2fc1d25..31cb023 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1801,19 +1801,20 @@ static void sample_level_r(Ir3Env *env, const TexView *v,
+  * filtering, less for small texels; compressed blocks behave like a
+  * texture four times smaller.
+  */
+-static void tex_cost(Ir3Env *env, const TexView *v, float lambda, bool lin)
++static void tex_cost(Ir3Env *env, const TexView *v, float lambda, bool mips,
++                     bool lin)
+ {
+     int bpt = v->tf.bw > 1 ? 4 : v->tf.cpp;
+     float r, f4, ns;
+ 
+-    if (lambda >= 1 && v->levels > 1) {
++    if (lambda >= 1 && mips) {
+         env->cost[IR3C_TEX] += A3XX_T_TEX;
+         return;
+     }
+     env->cost[IR3C_TEX] += v->tf.bw > 1 || bpt <= 2 ? A3XX_T_TEX :
+                            bpt <= 4 ? A3XX_T_TEX_32 :
+                            bpt <= 8 ? A3XX_T_TEX_64 : A3XX_T_TEX_128;
+-    if (lambda <= 0 || v->levels > 1) {
++    if (lambda <= 0 || mips) {
+         return;
+     }
+     r = exp2f(MIN(lambda, 8.0f)) / (v->tf.bw > 1 ? 4 : 1);
+@@ -1937,7 +1938,7 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+         int l = MIN(MAX((int)lod_val, 0), v.levels - 1);
+ 
+         if (env->cost) {
+-            tex_cost(env, &v, 0, false);
++            tex_cost(env, &v, 0, true, false);
+         }
+         fetch(env, &v, l, (int)coord[0] + offs[0],
+               ncoord > 1 ? (int)coord[1] + offs[1] : 0, z, res, ires);
+@@ -1961,11 +1962,14 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     if (lod_mode == 1 || lod_mode == 3 || lod_mode == 0) {
+         lambda += bias + (lod_mode == 1 || lod_mode == 3 ? lod_val : 0);
+     }
+-    lambda = MIN(MAX(lambda, minl), maxl);
+-
+     if (env->cost) {
+-        tex_cost(env, &v, lambda, min_lin);
++        /*
++         * without mipmaps (one level, or a maximum LOD of 0) the LOD the
++         * derivatives give is how far the texture is minified
++         */
++        tex_cost(env, &v, lambda, v.levels > 1 && maxl > 0, min_lin);
+     }
++    lambda = MIN(MAX(lambda, minl), maxl);
+     if (lambda <= 0 || v.levels <= 1) {
+         bool lin = lambda <= 0 ? mag_lin : min_lin;
+         int l = 0;

@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:39:38 +0100
+Subject: [PATCH] hw/display/exynos4210_fimd: Raise frame interrupts from a
+ timer
+
+The frame interrupt, and switching off at the end of a frame after
+ENVID_F is cleared, happened in the display update callback, which only
+runs while a host display refreshes the console.  Without one (-display
+none, -nographic) Linux's DRM driver waits for vblanks that never come
+and every commit times out.
+
+Drive both from a 60 Hz timer that runs while the controller is on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_fimd.c | 40 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/hw/display/exynos4210_fimd.c b/hw/display/exynos4210_fimd.c
+index a1129e2..e85e044 100644
+--- a/hw/display/exynos4210_fimd.c
++++ b/hw/display/exynos4210_fimd.c
+@@ -34,6 +34,7 @@
+ #include "qemu/bswap.h"
+ #include "qemu/module.h"
+ #include "qemu/log.h"
++#include "qemu/timer.h"
+ #include "qapi/error.h"
+ #include "qom/object.h"
+ 
+@@ -328,8 +329,12 @@ struct Exynos4210fimdState {
+     uint8_t *ifb;           /* Internal frame buffer */
+     bool invalidate;        /* Image needs to be redrawn */
+     bool enabled;           /* Display controller is enabled */
++    QEMUTimer *vsync_timer; /* End of frame, whether displayed or not */
+ };
+ 
++/* Frame rate of the timing generator */
++#define FIMD_FRAME_NS   (NANOSECONDS_PER_SECOND / 60)
++
+ /* Perform byte/halfword/word swap of data according to WINCON */
+ static inline void fimd_swap_data(unsigned int swap_ctl, uint64_t *data)
+ {
+@@ -1157,6 +1162,10 @@ static void exynos4210_fimd_enable(Exynos4210fimdState *s, bool enabled)
+         }
+     }
+     s->enabled = enabled;
++    if (enabled && !timer_pending(s->vsync_timer)) {
++        timer_mod(s->vsync_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FIMD_FRAME_NS);
++    }
+     DPRINT_TRACE("display controller %s\n", enabled ? "enabled" : "disabled");
+ }
+ 
+@@ -1319,13 +1328,30 @@ static bool exynos4210_fimd_update(void *opaque)
+         qemu_console_update_full(s->console);
+     }
+     s->invalidate = false;
++
++    return true;
++}
++
++/*
++ * The frame interrupt comes from the timing generator, independent of
++ * the host display refreshing (or not, as with -display none).
++ */
++static void exynos4210_fimd_vsync(void *opaque)
++{
++    Exynos4210fimdState *s = opaque;
++
++    if (!s->enabled) {
++        return;
++    }
+     s->vidintcon[1] |= FIMD_VIDINT_INTFRMPEND;
++    /* A controller switched off with ENVID_F stops at the end of frame */
+     if ((s->vidcon[0] & FIMD_VIDCON0_ENVID_F) == 0) {
+         exynos4210_fimd_enable(s, false);
++    } else {
++        timer_mod(s->vsync_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FIMD_FRAME_NS);
+     }
+     exynos4210_fimd_update_irq(s);
+-
+-    return true;
+ }
+ 
+ static void exynos4210_fimd_reset(DeviceState *d)
+@@ -1929,6 +1955,15 @@ static void exynos4210_fimd_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &exynos4210_fimd_mmio_ops, s,
+             "exynos4210.fimd", FIMD_REGS_SIZE);
+     sysbus_init_mmio(dev, &s->iomem);
++    s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, exynos4210_fimd_vsync,
++                                  s);
++}
++
++static void exynos4210_fimd_finalize(Object *obj)
++{
++    Exynos4210fimdState *s = EXYNOS4210_FIMD(obj);
++
++    timer_free(s->vsync_timer);
+ }
+ 
+ static void exynos4210_fimd_realize(DeviceState *dev, Error **errp)
+@@ -1958,6 +1993,7 @@ static const TypeInfo exynos4210_fimd_info = {
+     .parent = TYPE_SYS_BUS_DEVICE,
+     .instance_size = sizeof(Exynos4210fimdState),
+     .instance_init = exynos4210_fimd_init,
++    .instance_finalize = exynos4210_fimd_finalize,
+     .class_init = exynos4210_fimd_class_init,
+ };
+ 

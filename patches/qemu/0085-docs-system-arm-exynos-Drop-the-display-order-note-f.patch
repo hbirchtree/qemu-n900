@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:49:33 +0100
+Subject: [PATCH] docs/system/arm/exynos: Drop the display order note for
+ Android
+
+The board no longer starts the display with red and blue swapped: the
+colours were off because the Mali model applied the red/blue swap to
+linear targets, which the chip does not.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index 96d8118..ca4f793 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -96,8 +96,6 @@ partition table the image's ``fstab`` expects:
+       -append "console=ttySAC2,115200" \
+       -drive if=sd,index=1,format=raw,file=emmc.img,snapshot=on
+ 
+-The machine starts the display as Samsung's boot loader leaves it, with
+-red and blue swapped in every window; Samsung's kernels keep that state,
+-mainline Linux programs the windows itself.  SurfaceFlinger runs on the
+-emulated Mali-400 with the image's own Mali driver.  The modem, Wi-Fi and
++SurfaceFlinger runs on the emulated Mali-400 with the image's own Mali
++driver.  The modem, Wi-Fi and
+ sensors are absent; Android boots without them.

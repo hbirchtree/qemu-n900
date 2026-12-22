@@ -1,0 +1,289 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:39:49 +0100
+Subject: [PATCH] hw/misc: Add Exynos4412 clock management unit
+
+Linux computes every clock rate from the CMU registers, so a CMU that
+reads as zero gives it zero-rate PLLs and divides by zero.  This register
+file starts out with what a boot loader leaves: APLL and MPLL at 800 MHz,
+EPLL at 192 MHz and VPLL at 350 MHz from the 24 MHz XUSBXTI, the muxes on
+the PLLs, dividers for the usual bus and peripheral rates, and all gates
+open.  PLLs lock as soon as they are enabled and mux status registers
+follow their source registers, which is what the CPU clock code polls.
+The emulated devices do not depend on any of these rates.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos4412_cmu.c | 235 +++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build      |   2 +-
+ hw/misc/trace-events     |   4 +
+ 3 files changed, 240 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/exynos4412_cmu.c
+
+diff --git a/hw/misc/exynos4412_cmu.c b/hw/misc/exynos4412_cmu.c
+new file mode 100644
+index 0000000..04cbcb4
+--- /dev/null
++++ b/hw/misc/exynos4412_cmu.c
+@@ -0,0 +1,235 @@
++/*
++ * Samsung Exynos4412 clock management unit
++ *
++ * A register file holding the settings a boot loader leaves behind, so
++ * that the common clock framework computes real rates: PLLs locked at
++ * typical frequencies, muxes on the PLLs, dividers giving the usual bus
++ * and peripheral clocks, and every gate open.  Mux status registers
++ * follow their source registers and PLLs lock as soon as they are
++ * enabled.  Nothing here changes the speed of the emulated devices.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_EXYNOS4412_CMU "exynos4412.cmu"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412CmuState, EXYNOS4412_CMU)
++
++#define CMU_SIZE        0x18000
++
++/* PLL control: enable, lock status, M/P/S */
++#define PLL_ENABLE      BIT(31)
++#define PLL_LOCKED      BIT(29)
++#define PLL_MPS(m, p, s) (PLL_ENABLE | PLL_LOCKED | \
++                          ((m) << 16) | ((p) << 8) | (s))
++
++#define EPLL_CON0       0x0c110
++#define VPLL_CON0       0x0c120
++#define MPLL_CON0       0x10108
++#define APLL_CON0       0x14100
++
++/* Mux status sits 0x200 above the mux (source) register */
++#define MUX_STAT_DELTA  0x200
++
++typedef struct Exynos4412CmuReset {
++    uint32_t offset;
++    uint32_t value;
++} Exynos4412CmuReset;
++
++/*
++ * Settings comparable to what the boot loader of a 4412 phone leaves:
++ * APLL 800 MHz, MPLL 800 MHz, EPLL 192 MHz, VPLL 350 MHz (24 MHz XUSBXTI);
++ * ACLK200/100/160/133 from MPLL; peripherals (UART, MMC, SPI, FIMD,
++ * MIPI) from MPLL through their dividers.
++ */
++static const Exynos4412CmuReset exynos4412_cmu_reset_values[] = {
++    { 0x04200, 0x00000010 },    /* SRC_LEFTBUS: MPLL user */
++    { 0x04500, 0x00000013 },    /* DIV_LEFTBUS: GDL 200, GPL 100 */
++    { 0x08200, 0x00000010 },    /* SRC_RIGHTBUS: MPLL user */
++    { 0x08500, 0x00000013 },    /* DIV_RIGHTBUS */
++    { EPLL_CON0, PLL_MPS(64, 2, 2) },
++    { VPLL_CON0, PLL_MPS(175, 3, 2) },
++    { 0x0c210, 0x00000110 },    /* SRC_TOP0: EPLL, VPLL; ACLKs on MPLL */
++    { 0x0c214, 0x01111000 },    /* SRC_TOP1: MPLL user and ACLK users */
++    { 0x0c220, 0x66666666 },    /* SRC_CAM */
++    { 0x0c234, 0x00066666 },    /* SRC_LCD0: FIMD0, MDNIE, MIPI0 on MPLL */
++    { 0x0c240, 0x00066666 },    /* SRC_FSYS: MMC0-4 on MPLL */
++    { 0x0c250, 0x00066666 },    /* SRC_PERIL0: UART0-4 on MPLL */
++    { 0x0c254, 0x06660000 },    /* SRC_PERIL1: SPI0-2 on MPLL */
++    { 0x0c510, 0x01225473 },    /* DIV_TOP: 200/100/160/133 MHz ACLKs */
++    { 0x0c52c, 0x00000001 },    /* DIV_G3D: 400 MHz */
++    { 0x0c534, 0x00070003 },    /* DIV_LCD0: FIMD0 200 MHz, MIPI0 100 MHz */
++    { 0x0c540, 0x00b00000 },    /* DIV_FSYS0 */
++    { 0x0c544, 0x01070107 },    /* DIV_FSYS1: MMC0/1 50 MHz */
++    { 0x0c548, 0x01070107 },    /* DIV_FSYS2: MMC2/3 50 MHz */
++    { 0x0c54c, 0x00000107 },    /* DIV_FSYS3: MMC4 50 MHz */
++    { 0x0c550, 0x00077777 },    /* DIV_PERIL0: UART0-4 100 MHz */
++    { 0x0c554, 0x00070007 },    /* DIV_PERIL1: SPI0/1 */
++    { 0x0c558, 0x00000007 },    /* DIV_PERIL2: SPI2 */
++    { MPLL_CON0, PLL_MPS(100, 3, 0) },
++    { 0x10200, 0x00011000 },    /* SRC_DMC: MPLL, PWI on XUSBXTI */
++    { 0x10500, 0x00111713 },    /* DIV_DMC0 */
++    { 0x10504, 0x01010100 },    /* DIV_DMC1 */
++    { APLL_CON0, PLL_MPS(100, 3, 0) },
++    { 0x14104, 0x00803800 },    /* APLL_CON1 */
++    { 0x14200, 0x01000001 },    /* SRC_CPU: APLL, MPLL user */
++    { 0x14500, 0x01170730 },    /* DIV_CPU0 */
++    { 0x14504, 0x00000000 },    /* DIV_CPU1 */
++};
++
++struct Exynos4412CmuState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t reg[CMU_SIZE / 4];
++};
++
++static bool exynos4412_cmu_is_gate(hwaddr offset)
++{
++    hwaddr lo = offset & 0x3fff;
++
++    /* CLK_SRC_MASK_* and CLK_GATE_* in every block */
++    return (lo >= 0x300 && lo < 0x400) || (lo >= 0x700 && lo < 0xa00);
++}
++
++static bool exynos4412_cmu_is_mux_stat(hwaddr offset)
++{
++    hwaddr lo = offset & 0x3fff;
++
++    return lo >= 0x400 && lo < 0x500;
++}
++
++static uint32_t exynos4412_cmu_mux_stat(uint32_t src)
++{
++    uint32_t stat = 0;
++    int i;
++
++    /*
++     * Each 4-bit field reports 1 for input 0 and 2 for input 1, the
++     * encoding of the two-input muxes Linux polls; wider muxes are
++     * never polled.
++     */
++    for (i = 0; i < 32; i += 4) {
++        stat |= (((src >> i) & 1) ? 2 : 1) << i;
++    }
++    return stat;
++}
++
++static uint64_t exynos4412_cmu_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    Exynos4412CmuState *s = opaque;
++    uint32_t val;
++
++    if (exynos4412_cmu_is_mux_stat(offset)) {
++        val = exynos4412_cmu_mux_stat(s->reg[(offset - MUX_STAT_DELTA) >> 2]);
++    } else {
++        val = s->reg[offset >> 2];
++    }
++    trace_exynos4412_cmu_read(offset, val);
++    return val;
++}
++
++static void exynos4412_cmu_write(void *opaque, hwaddr offset,
++                                 uint64_t val, unsigned size)
++{
++    Exynos4412CmuState *s = opaque;
++
++    trace_exynos4412_cmu_write(offset, val);
++
++    switch (offset) {
++    case APLL_CON0:
++    case MPLL_CON0:
++    case EPLL_CON0:
++    case VPLL_CON0:
++        /* PLLs lock immediately */
++        val &= ~PLL_LOCKED;
++        if (val & PLL_ENABLE) {
++            val |= PLL_LOCKED;
++        }
++        break;
++    default:
++        if (exynos4412_cmu_is_mux_stat(offset)) {
++            return;
++        }
++        break;
++    }
++    s->reg[offset >> 2] = val;
++}
++
++static const MemoryRegionOps exynos4412_cmu_ops = {
++    .read = exynos4412_cmu_read,
++    .write = exynos4412_cmu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4412_cmu_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4412CmuState *s = EXYNOS4412_CMU(obj);
++    hwaddr offset;
++    int i;
++
++    for (offset = 0; offset < CMU_SIZE; offset += 4) {
++        s->reg[offset >> 2] = exynos4412_cmu_is_gate(offset) ? 0xffffffff : 0;
++    }
++    for (i = 0; i < ARRAY_SIZE(exynos4412_cmu_reset_values); i++) {
++        s->reg[exynos4412_cmu_reset_values[i].offset >> 2] =
++            exynos4412_cmu_reset_values[i].value;
++    }
++}
++
++static void exynos4412_cmu_init(Object *obj)
++{
++    Exynos4412CmuState *s = EXYNOS4412_CMU(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos4412_cmu_ops, s,
++                          TYPE_EXYNOS4412_CMU, CMU_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static const VMStateDescription exynos4412_cmu_vmstate = {
++    .name = TYPE_EXYNOS4412_CMU,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4412CmuState, CMU_SIZE / 4),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void exynos4412_cmu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->vmsd = &exynos4412_cmu_vmstate;
++    rc->phases.hold = exynos4412_cmu_reset_hold;
++}
++
++static const TypeInfo exynos4412_cmu_info = {
++    .name          = TYPE_EXYNOS4412_CMU,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412CmuState),
++    .instance_init = exynos4412_cmu_init,
++    .class_init    = exynos4412_cmu_class_init,
++};
++
++static void exynos4412_cmu_register(void)
++{
++    type_register_static(&exynos4412_cmu_info);
++}
++
++type_init(exynos4412_cmu_register)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index ea824f4..5e969ee 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -64,7 +64,7 @@ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+-  'exynos4412_pmu.c'))
++  'exynos4412_pmu.c', 'exynos4412_cmu.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 2a910db..7c89505 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -446,3 +446,7 @@ iommu_testdev_dma_armed(bool armed) "armed=%d"
+ # exynos4412_pmu.c
+ exynos4412_pmu_read(uint64_t offset, uint32_t val) "0x%04" PRIx64 " -> 0x%08" PRIx32
+ exynos4412_pmu_write(uint64_t offset, uint64_t val) "0x%04" PRIx64 " <- 0x%08" PRIx64
++
++# exynos4412_cmu.c
++exynos4412_cmu_read(uint64_t offset, uint32_t val) "0x%05" PRIx64 " -> 0x%08" PRIx32
++exynos4412_cmu_write(uint64_t offset, uint64_t val) "0x%05" PRIx64 " <- 0x%08" PRIx64

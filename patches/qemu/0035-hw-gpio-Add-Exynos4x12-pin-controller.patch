@@ -1,0 +1,634 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:40:00 +0100
+Subject: [PATCH] hw/gpio: Add Exynos4x12 pin controller
+
+The Exynos4212/4412 have four GPIO and pin mux blocks.  Model their bank
+registers (function, data, pull, drive, power-down) with the bank
+layout of each block, and their external interrupts: EINTG banks raise a
+shared GPIO interrupt decoded through the service register, the gpx0-3
+banks raise wake-up interrupts, one per pin for gpx0/gpx1 and a shared
+one for gpx2/gpx3.  Level and edge triggers, masks and write-one-to-clear
+pending bits work as Linux's pinctrl-exynos driver expects.
+
+Input pins read what is driven on the device's GPIO inputs, or their
+pull when nothing drives them.  The GPIO outputs carry what the SoC
+drives on each pin (the data bit, or the pull when released), so that a
+board can wire open-drain lines such as bit-banged I2C.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/gpio/exynos4x12_pinctrl.c         | 509 +++++++++++++++++++++++++++
+ hw/gpio/meson.build                  |   1 +
+ hw/gpio/trace-events                 |   5 +
+ include/hw/gpio/exynos4x12_pinctrl.h |  62 ++++
+ 4 files changed, 577 insertions(+)
+ create mode 100644 hw/gpio/exynos4x12_pinctrl.c
+ create mode 100644 include/hw/gpio/exynos4x12_pinctrl.h
+
+diff --git a/hw/gpio/exynos4x12_pinctrl.c b/hw/gpio/exynos4x12_pinctrl.c
+new file mode 100644
+index 0000000..d578780
+--- /dev/null
++++ b/hw/gpio/exynos4x12_pinctrl.c
+@@ -0,0 +1,509 @@
++/*
++ * Samsung Exynos4x12 pin controller (GPIO, pin mux and external interrupts)
++ *
++ * The Exynos4212/4412 have four of these blocks.  Each bank of up to
++ * eight pins has a function (CON), data (DAT), pull (PUD), drive (DRV)
++ * and power-down registers.  Banks marked EINTG can raise "GPIO"
++ * interrupts that share one line and are decoded through the service
++ * register (SVC); the gpx0-gpx3 banks raise wake-up interrupts, one line
++ * per pin for gpx0/gpx1 and one shared line for gpx2/gpx3.
++ *
++ * Pins configured as inputs read the level driven through the device's
++ * GPIO inputs, or their pull when nothing drives them.  The GPIO outputs
++ * carry what the SoC puts on each pin: the data bit for outputs, the pull
++ * for released pins.  An open-drain line such as a bit-banged I2C bus is
++ * wired by feeding an output to the far end and its level back to the
++ * matching input.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/gpio/exynos4x12_pinctrl.h"
++#include "migration/vmstate.h"
++#include "trace.h"
++
++enum {
++    EINT_NONE,
++    EINT_GPIO,
++    EINT_WKUP,
++};
++
++struct Exynos4x12PinBank {
++    const char *name;
++    uint16_t offset;
++    uint8_t npins;
++    uint8_t eint;
++    uint8_t eint_offset;
++};
++
++#define BANK_EINTG(n, off, name, eoff) { name, off, n, EINT_GPIO, eoff }
++#define BANK_EINTN(n, off, name)       { name, off, n, EINT_NONE, 0 }
++#define BANK_EINTW(n, off, name, eoff) { name, off, n, EINT_WKUP, eoff }
++
++/* Same order as the Linux driver: the service register depends on it */
++static const Exynos4x12PinBank exynos4x12_banks0[] = {
++    BANK_EINTG(8, 0x000, "gpa0", 0x00),
++    BANK_EINTG(6, 0x020, "gpa1", 0x04),
++    BANK_EINTG(8, 0x040, "gpb",  0x08),
++    BANK_EINTG(5, 0x060, "gpc0", 0x0c),
++    BANK_EINTG(5, 0x080, "gpc1", 0x10),
++    BANK_EINTG(4, 0x0a0, "gpd0", 0x14),
++    BANK_EINTG(4, 0x0c0, "gpd1", 0x18),
++    BANK_EINTG(8, 0x180, "gpf0", 0x30),
++    BANK_EINTG(8, 0x1a0, "gpf1", 0x34),
++    BANK_EINTG(8, 0x1c0, "gpf2", 0x38),
++    BANK_EINTG(6, 0x1e0, "gpf3", 0x3c),
++    BANK_EINTG(8, 0x240, "gpj0", 0x40),
++    BANK_EINTG(5, 0x260, "gpj1", 0x44),
++};
++
++static const Exynos4x12PinBank exynos4x12_banks1[] = {
++    BANK_EINTG(7, 0x040, "gpk0", 0x08),
++    BANK_EINTG(7, 0x060, "gpk1", 0x0c),
++    BANK_EINTG(7, 0x080, "gpk2", 0x10),
++    BANK_EINTG(7, 0x0a0, "gpk3", 0x14),
++    BANK_EINTG(7, 0x0c0, "gpl0", 0x18),
++    BANK_EINTG(2, 0x0e0, "gpl1", 0x1c),
++    BANK_EINTG(8, 0x100, "gpl2", 0x20),
++    BANK_EINTG(8, 0x260, "gpm0", 0x24),
++    BANK_EINTG(7, 0x280, "gpm1", 0x28),
++    BANK_EINTG(5, 0x2a0, "gpm2", 0x2c),
++    BANK_EINTG(8, 0x2c0, "gpm3", 0x30),
++    BANK_EINTG(8, 0x2e0, "gpm4", 0x34),
++    BANK_EINTN(6, 0x120, "gpy0"),
++    BANK_EINTN(4, 0x140, "gpy1"),
++    BANK_EINTN(6, 0x160, "gpy2"),
++    BANK_EINTN(8, 0x180, "gpy3"),
++    BANK_EINTN(8, 0x1a0, "gpy4"),
++    BANK_EINTN(8, 0x1c0, "gpy5"),
++    BANK_EINTN(8, 0x1e0, "gpy6"),
++    BANK_EINTW(8, 0xc00, "gpx0", 0x00),
++    BANK_EINTW(8, 0xc20, "gpx1", 0x04),
++    BANK_EINTW(8, 0xc40, "gpx2", 0x08),
++    BANK_EINTW(8, 0xc60, "gpx3", 0x0c),
++};
++
++static const Exynos4x12PinBank exynos4x12_banks2[] = {
++    BANK_EINTG(7, 0x000, "gpz", 0x00),
++};
++
++static const Exynos4x12PinBank exynos4x12_banks3[] = {
++    BANK_EINTG(8, 0x000, "gpv0", 0x00),
++    BANK_EINTG(8, 0x020, "gpv1", 0x04),
++    BANK_EINTG(8, 0x040, "gpv2", 0x08),
++    BANK_EINTG(8, 0x060, "gpv3", 0x0c),
++    BANK_EINTG(2, 0x080, "gpv4", 0x10),
++};
++
++static const struct {
++    const Exynos4x12PinBank *banks;
++    int nbanks;
++} exynos4x12_controllers[] = {
++    { exynos4x12_banks0, ARRAY_SIZE(exynos4x12_banks0) },
++    { exynos4x12_banks1, ARRAY_SIZE(exynos4x12_banks1) },
++    { exynos4x12_banks2, ARRAY_SIZE(exynos4x12_banks2) },
++    { exynos4x12_banks3, ARRAY_SIZE(exynos4x12_banks3) },
++};
++
++/* Bank registers */
++#define GPIO_CON        0x00
++#define GPIO_DAT        0x04
++#define GPIO_PUD        0x08
++
++#define PIN_FUNC_INPUT  0x0
++#define PIN_FUNC_OUTPUT 0x1
++#define PIN_FUNC_EINT   0xf
++#define PIN_PULL_DOWN   0x1
++
++/* External interrupt registers */
++#define GPIO_ECON       0x700
++#define GPIO_EMASK      0x900
++#define GPIO_EPEND      0xa00
++#define GPIO_SVC        0xb08
++#define WKUP_ECON       0xe00
++#define WKUP_EMASK      0xf00
++#define WKUP_EPEND      0xf40
++
++#define EINT_LEVEL_LOW      0
++#define EINT_LEVEL_HIGH     1
++#define EINT_EDGE_FALLING   2
++#define EINT_EDGE_RISING    3
++#define EINT_EDGE_BOTH      4
++
++static inline uint32_t *pinctrl_reg(Exynos4x12PinctrlState *s, hwaddr off)
++{
++    return &s->reg[off >> 2];
++}
++
++static hwaddr eint_base(const Exynos4x12PinBank *b, hwaddr gpio, hwaddr wkup)
++{
++    return (b->eint == EINT_WKUP ? wkup : gpio) + b->eint_offset;
++}
++
++static unsigned pin_func(Exynos4x12PinctrlState *s,
++                         const Exynos4x12PinBank *b, int pin)
++{
++    return (*pinctrl_reg(s, b->offset + GPIO_CON) >> (4 * pin)) & 0xf;
++}
++
++static int pin_pull(Exynos4x12PinctrlState *s, const Exynos4x12PinBank *b,
++                    int pin)
++{
++    /* Undriven pins follow their pull; floating ones read high */
++    return ((*pinctrl_reg(s, b->offset + GPIO_PUD) >> (2 * pin)) & 3) !=
++           PIN_PULL_DOWN;
++}
++
++/* The level the SoC puts on a pin: its output, or the pull if released */
++static int pin_drive(Exynos4x12PinctrlState *s, int bank, int pin)
++{
++    const Exynos4x12PinBank *b = &s->banks[bank];
++
++    if (pin_func(s, b, pin) == PIN_FUNC_OUTPUT) {
++        return (*pinctrl_reg(s, b->offset + GPIO_DAT) >> pin) & 1;
++    }
++    return pin_pull(s, b, pin);
++}
++
++/* The level on a pin, as the SoC reads it back */
++static int pin_level(Exynos4x12PinctrlState *s, int bank, int pin)
++{
++    const Exynos4x12PinBank *b = &s->banks[bank];
++
++    if (pin_func(s, b, pin) == PIN_FUNC_OUTPUT) {
++        return (*pinctrl_reg(s, b->offset + GPIO_DAT) >> pin) & 1;
++    }
++    if (s->ext_driven[bank] & BIT(pin)) {
++        return (s->ext_level[bank] >> pin) & 1;
++    }
++    return pin_pull(s, b, pin);
++}
++
++static uint32_t bank_active(Exynos4x12PinctrlState *s,
++                            const Exynos4x12PinBank *b)
++{
++    uint32_t pend = *pinctrl_reg(s, eint_base(b, GPIO_EPEND, WKUP_EPEND));
++    uint32_t mask = *pinctrl_reg(s, eint_base(b, GPIO_EMASK, WKUP_EMASK));
++
++    return pend & ~mask & MAKE_64BIT_MASK(0, b->npins);
++}
++
++static void exynos4x12_pinctrl_update(Exynos4x12PinctrlState *s, bool edges)
++{
++    bool gpio_irq = false, wkup_mux = false;
++    int bank, pin;
++
++    for (bank = 0; bank < s->nbanks; bank++) {
++        const Exynos4x12PinBank *b = &s->banks[bank];
++        uint32_t *pend = NULL;
++        uint32_t econ = 0;
++        uint32_t active;
++
++        if (b->eint != EINT_NONE) {
++            pend = pinctrl_reg(s, eint_base(b, GPIO_EPEND, WKUP_EPEND));
++            econ = *pinctrl_reg(s, eint_base(b, GPIO_ECON, WKUP_ECON));
++        }
++
++        for (pin = 0; pin < b->npins; pin++) {
++            int old = (s->level[bank] >> pin) & 1;
++            int new = pin_level(s, bank, pin);
++            bool fire = false;
++
++            if (pend && pin_func(s, b, pin) == PIN_FUNC_EINT) {
++                switch ((econ >> (4 * pin)) & 7) {
++                case EINT_LEVEL_LOW:
++                    fire = !new;
++                    break;
++                case EINT_LEVEL_HIGH:
++                    fire = new;
++                    break;
++                case EINT_EDGE_FALLING:
++                    fire = edges && old && !new;
++                    break;
++                case EINT_EDGE_RISING:
++                    fire = edges && !old && new;
++                    break;
++                default:
++                    fire = edges && old != new;
++                    break;
++                }
++                if (fire) {
++                    *pend |= BIT(pin);
++                }
++            }
++            if (old != new) {
++                s->level[bank] ^= BIT(pin);
++                trace_exynos4x12_pinctrl_pin(s->id, b->name, pin, new);
++            }
++            if (((s->drive[bank] >> pin) & 1) != pin_drive(s, bank, pin)) {
++                s->drive[bank] ^= BIT(pin);
++                qemu_set_irq(s->out[bank * EXYNOS4X12_PINS_PER_BANK + pin],
++                             (s->drive[bank] >> pin) & 1);
++            }
++        }
++
++        if (b->eint == EINT_NONE) {
++            continue;
++        }
++        active = bank_active(s, b);
++        if (b->eint == EINT_GPIO) {
++            gpio_irq |= active != 0;
++        } else if (b->eint_offset < 0x08) {
++            int first = (b->eint_offset / 4) * EXYNOS4X12_PINS_PER_BANK;
++
++            for (pin = 0; pin < b->npins; pin++) {
++                qemu_set_irq(s->irq[EXYNOS4X12_PINCTRL_IRQ_WKUP(first + pin)],
++                             (active >> pin) & 1);
++            }
++        } else {
++            wkup_mux |= active != 0;
++        }
++    }
++
++    qemu_set_irq(s->irq[EXYNOS4X12_PINCTRL_IRQ_GPIO], gpio_irq);
++    qemu_set_irq(s->irq[EXYNOS4X12_PINCTRL_IRQ_WKUP_MUX], wkup_mux);
++}
++
++static uint32_t exynos4x12_pinctrl_svc(Exynos4x12PinctrlState *s)
++{
++    int bank;
++
++    for (bank = 0; bank < s->nbanks; bank++) {
++        const Exynos4x12PinBank *b = &s->banks[bank];
++        uint32_t active;
++
++        if (b->eint != EINT_GPIO) {
++            continue;
++        }
++        active = bank_active(s, b);
++        if (active) {
++            return ((bank + 1) << 3) | ctz32(active);
++        }
++    }
++    return 0;
++}
++
++static int exynos4x12_pinctrl_find_bank(Exynos4x12PinctrlState *s,
++                                        hwaddr offset)
++{
++    int bank;
++
++    for (bank = 0; bank < s->nbanks; bank++) {
++        if (offset >= s->banks[bank].offset &&
++            offset < s->banks[bank].offset + 0x20) {
++            return bank;
++        }
++    }
++    return -1;
++}
++
++static bool exynos4x12_pinctrl_is_pend(Exynos4x12PinctrlState *s,
++                                       hwaddr offset)
++{
++    return (offset >= GPIO_EPEND && offset < GPIO_EPEND + 0x100) ||
++           (offset >= WKUP_EPEND && offset < WKUP_EPEND + 0x10);
++}
++
++static uint64_t exynos4x12_pinctrl_read(void *opaque, hwaddr offset,
++                                        unsigned size)
++{
++    Exynos4x12PinctrlState *s = opaque;
++    uint32_t val;
++    int bank = exynos4x12_pinctrl_find_bank(s, offset);
++
++    if (bank >= 0 && offset - s->banks[bank].offset == GPIO_DAT) {
++        int pin;
++
++        val = 0;
++        for (pin = 0; pin < s->banks[bank].npins; pin++) {
++            val |= pin_level(s, bank, pin) << pin;
++        }
++    } else if (offset == GPIO_SVC) {
++        val = exynos4x12_pinctrl_svc(s);
++    } else {
++        val = *pinctrl_reg(s, offset);
++    }
++    trace_exynos4x12_pinctrl_read(s->id, offset, val);
++    return val;
++}
++
++static void exynos4x12_pinctrl_write(void *opaque, hwaddr offset,
++                                     uint64_t val, unsigned size)
++{
++    Exynos4x12PinctrlState *s = opaque;
++
++    trace_exynos4x12_pinctrl_write(s->id, offset, val);
++
++    if (offset == GPIO_SVC) {
++        return;
++    }
++    if (exynos4x12_pinctrl_is_pend(s, offset)) {
++        /* Write one to clear; level interrupts come back if still active */
++        *pinctrl_reg(s, offset) &= ~val;
++    } else {
++        *pinctrl_reg(s, offset) = val;
++    }
++    exynos4x12_pinctrl_update(s, false);
++}
++
++static const MemoryRegionOps exynos4x12_pinctrl_ops = {
++    .read = exynos4x12_pinctrl_read,
++    .write = exynos4x12_pinctrl_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4x12_pinctrl_set_input(void *opaque, int n, int level)
++{
++    Exynos4x12PinctrlState *s = opaque;
++    int bank = n / EXYNOS4X12_PINS_PER_BANK;
++    int pin = n % EXYNOS4X12_PINS_PER_BANK;
++
++    if (bank >= s->nbanks || pin >= s->banks[bank].npins) {
++        return;
++    }
++    s->ext_driven[bank] |= BIT(pin);
++    if (level) {
++        s->ext_level[bank] |= BIT(pin);
++    } else {
++        s->ext_level[bank] &= ~BIT(pin);
++    }
++    exynos4x12_pinctrl_update(s, true);
++}
++
++int exynos4x12_pinctrl_pin_index(DeviceState *dev, const char *bank, int pin)
++{
++    Exynos4x12PinctrlState *s = EXYNOS4X12_PINCTRL(dev);
++    int i;
++
++    for (i = 0; i < s->nbanks; i++) {
++        if (!strcmp(s->banks[i].name, bank)) {
++            assert(pin < s->banks[i].npins);
++            return i * EXYNOS4X12_PINS_PER_BANK + pin;
++        }
++    }
++    g_assert_not_reached();
++}
++
++static void exynos4x12_pinctrl_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4x12PinctrlState *s = EXYNOS4X12_PINCTRL(obj);
++    int bank, pin;
++
++    memset(s->reg, 0, sizeof(s->reg));
++    /* All external interrupts start masked */
++    memset(pinctrl_reg(s, GPIO_EMASK), 0xff, 0x100);
++    memset(pinctrl_reg(s, WKUP_EMASK), 0xff, 0x10);
++
++    /* Take the levels as they are without raising anything */
++    for (bank = 0; bank < s->nbanks; bank++) {
++        s->level[bank] = 0;
++        s->drive[bank] = 0;
++        for (pin = 0; pin < s->banks[bank].npins; pin++) {
++            s->level[bank] |= pin_level(s, bank, pin) << pin;
++            s->drive[bank] |= pin_drive(s, bank, pin) << pin;
++        }
++    }
++}
++
++static void exynos4x12_pinctrl_reset_exit(Object *obj, ResetType type)
++{
++    Exynos4x12PinctrlState *s = EXYNOS4X12_PINCTRL(obj);
++    int bank, pin;
++
++    /* Let the outputs know the levels after reset */
++    for (bank = 0; bank < s->nbanks; bank++) {
++        for (pin = 0; pin < s->banks[bank].npins; pin++) {
++            qemu_set_irq(s->out[bank * EXYNOS4X12_PINS_PER_BANK + pin],
++                         (s->drive[bank] >> pin) & 1);
++        }
++    }
++    exynos4x12_pinctrl_update(s, false);
++}
++
++static void exynos4x12_pinctrl_realize(DeviceState *dev, Error **errp)
++{
++    Exynos4x12PinctrlState *s = EXYNOS4X12_PINCTRL(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    int i;
++
++    if (s->id >= ARRAY_SIZE(exynos4x12_controllers)) {
++        error_setg(errp, "id must be 0 to %zu",
++                   ARRAY_SIZE(exynos4x12_controllers) - 1);
++        return;
++    }
++    s->banks = exynos4x12_controllers[s->id].banks;
++    s->nbanks = exynos4x12_controllers[s->id].nbanks;
++    assert(s->nbanks <= EXYNOS4X12_PINCTRL_MAX_BANKS);
++
++    memory_region_init_io(&s->iomem, OBJECT(dev), &exynos4x12_pinctrl_ops, s,
++                          TYPE_EXYNOS4X12_PINCTRL, EXYNOS4X12_PINCTRL_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    for (i = 0; i < EXYNOS4X12_PINCTRL_NUM_IRQS; i++) {
++        sysbus_init_irq(sbd, &s->irq[i]);
++    }
++    qdev_init_gpio_in(dev, exynos4x12_pinctrl_set_input,
++                      s->nbanks * EXYNOS4X12_PINS_PER_BANK);
++    qdev_init_gpio_out(dev, s->out, s->nbanks * EXYNOS4X12_PINS_PER_BANK);
++}
++
++static const VMStateDescription exynos4x12_pinctrl_vmstate = {
++    .name = TYPE_EXYNOS4X12_PINCTRL,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4x12PinctrlState,
++                             EXYNOS4X12_PINCTRL_SIZE / 4),
++        VMSTATE_UINT8_ARRAY(ext_level, Exynos4x12PinctrlState,
++                            EXYNOS4X12_PINCTRL_MAX_BANKS),
++        VMSTATE_UINT8_ARRAY(ext_driven, Exynos4x12PinctrlState,
++                            EXYNOS4X12_PINCTRL_MAX_BANKS),
++        VMSTATE_UINT8_ARRAY(level, Exynos4x12PinctrlState,
++                            EXYNOS4X12_PINCTRL_MAX_BANKS),
++        VMSTATE_UINT8_ARRAY(drive, Exynos4x12PinctrlState,
++                            EXYNOS4X12_PINCTRL_MAX_BANKS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property exynos4x12_pinctrl_properties[] = {
++    DEFINE_PROP_UINT32("id", Exynos4x12PinctrlState, id, 0),
++};
++
++static void exynos4x12_pinctrl_class_init(ObjectClass *klass,
++                                          const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = exynos4x12_pinctrl_realize;
++    dc->vmsd = &exynos4x12_pinctrl_vmstate;
++    rc->phases.hold = exynos4x12_pinctrl_reset_hold;
++    rc->phases.exit = exynos4x12_pinctrl_reset_exit;
++    device_class_set_props(dc, exynos4x12_pinctrl_properties);
++}
++
++static const TypeInfo exynos4x12_pinctrl_info = {
++    .name          = TYPE_EXYNOS4X12_PINCTRL,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4x12PinctrlState),
++    .class_init    = exynos4x12_pinctrl_class_init,
++};
++
++static void exynos4x12_pinctrl_register(void)
++{
++    type_register_static(&exynos4x12_pinctrl_info);
++}
++
++type_init(exynos4x12_pinctrl_register)
+diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
+index 57470e0..6a63ec5 100644
+--- a/hw/gpio/meson.build
++++ b/hw/gpio/meson.build
+@@ -20,3 +20,4 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_gpio.c'))
+ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_sgpio.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_GPIO', if_true: files('sifive_gpio.c'))
+ system_ss.add(when: 'CONFIG_PCF8574', if_true: files('pcf8574.c'))
++system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4x12_pinctrl.c'))
+diff --git a/hw/gpio/trace-events b/hw/gpio/trace-events
+index cea896b..714ac79 100644
+--- a/hw/gpio/trace-events
++++ b/hw/gpio/trace-events
+@@ -46,3 +46,8 @@ stm32l4x5_gpio_read(char *gpio, uint64_t addr) "GPIO%s addr: 0x%" PRIx64 " "
+ stm32l4x5_gpio_write(char *gpio, uint64_t addr, uint64_t data) "GPIO%s addr: 0x%" PRIx64 " val: 0x%" PRIx64 ""
+ stm32l4x5_gpio_update_idr(char *gpio, uint32_t old_idr, uint32_t new_idr) "GPIO%s from: 0x%x to: 0x%x"
+ stm32l4x5_gpio_pins(char *gpio, uint16_t disconnected, uint16_t high) "GPIO%s disconnected pins: 0x%x levels: 0x%x"
++
++# exynos4x12_pinctrl.c
++exynos4x12_pinctrl_read(uint32_t id, uint64_t offset, uint32_t val) "pinctrl%u 0x%03" PRIx64 " -> 0x%08" PRIx32
++exynos4x12_pinctrl_write(uint32_t id, uint64_t offset, uint64_t val) "pinctrl%u 0x%03" PRIx64 " <- 0x%08" PRIx64
++exynos4x12_pinctrl_pin(uint32_t id, const char *bank, int pin, int level) "pinctrl%u %s-%d = %d"
+diff --git a/include/hw/gpio/exynos4x12_pinctrl.h b/include/hw/gpio/exynos4x12_pinctrl.h
+new file mode 100644
+index 0000000..6cca735
+--- /dev/null
++++ b/include/hw/gpio/exynos4x12_pinctrl.h
+@@ -0,0 +1,62 @@
++/*
++ * Samsung Exynos4x12 pin controller (GPIO, pin mux and external interrupts)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_GPIO_EXYNOS4X12_PINCTRL_H
++#define HW_GPIO_EXYNOS4X12_PINCTRL_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_EXYNOS4X12_PINCTRL "exynos4x12.pinctrl"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4x12PinctrlState, EXYNOS4X12_PINCTRL)
++
++#define EXYNOS4X12_PINCTRL_SIZE     0x1000
++#define EXYNOS4X12_PINCTRL_MAX_BANKS 24
++#define EXYNOS4X12_PINS_PER_BANK    8
++
++/*
++ * Sysbus IRQs: 0 is the GPIO interrupt shared by all EINTG banks; on the
++ * controller with the wake-up banks, 1-16 are the per-pin interrupts of
++ * gpx0 and gpx1 and 17 the shared one of gpx2 and gpx3.
++ */
++#define EXYNOS4X12_PINCTRL_IRQ_GPIO     0
++#define EXYNOS4X12_PINCTRL_IRQ_WKUP(n)  (1 + (n))
++#define EXYNOS4X12_PINCTRL_IRQ_WKUP_MUX 17
++#define EXYNOS4X12_PINCTRL_NUM_IRQS     18
++
++typedef struct Exynos4x12PinBank Exynos4x12PinBank;
++
++struct Exynos4x12PinctrlState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t reg[EXYNOS4X12_PINCTRL_SIZE / 4];
++    /* Levels driven from outside, and which pins are driven at all */
++    uint8_t ext_level[EXYNOS4X12_PINCTRL_MAX_BANKS];
++    uint8_t ext_driven[EXYNOS4X12_PINCTRL_MAX_BANKS];
++    /* Last pin levels, to detect edges, and last levels driven out */
++    uint8_t level[EXYNOS4X12_PINCTRL_MAX_BANKS];
++    uint8_t drive[EXYNOS4X12_PINCTRL_MAX_BANKS];
++
++    qemu_irq irq[EXYNOS4X12_PINCTRL_NUM_IRQS];
++    qemu_irq out[EXYNOS4X12_PINCTRL_MAX_BANKS * EXYNOS4X12_PINS_PER_BANK];
++
++    uint32_t id;
++    const Exynos4x12PinBank *banks;
++    int nbanks;
++};
++
++/*
++ * GPIO lines of the device: input @n drives pin n from outside, output @n
++ * carries the level the SoC drives on pin n (its pull when released).
++ * n is bank * 8 + pin, with banks numbered in the order of the Linux
++ * driver; use the helper to look a pin up by name, e.g. ("gpx3", 4).
++ */
++int exynos4x12_pinctrl_pin_index(DeviceState *dev, const char *bank, int pin);
++
++#endif

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:32:57 +0100
+Subject: [PATCH] hw/misc/qcom_apq8064_clk: Leave the DSI1 clocks on the DSI1
+ PLL
+
+Linux sets the DSI pixel clock rate without changing its parent, so the
+pixel, byte, escape and DSI source clocks of DSI1 must already select
+the DSI1 PLL, as the boot loader leaves them after showing its logo on
+the panel.  With PXO selected, setting the 155 MHz pixel clock of the
+Nexus 7 panel fails:
+
+  dsi_link_clk_set_rate_v2: Failed to set rate pixel clk, -22
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_apq8064_clk.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+index 7dc81b8..7ebc034 100644
+--- a/hw/misc/qcom_apq8064_clk.c
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -161,6 +161,11 @@ static const QcomClkReset gcc_resets[] = {
+ static const QcomClkReset mmcc_resets[] = {
+     { 0x031c, PLL_RUNNING }, { 0x0320, 29 }, { 0x0324, 17 }, { 0x0328, 27 },
+     { 0x0338, PLL_RUNNING }, { 0x033c, 36 }, { 0x0340, 1 }, { 0x0344, 9 },
++    /* DSI1 clocks from the DSI1 PLL, as a boot loader showing a logo leaves */
++    { 0x0054, 3 },          /* dsi1_src: DSI1 PLL */
++    { 0x00b0, 1 },          /* dsi1_byte_src: DSI1 PLL byte clock */
++    { 0x011c, 1 },          /* dsi1_esc_src: DSI1 PLL byte clock */
++    { 0x0138, 3 },          /* dsi1_pixel_src: DSI1 PLL */
+ };
+ 
+ static const QcomClkReset lcc_resets[] = {

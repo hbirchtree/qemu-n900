@@ -1,0 +1,524 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:16:14 +0100
+Subject: [PATCH] hw/sd: Add the Qualcomm SDCC (PL180 derivative)
+
+Qualcomm's SD card controller in MSM8960/APQ8064 keeps the register
+layout of ARM's PL180 MultiMedia Card Interface, with a 16-word FIFO, a
+24-bit data length, the block size in DATACTRL[15:4] and a "data
+command" flag in the command register.  Linux drives it with the mmci
+driver ("arm,pl18x" with the Qualcomm peripheral ID 0x00051180).
+
+The existing pl181 model is a PL181 with a 16-bit data length and a
+workaround for an old Linux; rather than grow variants there, add a
+small model of its own: data moves by programmed I/O through the FIFO,
+the FIFO status bits follow the PL180's, commands and data complete at
+once.  The BAM DMA engine next to it is not modelled; Linux then falls
+back to programmed I/O.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/sd/Kconfig             |   4 +
+ hw/sd/meson.build         |   1 +
+ hw/sd/qcom_sdcc.c         | 403 ++++++++++++++++++++++++++++++++++++++
+ hw/sd/trace-events        |   4 +
+ include/hw/sd/qcom_sdcc.h |  46 +++++
+ 5 files changed, 458 insertions(+)
+ create mode 100644 hw/sd/qcom_sdcc.c
+ create mode 100644 include/hw/sd/qcom_sdcc.h
+
+diff --git a/hw/sd/Kconfig b/hw/sd/Kconfig
+index 247934e..73efc19 100644
+--- a/hw/sd/Kconfig
++++ b/hw/sd/Kconfig
+@@ -27,3 +27,7 @@ config CADENCE_SDHCI
+ config DW_MMC
+     bool
+     select SD
++
++config QCOM_SDCC
++    bool
++    select SD
+diff --git a/hw/sd/meson.build b/hw/sd/meson.build
+index 27f25e5..eb69949 100644
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -12,3 +12,4 @@ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-sdhost.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_sdhci.c'))
+ system_ss.add(when: 'CONFIG_CADENCE_SDHCI', if_true: files('cadence_sdhci.c'))
+ system_ss.add(when: 'CONFIG_DW_MMC', if_true: files('dw_mmc.c'))
++system_ss.add(when: 'CONFIG_QCOM_SDCC', if_true: files('qcom_sdcc.c'))
+diff --git a/hw/sd/qcom_sdcc.c b/hw/sd/qcom_sdcc.c
+new file mode 100644
+index 0000000..fb4360f
+--- /dev/null
++++ b/hw/sd/qcom_sdcc.c
+@@ -0,0 +1,403 @@
++/*
++ * Qualcomm SD card controller (SDCC), the PL180 derivative of MSM8960/APQ8064
++ *
++ * Qualcomm's SDCC keeps the register layout of ARM's PL180 MultiMedia
++ * Card Interface, with a 16-word FIFO, a 24-bit data length, the block
++ * size in DATACTRL[15:4] and a "data command" flag in the command
++ * register.  Linux's mmci driver ("arm,pl18x" with the Qualcomm
++ * peripheral ID) drives it; data moves by programmed I/O through the
++ * FIFO, the BAM DMA engine next to it is not modelled.  Commands and
++ * data complete at once.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/sd/qcom_sdcc.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define SDCC_POWER          0x00
++#define SDCC_CLOCK          0x04
++#define SDCC_ARGUMENT       0x08
++#define SDCC_COMMAND        0x0c
++#define SDCC_RESPCMD        0x10
++#define SDCC_RESPONSE0      0x14
++#define SDCC_RESPONSE3      0x20
++#define SDCC_DATATIMER      0x24
++#define SDCC_DATALENGTH     0x28
++#define SDCC_DATACTRL       0x2c
++#define SDCC_DATACNT        0x30
++#define SDCC_STATUS         0x34
++#define SDCC_CLEAR          0x38
++#define SDCC_MASK0          0x3c
++#define SDCC_MASK1          0x40
++#define SDCC_FIFOCNT        0x48
++#define SDCC_FIFO           0x80
++#define SDCC_FIFO_END       0xbc
++#define SDCC_PERIPH_ID0     0xfe0
++
++#define CMD_INDEX           0x3f
++#define CMD_RESPONSE        BIT(6)
++#define CMD_LONGRSP         BIT(7)
++#define CMD_ENABLE          BIT(10)
++
++#define DATA_ENABLE         BIT(0)
++#define DATA_DIRECTION      BIT(1)  /* card to controller */
++
++#define ST_CMDCRCFAIL       BIT(0)
++#define ST_CMDTIMEOUT       BIT(2)
++#define ST_CMDRESPEND       BIT(6)
++#define ST_CMDSENT          BIT(7)
++#define ST_DATAEND          BIT(8)
++#define ST_DATABLOCKEND     BIT(10)
++#define ST_TXACTIVE         BIT(12)
++#define ST_RXACTIVE         BIT(13)
++#define ST_TXFIFOHALFEMPTY  BIT(14)
++#define ST_RXFIFOHALFFULL   BIT(15)
++#define ST_TXFIFOFULL       BIT(16)
++#define ST_RXFIFOFULL       BIT(17)
++#define ST_TXFIFOEMPTY      BIT(18)
++#define ST_RXFIFOEMPTY      BIT(19)
++#define ST_TXDATAAVLBL      BIT(20)
++#define ST_RXDATAAVLBL      BIT(21)
++#define ST_FIFO_BITS        (0x3f << 16 | 0xf << 12)
++#define ST_CLEARABLE        0x7ff
++
++#define FIFO_HALF           (QCOM_SDCC_FIFO_WORDS / 2)
++
++/* PL180 r0 with Qualcomm's manufacturer code, and the PrimeCell ID */
++static const uint8_t qcom_sdcc_id[8] = {
++    0x80, 0x11, 0x05, 0x00, 0x0d, 0xf0, 0x05, 0xb1
++};
++
++static void qcom_sdcc_update(QcomSdccState *s)
++{
++    qemu_set_irq(s->irq, !!(s->status & (s->mask[0] | s->mask[1])));
++}
++
++static void qcom_sdcc_fifo_push(QcomSdccState *s, uint32_t value)
++{
++    if (s->fifo_len < QCOM_SDCC_FIFO_WORDS) {
++        s->fifo[(s->fifo_pos + s->fifo_len) % QCOM_SDCC_FIFO_WORDS] = value;
++        s->fifo_len++;
++    }
++}
++
++static uint32_t qcom_sdcc_fifo_pop(QcomSdccState *s)
++{
++    uint32_t value;
++
++    if (!s->fifo_len) {
++        return 0;
++    }
++    value = s->fifo[s->fifo_pos];
++    s->fifo_pos = (s->fifo_pos + 1) % QCOM_SDCC_FIFO_WORDS;
++    s->fifo_len--;
++    return value;
++}
++
++/* Move data between card and FIFO, then recompute the FIFO status */
++static void qcom_sdcc_run(QcomSdccState *s)
++{
++    bool active = (s->datactrl & DATA_ENABLE) && s->data_started;
++    bool is_read = s->datactrl & DATA_DIRECTION;
++    uint32_t bits = 0;
++
++    if (active && is_read) {
++        while (s->datacnt && s->fifo_len < QCOM_SDCC_FIFO_WORDS &&
++               sdbus_data_ready(&s->sdbus)) {
++            uint32_t value = 0;
++            int n;
++
++            for (n = 0; n < 4 && s->datacnt; n++, s->datacnt--) {
++                value |= (uint32_t)sdbus_read_byte(&s->sdbus) << (8 * n);
++            }
++            qcom_sdcc_fifo_push(s, value);
++        }
++    } else if (active) {
++        while (s->datacnt && s->fifo_len) {
++            uint32_t value = qcom_sdcc_fifo_pop(s);
++            int n;
++
++            for (n = 0; n < 4 && s->datacnt; n++, s->datacnt--) {
++                sdbus_write_byte(&s->sdbus, value >> (8 * n));
++            }
++        }
++    }
++
++    s->status &= ~ST_FIFO_BITS;
++    if (!active) {
++        return;
++    }
++    if (!s->datacnt && !s->fifo_len) {
++        /* all data moved: the data path goes idle */
++        s->datactrl &= ~DATA_ENABLE;
++        s->data_started = false;
++        s->status |= ST_DATAEND | ST_DATABLOCKEND;
++        trace_qcom_sdcc_data_end();
++        return;
++    }
++    if (is_read) {
++        bits = ST_RXACTIVE;
++        if (s->fifo_len) {
++            bits |= ST_RXDATAAVLBL;
++        } else {
++            bits |= ST_RXFIFOEMPTY;
++        }
++        if (s->fifo_len >= FIFO_HALF) {
++            bits |= ST_RXFIFOHALFFULL;
++        }
++        if (s->fifo_len == QCOM_SDCC_FIFO_WORDS) {
++            bits |= ST_RXFIFOFULL;
++        }
++    } else {
++        bits = ST_TXACTIVE;
++        if (s->fifo_len) {
++            bits |= ST_TXDATAAVLBL;
++        } else {
++            bits |= ST_TXFIFOEMPTY;
++        }
++        if (s->fifo_len <= FIFO_HALF) {
++            bits |= ST_TXFIFOHALFEMPTY;
++        }
++        if (s->fifo_len == QCOM_SDCC_FIFO_WORDS) {
++            bits |= ST_TXFIFOFULL;
++        }
++    }
++    s->status |= bits;
++}
++
++static void qcom_sdcc_command(QcomSdccState *s)
++{
++    SDRequest request;
++    uint8_t response[16];
++    size_t rlen;
++
++    request.cmd = s->cmd & CMD_INDEX;
++    request.arg = s->cmdarg;
++    rlen = sdbus_do_command(&s->sdbus, &request, response, sizeof(response));
++    trace_qcom_sdcc_command(request.cmd, request.arg, rlen);
++    s->respcmd = request.cmd;
++    if (s->cmd & CMD_RESPONSE) {
++        if (rlen == 4 && !(s->cmd & CMD_LONGRSP)) {
++            s->response[0] = ldl_be_p(&response[0]);
++            s->response[1] = s->response[2] = s->response[3] = 0;
++        } else if (rlen == 16 && (s->cmd & CMD_LONGRSP)) {
++            s->response[0] = ldl_be_p(&response[0]);
++            s->response[1] = ldl_be_p(&response[4]);
++            s->response[2] = ldl_be_p(&response[8]);
++            s->response[3] = ldl_be_p(&response[12]) & ~1;
++        } else {
++            s->status |= ST_CMDTIMEOUT;
++            return;
++        }
++        s->status |= ST_CMDRESPEND;
++    } else {
++        s->status |= ST_CMDSENT;
++    }
++    s->data_started = true;
++}
++
++static uint64_t qcom_sdcc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomSdccState *s = opaque;
++    uint32_t value;
++
++    switch (offset) {
++    case SDCC_POWER:
++        return s->power;
++    case SDCC_CLOCK:
++        return s->clock;
++    case SDCC_ARGUMENT:
++        return s->cmdarg;
++    case SDCC_COMMAND:
++        return s->cmd;
++    case SDCC_RESPCMD:
++        return s->respcmd;
++    case SDCC_RESPONSE0 ... SDCC_RESPONSE3:
++        return s->response[(offset - SDCC_RESPONSE0) / 4];
++    case SDCC_DATATIMER:
++        return s->datatimer;
++    case SDCC_DATALENGTH:
++        return s->datalength;
++    case SDCC_DATACTRL:
++        return s->datactrl;
++    case SDCC_DATACNT:
++        return s->datacnt + s->fifo_len * 4;
++    case SDCC_STATUS:
++        return s->status;
++    case SDCC_MASK0:
++        return s->mask[0];
++    case SDCC_MASK1:
++        return s->mask[1];
++    case SDCC_FIFOCNT:
++        return DIV_ROUND_UP(s->datacnt, 4) + s->fifo_len;
++    case SDCC_FIFO ... SDCC_FIFO_END:
++        value = qcom_sdcc_fifo_pop(s);
++        qcom_sdcc_run(s);
++        qcom_sdcc_update(s);
++        return value;
++    case SDCC_PERIPH_ID0 ... SDCC_PERIPH_ID0 + 0x1c:
++        return qcom_sdcc_id[(offset - SDCC_PERIPH_ID0) / 4];
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented read at 0x%" HWADDR_PRIx
++                      "\n", __func__, offset);
++        return 0;
++    }
++}
++
++static void qcom_sdcc_write(void *opaque, hwaddr offset, uint64_t value,
++                            unsigned size)
++{
++    QcomSdccState *s = opaque;
++
++    switch (offset) {
++    case SDCC_POWER:
++        s->power = value;
++        break;
++    case SDCC_CLOCK:
++        s->clock = value;
++        break;
++    case SDCC_ARGUMENT:
++        s->cmdarg = value;
++        break;
++    case SDCC_COMMAND:
++        s->cmd = value;
++        if (value & CMD_ENABLE) {
++            qcom_sdcc_command(s);
++            s->cmd &= ~CMD_ENABLE;
++        }
++        break;
++    case SDCC_DATATIMER:
++        s->datatimer = value;
++        break;
++    case SDCC_DATALENGTH:
++        s->datalength = value & 0x1ffffff;
++        break;
++    case SDCC_DATACTRL:
++        s->datactrl = value;
++        if (value & DATA_ENABLE) {
++            s->datacnt = s->datalength;
++            s->fifo_pos = s->fifo_len = 0;
++            s->status &= ~(ST_DATAEND | ST_DATABLOCKEND);
++        } else {
++            s->data_started = false;
++        }
++        break;
++    case SDCC_CLEAR:
++        s->status &= ~(value & ST_CLEARABLE);
++        break;
++    case SDCC_MASK0:
++        s->mask[0] = value;
++        break;
++    case SDCC_MASK1:
++        s->mask[1] = value;
++        break;
++    case SDCC_FIFO ... SDCC_FIFO_END:
++        qcom_sdcc_fifo_push(s, value);
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented write at 0x%" HWADDR_PRIx
++                      " value 0x%" PRIx64 "\n", __func__, offset, value);
++        return;
++    }
++    qcom_sdcc_run(s);
++    qcom_sdcc_update(s);
++}
++
++static const MemoryRegionOps qcom_sdcc_ops = {
++    .read = qcom_sdcc_read,
++    .write = qcom_sdcc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_sdcc_reset(DeviceState *dev)
++{
++    QcomSdccState *s = QCOM_SDCC(dev);
++
++    s->power = s->clock = s->cmdarg = s->cmd = s->respcmd = 0;
++    memset(s->response, 0, sizeof(s->response));
++    s->datatimer = s->datalength = s->datactrl = s->datacnt = 0;
++    s->status = 0;
++    s->mask[0] = s->mask[1] = 0;
++    s->data_started = false;
++    s->fifo_pos = s->fifo_len = 0;
++}
++
++static void qcom_sdcc_init(Object *obj)
++{
++    QcomSdccState *s = QCOM_SDCC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &qcom_sdcc_ops, s, TYPE_QCOM_SDCC,
++                          0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, DEVICE(obj),
++              "sd-bus");
++}
++
++static bool qcom_sdcc_fifo_valid(void *opaque, int version_id)
++{
++    QcomSdccState *s = opaque;
++
++    return s->fifo_pos < QCOM_SDCC_FIFO_WORDS &&
++           s->fifo_len <= QCOM_SDCC_FIFO_WORDS;
++}
++
++static const VMStateDescription vmstate_qcom_sdcc = {
++    .name = TYPE_QCOM_SDCC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(power, QcomSdccState),
++        VMSTATE_UINT32(clock, QcomSdccState),
++        VMSTATE_UINT32(cmdarg, QcomSdccState),
++        VMSTATE_UINT32(cmd, QcomSdccState),
++        VMSTATE_UINT32(respcmd, QcomSdccState),
++        VMSTATE_UINT32_ARRAY(response, QcomSdccState, 4),
++        VMSTATE_UINT32(datatimer, QcomSdccState),
++        VMSTATE_UINT32(datalength, QcomSdccState),
++        VMSTATE_UINT32(datactrl, QcomSdccState),
++        VMSTATE_UINT32(datacnt, QcomSdccState),
++        VMSTATE_UINT32(status, QcomSdccState),
++        VMSTATE_UINT32_ARRAY(mask, QcomSdccState, 2),
++        VMSTATE_BOOL(data_started, QcomSdccState),
++        VMSTATE_UINT32_ARRAY(fifo, QcomSdccState, QCOM_SDCC_FIFO_WORDS),
++        VMSTATE_UINT32(fifo_pos, QcomSdccState),
++        VMSTATE_UINT32(fifo_len, QcomSdccState),
++        VMSTATE_VALIDATE("fifo", qcom_sdcc_fifo_valid),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void qcom_sdcc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, qcom_sdcc_reset);
++    dc->vmsd = &vmstate_qcom_sdcc;
++}
++
++static const TypeInfo qcom_sdcc_info = {
++    .name = TYPE_QCOM_SDCC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomSdccState),
++    .instance_init = qcom_sdcc_init,
++    .class_init = qcom_sdcc_class_init,
++};
++
++static void qcom_sdcc_register_types(void)
++{
++    type_register_static(&qcom_sdcc_info);
++}
++
++type_init(qcom_sdcc_register_types)
+diff --git a/hw/sd/trace-events b/hw/sd/trace-events
+index 3076f66..7e80df3 100644
+--- a/hw/sd/trace-events
++++ b/hw/sd/trace-events
+@@ -84,3 +84,7 @@ dw_mmc_desc(uint64_t addr, uint32_t des0, uint32_t des1, uint32_t des2, uint32_t
+ 
+ # sdio.c
+ sdio_command(uint8_t cmd, uint32_t arg) "CMD%u arg 0x%08x"
++
++# qcom_sdcc.c
++qcom_sdcc_command(uint8_t cmd, uint32_t arg, size_t rlen) "CMD%u arg 0x%08x response %zu bytes"
++qcom_sdcc_data_end(void) ""
+diff --git a/include/hw/sd/qcom_sdcc.h b/include/hw/sd/qcom_sdcc.h
+new file mode 100644
+index 0000000..eed01c0
+--- /dev/null
++++ b/include/hw/sd/qcom_sdcc.h
+@@ -0,0 +1,46 @@
++/*
++ * Qualcomm SD card controller (SDCC), the PL180 derivative of MSM8960/APQ8064
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_SD_QCOM_SDCC_H
++#define HW_SD_QCOM_SDCC_H
++
++#include "hw/core/sysbus.h"
++#include "hw/sd/sd.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_SDCC "qcom-sdcc"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomSdccState, QCOM_SDCC)
++
++#define QCOM_SDCC_FIFO_WORDS 16
++
++struct QcomSdccState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    SDBus sdbus;
++    qemu_irq irq;
++
++    uint32_t power;
++    uint32_t clock;
++    uint32_t cmdarg;
++    uint32_t cmd;
++    uint32_t respcmd;
++    uint32_t response[4];
++    uint32_t datatimer;
++    uint32_t datalength;
++    uint32_t datactrl;
++    uint32_t datacnt;       /* bytes still to move between card and FIFO */
++    uint32_t status;
++    uint32_t mask[2];
++    bool data_started;      /* the data command has been sent */
++    uint32_t fifo[QCOM_SDCC_FIFO_WORDS];
++    uint32_t fifo_pos;
++    uint32_t fifo_len;
++};
++
++#endif /* HW_SD_QCOM_SDCC_H */

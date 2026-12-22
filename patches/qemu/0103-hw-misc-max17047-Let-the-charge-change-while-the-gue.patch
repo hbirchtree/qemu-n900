@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:32:58 +0100
+Subject: [PATCH] hw/misc/max17047: Let the charge change while the guest runs
+
+Make "charge" a QOM property that can be set after realize, so that tests
+and front ends can run the battery down (qom-set ... charge 3) and see the
+guest react, for example with its low battery light.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/max17047.c | 35 +++++++++++++++++++++++++++++++----
+ 1 file changed, 31 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/max17047.c b/hw/misc/max17047.c
+index b36f373..fa888ca 100644
+--- a/hw/misc/max17047.c
++++ b/hw/misc/max17047.c
+@@ -16,6 +16,7 @@
+ #include "qemu/osdep.h"
+ #include "qemu/module.h"
+ #include "qapi/error.h"
++#include "qapi/visitor.h"
+ #include "hw/i2c/i2c.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
+@@ -182,6 +183,7 @@ static void max17047_reset_exit(Object *obj, ResetType type)
+ 
+ static void max17047_init(Object *obj)
+ {
++    MAX17047(obj)->charge = 100;
+     qdev_init_gpio_out_named(DEVICE(obj), &MAX17047(obj)->irq, "alert", 1);
+ }
+ 
+@@ -207,9 +209,32 @@ static const VMStateDescription vmstate_max17047 = {
+     }
+ };
+ 
+-static const Property max17047_properties[] = {
+-    DEFINE_PROP_UINT8("charge", Max17047State, charge, 100),
+-};
++/* The state of charge in percent; can change while the guest runs */
++static void max17047_get_charge(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint8(v, name, &MAX17047(obj)->charge, errp);
++}
++
++static void max17047_set_charge_prop(Object *obj, Visitor *v,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    Max17047State *s = MAX17047(obj);
++    uint8_t val;
++
++    if (!visit_type_uint8(v, name, &val, errp)) {
++        return;
++    }
++    if (val > 100) {
++        error_setg(errp, "charge must be a percentage");
++        return;
++    }
++    s->charge = val;
++    if (DEVICE(obj)->realized) {
++        max17047_set_charge(s);
++    }
++}
+ 
+ static void max17047_class_init(ObjectClass *klass, const void *data)
+ {
+@@ -220,7 +245,9 @@ static void max17047_class_init(ObjectClass *klass, const void *data)
+     dc->desc = "Maxim MAX17047 fuel gauge";
+     dc->realize = max17047_realize;
+     dc->vmsd = &vmstate_max17047;
+-    device_class_set_props(dc, max17047_properties);
++    object_class_property_add(OBJECT_CLASS(klass), "charge", "uint8",
++                              max17047_get_charge, max17047_set_charge_prop,
++                              NULL, NULL);
+     k->event = max17047_event;
+     k->recv = max17047_recv;
+     k->send = max17047_send;

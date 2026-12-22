@@ -1,0 +1,119 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:46:18 +0100
+Subject: [PATCH] hw/display/exynos4210_fimd: Implement the window RGB order
+ registers
+
+The Exynos4412 FIMD has a WIN_RGB_ORDER register per window at 0x2020,
+which Linux sets to swap red and blue for the ABGR/XBGR/BGR565 formats.
+Store it and swap the components when drawing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_fimd.c | 43 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/hw/display/exynos4210_fimd.c b/hw/display/exynos4210_fimd.c
+index 4cd2263..93da6c9 100644
+--- a/hw/display/exynos4210_fimd.c
++++ b/hw/display/exynos4210_fimd.c
+@@ -65,6 +65,10 @@
+ 
+ #define NUM_OF_WINDOWS              5
+ #define FIMD_REGS_SIZE              0x4114
++/* Per-window RGB order, Exynos4412 FIMD */
++#define FIMD_WIN_RGB_ORDER_START    0x2020
++#define FIMD_WIN_RGB_ORDER_END      0x2030
++#define FIMD_WIN_RGB_ORDER_REVERSE  (1 << 11)
+ 
+ /* Video main control registers */
+ #define FIMD_VIDCON0                0x0000
+@@ -294,6 +298,7 @@ struct Exynos4210fimdWindow {
+     MemoryRegionSection mem_section; /* RAM fragment containing framebuffer */
+     uint8_t *host_fb_addr;           /* Host pointer to window's framebuffer */
+     hwaddr fb_len;       /* Framebuffer length */
++    uint32_t rgb_order;  /* WIN_RGB_ORDER register: red and blue swapped */
+     hwaddr dma_fb_addr;  /* Framebuffer address, when read through dma_as */
+     bool dma_fb;         /* Framebuffer is read line by line from dma_as */
+ };
+@@ -808,6 +813,11 @@ static void glue(draw_line_palette_, N)(Exynos4210fimdWindow *w, uint8_t *src, \
+         for (i = (64 / (N) - 1); i >= 0; i--) { \
+             w->pixel_to_rgb(w->palette[(data >> ((N) * i)) & \
+                                    ((1ULL << (N)) - 1)], &p); \
++            if (w->rgb_order & FIMD_WIN_RGB_ORDER_REVERSE) { \
++                uint8_t t = p.r; \
++                p.r = p.b; \
++                p.b = t; \
++            } \
+             p.a = w->get_alpha(w, p.a); \
+             if (blend) { \
+                 ifb +=  get_pixel_ifb(ifb, &p_old); \
+@@ -835,6 +845,11 @@ static void glue(draw_line_, N)(Exynos4210fimdWindow *w, uint8_t *src, \
+         fimd_swap_data(swap, &data); \
+         for (i = (64 / (N) - 1); i >= 0; i--) { \
+             w->pixel_to_rgb((data >> ((N) * i)) & ((1ULL << (N)) - 1), &p); \
++            if (w->rgb_order & FIMD_WIN_RGB_ORDER_REVERSE) { \
++                uint8_t t = p.r; \
++                p.r = p.b; \
++                p.b = t; \
++            } \
+             p.a = w->get_alpha(w, p.a); \
+             if (blend) { \
+                 ifb += get_pixel_ifb(ifb, &p_old); \
+@@ -1735,6 +1750,10 @@ static void exynos4210_fimd_write(void *opaque, hwaddr offset,
+         i = ((offset - FIMD_PALMEM_AL_START) >> 2) & 0xFF;
+         s->window[w].palette[i] = val;
+         break;
++    case FIMD_WIN_RGB_ORDER_START ... FIMD_WIN_RGB_ORDER_END:
++        s->window[(offset - FIMD_WIN_RGB_ORDER_START) >> 2].rgb_order = val;
++        exynos4210_fimd_invalidate(s);
++        break;
+     default:
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "FIMD: bad write offset 0x%08"HWADDR_PRIx"\n", offset);
+@@ -1881,6 +1900,8 @@ static uint64_t exynos4210_fimd_read(void *opaque, hwaddr offset,
+         w = (offset - FIMD_PALMEM_AL_START) >> 10;
+         i = ((offset - FIMD_PALMEM_AL_START) >> 2) & 0xFF;
+         return s->window[w].palette[i];
++    case FIMD_WIN_RGB_ORDER_START ... FIMD_WIN_RGB_ORDER_END:
++        return s->window[(offset - FIMD_WIN_RGB_ORDER_START) >> 2].rgb_order;
+     }
+ 
+     qemu_log_mask(LOG_GUEST_ERROR,
+@@ -1922,6 +1943,24 @@ static int exynos4210_fimd_load(void *opaque, int version_id)
+     return 0;
+ }
+ 
++static bool exynos4210_fimd_rgb_order_needed(void *opaque)
++{
++    Exynos4210fimdWindow *w = opaque;
++
++    return w->rgb_order != 0;
++}
++
++static const VMStateDescription exynos4210_fimd_window_rgb_order_vmstate = {
++    .name = "exynos4210.fimd_window/rgb_order",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = exynos4210_fimd_rgb_order_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(rgb_order, Exynos4210fimdWindow),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription exynos4210_fimd_window_vmstate = {
+     .name = "exynos4210.fimd_window",
+     .version_id = 1,
+@@ -1948,6 +1987,10 @@ static const VMStateDescription exynos4210_fimd_window_vmstate = {
+         VMSTATE_UINT16(virtpage_width, Exynos4210fimdWindow),
+         VMSTATE_UINT16(virtpage_offsize, Exynos4210fimdWindow),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &exynos4210_fimd_window_rgb_order_vmstate,
++        NULL
+     }
+ };
+ 

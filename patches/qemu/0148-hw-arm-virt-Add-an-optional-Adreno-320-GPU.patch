@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:22:23 +0100
+Subject: [PATCH] hw/arm/virt: Add an optional Adreno 320 GPU
+
+"-machine virt,adreno320=on" adds the Adreno 320 model at 0x09140000
+with the device tree node drm/msm binds to on the APQ8064
+("qcom,adreno-320.2", "qcom,adreno"), a fixed 450 MHz core clock, and
+"amd,imageon" so that drm/msm brings the GPU up headless, without the
+SoC's display controller.  There is no IOMMU: Linux needs
+msm.allow_vram_carveout=1 (and a carveout from CMA) so that GPU
+addresses are physical addresses.
+
+This is a test bed for the GPU model until the APQ8064 board exists.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig        |  1 +
+ hw/arm/virt.c         | 78 +++++++++++++++++++++++++++++++++++++++++++
+ include/hw/arm/virt.h |  2 ++
+ 3 files changed, 81 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 95e4c79..6a3ec76 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -10,6 +10,7 @@ config ARM_VIRT
+     imply NVDIMM
+     imply IOMMUFD
+     imply MALI400
++    imply ADRENO3XX
+     select ARM_GIC
+     select ARM_GICV5 if TCG
+     select ACPI
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 8aa1156..175f26d 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -91,6 +91,7 @@
+ #include "hw/virtio/virtio-md-pci.h"
+ #include "hw/virtio/virtio-iommu.h"
+ #include "hw/char/pl011.h"
++#include "hw/misc/adreno3xx.h"
+ #include "hw/core/cpu.h"
+ #include "hw/cxl/cxl.h"
+ #include "hw/cxl/cxl_host.h"
+@@ -212,6 +213,7 @@ static const MemMapEntry base_memmap[] = {
+     [VIRT_SECURE_GPIO] =        { 0x090b0000, 0x00001000 },
+     [VIRT_ACPI_PCIHP] =         { 0x090c0000, ACPI_PCIHP_SIZE },
+     [VIRT_MALI400] =            { 0x09100000, 0x00010000 },
++    [VIRT_ADRENO320] =          { 0x09140000, ADRENO3XX_MMIO_SIZE },
+     [VIRT_MMIO] =               { 0x0a000000, 0x00000200 },
+     /* ...repeating for a total of NUM_VIRTIO_TRANSPORTS, each of that size */
+     [VIRT_PLATFORM_BUS] =       { 0x0c000000, 0x02000000 },
+@@ -274,6 +276,7 @@ static const int a15irqmap[] = {
+     [VIRT_SMMU] = 74,    /* ...to 74 + NUM_SMMU_IRQS - 1 */
+     [VIRT_PLATFORM_BUS] = 112, /* ...to 112 + PLATFORM_BUS_NUM_IRQS -1 */
+     [VIRT_MALI400] = 176, /* ...to 186 */
++    [VIRT_ADRENO320] = 188,
+ };
+ 
+ static void create_randomness(MachineState *ms, const char *node)
+@@ -1625,6 +1628,57 @@ static void create_mali400(const VirtMachineState *vms)
+     g_free(nodename);
+ }
+ 
++/*
++ * Optional Qualcomm Adreno 320, as a test bed for the APQ8064 GPU model.
++ * The node is the one drm/msm binds to on the APQ8064, plus "amd,imageon"
++ * so that the driver brings the GPU up on its own (headless) without the
++ * MDP display controller of the SoC.  There is no IOMMU: the kernel needs
++ * msm.allow_vram_carveout=1, GPU addresses are then physical.
++ */
++static void create_adreno320(const VirtMachineState *vms)
++{
++    static const char compat[] =
++        "qcom,adreno-320.2\0qcom,adreno\0amd,imageon";
++    hwaddr base = vms->memmap[VIRT_ADRENO320].base;
++    hwaddr size = vms->memmap[VIRT_ADRENO320].size;
++    int irq = vms->irqmap[VIRT_ADRENO320];
++    MachineState *ms = MACHINE(vms);
++    uint32_t clk = qemu_fdt_alloc_phandle(ms->fdt);
++    DeviceState *dev;
++    char *nodename;
++
++    dev = qdev_new(TYPE_ADRENO320);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
++                       qdev_get_gpio_in(vms->gic, irq));
++
++    /* the GPU core clock: fixed at the A320's top rate of 450 MHz */
++    qemu_fdt_add_subnode(ms->fdt, "/gpu-clk");
++    qemu_fdt_setprop_string(ms->fdt, "/gpu-clk", "compatible",
++                            "fixed-clock");
++    qemu_fdt_setprop_cell(ms->fdt, "/gpu-clk", "#clock-cells", 0x0);
++    qemu_fdt_setprop_cell(ms->fdt, "/gpu-clk", "clock-frequency", 450000000);
++    qemu_fdt_setprop_string(ms->fdt, "/gpu-clk", "clock-output-names",
++                            "gpuclk");
++    qemu_fdt_setprop_cell(ms->fdt, "/gpu-clk", "phandle", clk);
++
++    nodename = g_strdup_printf("/gpu@%" PRIx64, base);
++    qemu_fdt_add_subnode(ms->fdt, nodename);
++    qemu_fdt_setprop(ms->fdt, nodename, "compatible", compat, sizeof(compat));
++    qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg", 2, base, 2, size);
++    qemu_fdt_setprop_string(ms->fdt, nodename, "reg-names",
++                            "kgsl_3d0_reg_memory");
++    qemu_fdt_setprop_cells(ms->fdt, nodename, "interrupts",
++                           gic_fdt_irq_type_spi(vms), irq,
++                           GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++    qemu_fdt_setprop_string(ms->fdt, nodename, "interrupt-names",
++                            "kgsl_3d0_irq");
++    qemu_fdt_setprop_cells(ms->fdt, nodename, "clocks", clk, clk);
++    qemu_fdt_setprop(ms->fdt, nodename, "clock-names", "core\0iface", 11);
++    g_free(nodename);
++}
++
+ static DeviceState *gpio_key_dev;
+ static void virt_powerdown_req(Notifier *n, void *opaque)
+ {
+@@ -3261,6 +3315,10 @@ static void machvirt_init(MachineState *machine)
+         create_mali400(vms);
+     }
+ 
++    if (vms->adreno320) {
++        create_adreno320(vms);
++    }
++
+     create_pcie(vms);
+     create_cxl_host_reg_region(vms);
+ 
+@@ -3639,6 +3697,20 @@ static void virt_set_acpi(Object *obj, Visitor *v, const char *name,
+     visit_type_OnOffAuto(v, name, &vms->acpi, errp);
+ }
+ 
++static bool virt_get_adreno320(Object *obj, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++
++    return vms->adreno320;
++}
++
++static void virt_set_adreno320(Object *obj, bool value, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++
++    vms->adreno320 = value;
++}
++
+ static bool virt_get_ras(Object *obj, Error **errp)
+ {
+     VirtMachineState *vms = VIRT_MACHINE(obj);
+@@ -4367,6 +4439,12 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
+                                           "Set on/off to add an ARM Mali-400 "
+                                           "MP4 GPU (default: off)");
+ 
++    object_class_property_add_bool(oc, "adreno320", virt_get_adreno320,
++                                   virt_set_adreno320);
++    object_class_property_set_description(oc, "adreno320",
++                                          "Set on/off to add a Qualcomm "
++                                          "Adreno 320 GPU (default: off)");
++
+     object_class_property_add_bool(oc, "ras", virt_get_ras,
+                                    virt_set_ras);
+     object_class_property_set_description(oc, "ras",
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+index ea82d18..01c6ee3 100644
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -101,6 +101,7 @@ enum {
+     VIRT_GWDT_REFRESH,
+     VIRT_GWDT_CONTROL,
+     VIRT_MALI400,
++    VIRT_ADRENO320,
+     VIRT_LOWMEMMAP_LAST,
+ };
+ 
+@@ -177,6 +178,7 @@ struct VirtMachineState {
+     bool virt;
+     bool ras;
+     bool mali400;
++    bool adreno320;
+     bool mte;
+     bool dtb_randomness;
+     bool second_ns_uart_present;

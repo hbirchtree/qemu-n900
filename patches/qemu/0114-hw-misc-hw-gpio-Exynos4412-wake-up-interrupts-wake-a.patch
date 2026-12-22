@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:06:45 +0100
+Subject: [PATCH] hw/misc, hw/gpio: Exynos4412 wake-up interrupts wake a
+ sleeping system
+
+On the SoC, the PMU wakes the system from sleep on any wake-up EINT that
+EINT_WAKEUP_MASK leaves unmasked, whatever the EINT's own mask.  Linux
+can leave a wake source masked in the pin controller when it suspends,
+e.g. a level interrupt that fired just before and whose handler has not
+re-enabled it yet; the phone then never woke.
+
+The PMU now tells the pin controller, through 32 "eint-wakeup" lines,
+which wake-up EINTs are wake sources of a sleep under way (LOWPWR_CFG
+cleared in CENTRAL_SEQ_CONFIGURATION), and the pin controller lets those
+interrupt regardless of their masks until the system is back up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/gpio/exynos4x12_pinctrl.c         | 15 +++++++++++++++
+ hw/misc/exynos4412_pmu.c             | 27 +++++++++++++++++++++++++++
+ include/hw/gpio/exynos4x12_pinctrl.h |  2 ++
+ include/hw/misc/exynos4412_pmu.h     |  1 +
+ 4 files changed, 45 insertions(+)
+
+diff --git a/hw/gpio/exynos4x12_pinctrl.c b/hw/gpio/exynos4x12_pinctrl.c
+index d578780..12b0490 100644
+--- a/hw/gpio/exynos4x12_pinctrl.c
++++ b/hw/gpio/exynos4x12_pinctrl.c
+@@ -193,6 +193,11 @@ static uint32_t bank_active(Exynos4x12PinctrlState *s,
+     uint32_t pend = *pinctrl_reg(s, eint_base(b, GPIO_EPEND, WKUP_EPEND));
+     uint32_t mask = *pinctrl_reg(s, eint_base(b, GPIO_EMASK, WKUP_EMASK));
+ 
++    if (b->eint == EINT_WKUP) {
++        /* Asleep, the PMU wakes the system whatever the EINT masks say */
++        mask &= ~extract32(s->wakeup, (b->eint_offset / 4) * 8, 8);
++    }
++
+     return pend & ~mask & MAKE_64BIT_MASK(0, b->npins);
+ }
+ 
+@@ -364,6 +369,15 @@ static const MemoryRegionOps exynos4x12_pinctrl_ops = {
+     },
+ };
+ 
++/* From the PMU: wake-up EINT @n is a wake-up source of a sleep under way */
++static void exynos4x12_pinctrl_set_wakeup(void *opaque, int n, int level)
++{
++    Exynos4x12PinctrlState *s = opaque;
++
++    s->wakeup = deposit32(s->wakeup, n, 1, !!level);
++    exynos4x12_pinctrl_update(s, false);
++}
++
+ static void exynos4x12_pinctrl_set_input(void *opaque, int n, int level)
+ {
+     Exynos4x12PinctrlState *s = opaque;
+@@ -456,6 +470,7 @@ static void exynos4x12_pinctrl_realize(DeviceState *dev, Error **errp)
+     qdev_init_gpio_in(dev, exynos4x12_pinctrl_set_input,
+                       s->nbanks * EXYNOS4X12_PINS_PER_BANK);
+     qdev_init_gpio_out(dev, s->out, s->nbanks * EXYNOS4X12_PINS_PER_BANK);
++    qdev_init_gpio_in_named(dev, exynos4x12_pinctrl_set_wakeup, "wakeup", 32);
+ }
+ 
+ static const VMStateDescription exynos4x12_pinctrl_vmstate = {
+diff --git a/hw/misc/exynos4412_pmu.c b/hw/misc/exynos4412_pmu.c
+index d64c4eb..1be762d 100644
+--- a/hw/misc/exynos4412_pmu.c
++++ b/hw/misc/exynos4412_pmu.c
+@@ -28,7 +28,10 @@
+ #include "hw/misc/exynos4412_pmu.h"
+ #include "trace.h"
+ 
++#define PMU_CENTRAL_SEQ_CONFIG  0x0200
++#define PMU_CENTRAL_LOWPWR_CFG  BIT(16)
+ #define PMU_SWRESET             0x0400
++#define PMU_EINT_WAKEUP_MASK    0x0604
+ #define PMU_ARM_CORE_CONFIG(n)  (0x2000 + 0x80 * (n))
+ #define PMU_ARM_CORE_STATUS(n)  (0x2004 + 0x80 * (n))
+ #define PMU_CORE_LOCAL_PWR_EN   0x3
+@@ -83,6 +86,23 @@ static void exynos4412_pmu_core_config(Exynos4412PmuState *s, int core,
+               (val & PMU_CORE_LOCAL_PWR_EN);
+ }
+ 
++/*
++ * Clearing LOWPWR_CFG starts a system power down (sleep): from then on the
++ * wake-up EINTs that EINT_WAKEUP_MASK leaves unmasked wake the system,
++ * which the pin controller does by letting them interrupt whatever their
++ * own masks say
++ */
++static void exynos4412_pmu_update_wakeup(Exynos4412PmuState *s)
++{
++    bool sleeping = !(s->reg[PMU_CENTRAL_SEQ_CONFIG >> 2] &
++                      PMU_CENTRAL_LOWPWR_CFG);
++    uint32_t mask = s->reg[PMU_EINT_WAKEUP_MASK >> 2];
++
++    for (int i = 0; i < 32; i++) {
++        qemu_set_irq(s->eint_wakeup[i], sleeping && !(mask & BIT(i)));
++    }
++}
++
+ static void exynos4412_pmu_write(void *opaque, hwaddr offset,
+                                  uint64_t val, unsigned size)
+ {
+@@ -136,6 +156,9 @@ static void exynos4412_pmu_write(void *opaque, hwaddr offset,
+         break;
+     }
+     s->reg[offset >> 2] = val;
++    if (offset == PMU_CENTRAL_SEQ_CONFIG || offset == PMU_EINT_WAKEUP_MASK) {
++        exynos4412_pmu_update_wakeup(s);
++    }
+ }
+ 
+ static const MemoryRegionOps exynos4412_pmu_ops = {
+@@ -166,6 +189,8 @@ static void exynos4412_pmu_reset_hold(Object *obj, ResetType type)
+     }
+ 
+     s->reg[PMU_PS_HOLD_CONTROL >> 2] = 0x5300;
++    s->reg[PMU_CENTRAL_SEQ_CONFIG >> 2] = PMU_CENTRAL_LOWPWR_CFG;
++    s->reg[PMU_EINT_WAKEUP_MASK >> 2] = 0xffffffff;
+ }
+ 
+ static void exynos4412_pmu_reset_exit(Object *obj, ResetType type)
+@@ -176,6 +201,7 @@ static void exynos4412_pmu_reset_exit(Object *obj, ResetType type)
+     for (i = 0; i < EXYNOS4412_NUM_PD; i++) {
+         qemu_set_irq(s->pd_out[i], 1);
+     }
++    exynos4412_pmu_update_wakeup(s);
+ }
+ 
+ static void exynos4412_pmu_init(Object *obj)
+@@ -187,6 +213,7 @@ static void exynos4412_pmu_init(Object *obj)
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+     qdev_init_gpio_out_named(DEVICE(obj), s->pd_out, "power-domain",
+                              EXYNOS4412_NUM_PD);
++    qdev_init_gpio_out_named(DEVICE(obj), s->eint_wakeup, "eint-wakeup", 32);
+ }
+ 
+ static void exynos4412_pmu_realize(DeviceState *dev, Error **errp)
+diff --git a/include/hw/gpio/exynos4x12_pinctrl.h b/include/hw/gpio/exynos4x12_pinctrl.h
+index 6cca735..74d6f8f 100644
+--- a/include/hw/gpio/exynos4x12_pinctrl.h
++++ b/include/hw/gpio/exynos4x12_pinctrl.h
+@@ -43,6 +43,8 @@ struct Exynos4x12PinctrlState {
+     uint8_t level[EXYNOS4X12_PINCTRL_MAX_BANKS];
+     uint8_t drive[EXYNOS4X12_PINCTRL_MAX_BANKS];
+ 
++    /* Wake-up EINTs the PMU lets through while the system sleeps */
++    uint32_t wakeup;
+     qemu_irq irq[EXYNOS4X12_PINCTRL_NUM_IRQS];
+     qemu_irq out[EXYNOS4X12_PINCTRL_MAX_BANKS * EXYNOS4X12_PINS_PER_BANK];
+ 
+diff --git a/include/hw/misc/exynos4412_pmu.h b/include/hw/misc/exynos4412_pmu.h
+index 414f38e..f38de47 100644
+--- a/include/hw/misc/exynos4412_pmu.h
++++ b/include/hw/misc/exynos4412_pmu.h
+@@ -41,6 +41,7 @@ struct Exynos4412PmuState {
+     MemoryRegion iomem;
+     uint32_t reg[EXYNOS4412_PMU_SIZE / 4];
+     qemu_irq pd_out[EXYNOS4412_NUM_PD];
++    qemu_irq eint_wakeup[32];
+     uint32_t num_cpu;
+     uint64_t mp_affinity_base;
+ };

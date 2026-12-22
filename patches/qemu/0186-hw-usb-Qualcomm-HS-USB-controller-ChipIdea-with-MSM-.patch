@@ -1,0 +1,541 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:45 +0100
+Subject: [PATCH] hw/usb: Qualcomm HS USB controller (ChipIdea with MSM glue)
+
+The USB HS controllers of Snapdragon S4 SoCs are ChipIdea dual role
+cores.  Model the host side with QEMU's EHCI (qcom-ehci-usb) and add
+around it what Linux's drivers need: the ChipIdea identification and
+DCCPARAMS registers (host and device capable), OTGSC with the ID pin and
+VBUS from the board (GPIO inputs "id" and "vbus"), USBMODE, the ULPI
+viewport to a PHY register file, and Qualcomm's AHB and PHY control
+registers.  The Synopsys PHY's charger detection (ULPI 0x87) reports a
+dedicated charging port when the board says so ("dcp").
+
+USBCMD's run bit reaches EHCI only in host mode: the device controller
+is not modelled, and EHCI would take its endpoint lists for schedules.
+
+Mainline's ci_hdrc_msm and Qualcomm's 3.4 msm_otg + ehci-msm drive it;
+QEMU USB devices plug into its bus.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/usb/Kconfig              |   4 +
+ hw/usb/meson.build          |   1 +
+ hw/usb/qcom-hsusb.c         | 416 ++++++++++++++++++++++++++++++++++++
+ hw/usb/trace-events         |   3 +
+ include/hw/usb/qcom-hsusb.h |  40 ++++
+ 5 files changed, 464 insertions(+)
+ create mode 100644 hw/usb/qcom-hsusb.c
+ create mode 100644 include/hw/usb/qcom-hsusb.h
+
+diff --git a/hw/usb/Kconfig b/hw/usb/Kconfig
+index de95686..9cd6497 100644
+--- a/hw/usb/Kconfig
++++ b/hw/usb/Kconfig
+@@ -34,6 +34,10 @@ config USB_EHCI_SYSBUS
+     bool
+     select USB_EHCI
+ 
++config QCOM_HSUSB
++    bool
++    select USB_EHCI_SYSBUS
++
+ config USB_XHCI
+     bool
+     select USB
+diff --git a/hw/usb/meson.build b/hw/usb/meson.build
+index e9c408f..1877b37 100644
+--- a/hw/usb/meson.build
++++ b/hw/usb/meson.build
+@@ -20,6 +20,7 @@ system_ss.add(when: 'CONFIG_USB_OHCI_SYSBUS', if_true: files('hcd-ohci-sysbus.c'
+ system_ss.add(when: 'CONFIG_USB_EHCI', if_true: files('hcd-ehci.c'))
+ system_ss.add(when: 'CONFIG_USB_EHCI_PCI', if_true: files('hcd-ehci-pci.c'))
+ system_ss.add(when: 'CONFIG_USB_EHCI_SYSBUS', if_true: files('hcd-ehci-sysbus.c'))
++system_ss.add(when: 'CONFIG_QCOM_HSUSB', if_true: files('qcom-hsusb.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI', if_true: files('hcd-xhci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_PCI', if_true: files('hcd-xhci-pci.c'))
+ system_ss.add(when: 'CONFIG_USB_XHCI_SYSBUS', if_true: files('hcd-xhci-sysbus.c'))
+diff --git a/hw/usb/qcom-hsusb.c b/hw/usb/qcom-hsusb.c
+new file mode 100644
+index 0000000..32141a4
+--- /dev/null
++++ b/hw/usb/qcom-hsusb.c
+@@ -0,0 +1,416 @@
++/*
++ * Qualcomm high speed USB controller (ChipIdea core with MSM glue)
++ *
++ * The USB HS controllers of Snapdragon S4 SoCs are ChipIdea (TDI) dual
++ * role cores: an EHCI host controller with an integrated transaction
++ * translator, the ChipIdea device controller on the same operational
++ * registers, the OTG status register and a viewport to the ULPI PHY, plus
++ * Qualcomm's AHB and PHY control registers.  Linux drives it with
++ * mainline's chipidea driver (ci_hdrc_msm) or, in Qualcomm's 3.4 kernels,
++ * with msm_otg and ehci-msm.
++ *
++ * Host mode is QEMU's EHCI, so USB devices plug into its bus; the device
++ * controller is not modelled.  The ID pin and VBUS come from the board as
++ * GPIO inputs "id" (low: an OTG adapter is in) and "vbus" (a USB host or
++ * charger powers VBUS), reported in OTGSC, and "dcp" (the charger is a
++ * dedicated charging port, which the PHY's charger detection reports in
++ * its register 0x87).  The PHY is otherwise a register file behind the
++ * ULPI viewport.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/usb/qcom-hsusb.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++#define CI_ID               0x000
++#define CI_HWGENERAL        0x004
++#define CI_HWHOST           0x008
++#define CI_HWDEVICE         0x00c
++#define CI_HWTXBUF          0x010
++#define CI_HWRXBUF          0x014
++#define CI_DCIVERSION       0x120
++#define CI_DCCPARAMS        0x124
++#define CI_USBCMD           0x140
++#define CI_ULPI_VIEWPORT    0x170
++#define CI_OTGSC            0x1a4
++#define CI_USBMODE          0x1a8
++
++#define USBCMD_RS           BIT(0)
++#define USBMODE_CM_HOST     3
++
++#define DCCPARAMS_DEN       16          /* endpoints */
++#define DCCPARAMS_DC        BIT(7)
++#define DCCPARAMS_HC        BIT(8)
++
++#define ULPI_RUN            BIT(30)
++#define ULPI_WRITE          BIT(29)
++#define ULPI_SYNC_STATE     BIT(27)
++#define ULPI_ADDR(v)        (((v) >> 16) & 0xff)
++
++#define OTGSC_ID            BIT(8)
++#define OTGSC_AVV           BIT(9)
++#define OTGSC_ASV           BIT(10)
++#define OTGSC_BSV           BIT(11)
++#define OTGSC_BSE           BIT(12)
++#define OTGSC_IDIS          BIT(16)
++#define OTGSC_AVVIS         BIT(17)
++#define OTGSC_ASVIS         BIT(18)
++#define OTGSC_BSVIS         BIT(19)
++#define OTGSC_BSEIS         BIT(20)
++#define OTGSC_STATUS        (0x7f << 16)
++#define OTGSC_ENABLES       (0x7f << 24)
++#define OTGSC_CONTROL       0xff
++
++/* ULPI registers with set and clear aliases (ULPI 1.1, table 3-13) */
++#define ULPI_SETCLR_START   0x04
++#define ULPI_SETCLR_END     0x19
++#define ULPI_INT_STS        0x13
++#define ULPI_SCRATCH        0x16
++#define ULPI_SNPS_CHG_DET   0x87        /* Synopsys 28 nm PHY */
++
++static uint32_t hsusb_otgsc(QcomHsusbState *s)
++{
++    uint32_t v = s->regs[CI_OTGSC / 4] & (OTGSC_CONTROL | OTGSC_STATUS |
++                                          OTGSC_ENABLES);
++
++    if (s->id) {
++        v |= OTGSC_ID;
++    } else {
++        v |= OTGSC_AVV | OTGSC_ASV;     /* as A device, VBUS is ours */
++    }
++    if (s->vbus) {
++        v |= OTGSC_BSV | OTGSC_AVV | OTGSC_ASV;
++    } else {
++        v |= OTGSC_BSE;
++    }
++    return v;
++}
++
++static void hsusb_update(QcomHsusbState *s)
++{
++    uint32_t otgsc = s->regs[CI_OTGSC / 4];
++    bool otg = (otgsc >> 16) & (otgsc >> 24) & 0x7f;
++
++    qemu_set_irq(s->irq, s->ehci_irq || otg);
++}
++
++static void hsusb_otg_event(QcomHsusbState *s, uint32_t status)
++{
++    s->regs[CI_OTGSC / 4] |= status;
++    hsusb_update(s);
++}
++
++static void hsusb_ehci_irq(void *opaque, int n, int level)
++{
++    QcomHsusbState *s = opaque;
++
++    s->ehci_irq = level;
++    hsusb_update(s);
++}
++
++static void hsusb_set_id(void *opaque, int n, int level)
++{
++    QcomHsusbState *s = opaque;
++
++    if (s->id != !!level) {
++        s->id = level;
++        hsusb_otg_event(s, OTGSC_IDIS | OTGSC_AVVIS | OTGSC_ASVIS);
++    }
++}
++
++static void hsusb_set_vbus(void *opaque, int n, int level)
++{
++    QcomHsusbState *s = opaque;
++
++    if (s->vbus != !!level) {
++        s->vbus = level;
++        hsusb_otg_event(s, OTGSC_BSVIS | OTGSC_BSEIS | OTGSC_AVVIS |
++                           OTGSC_ASVIS);
++    }
++}
++
++static void hsusb_set_dcp(void *opaque, int n, int level)
++{
++    QcomHsusbState *s = opaque;
++
++    s->dcp = level;
++}
++
++static uint8_t *ulpi_reg(QcomHsusbState *s, uint8_t addr)
++{
++    if (addr >= ULPI_SETCLR_START && addr < ULPI_SETCLR_END) {
++        addr -= (addr - ULPI_SETCLR_START) % 3;
++    }
++    return &s->ulpi[addr];
++}
++
++static void ulpi_write(QcomHsusbState *s, uint8_t addr, uint8_t val)
++{
++    uint8_t *r = ulpi_reg(s, addr);
++
++    if (addr == ULPI_INT_STS) {
++        return;     /* read only */
++    }
++    if (addr >= ULPI_SETCLR_START && addr < ULPI_SETCLR_END) {
++        switch ((addr - ULPI_SETCLR_START) % 3) {
++        case 1:
++            val |= *r;
++            break;
++        case 2:
++            val = *r & ~val;
++            break;
++        }
++    }
++    *r = val;
++}
++
++static uint64_t hsusb_viewport_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    QcomHsusbState *s = opaque;
++
++    return s->ulpi_viewport | ULPI_SYNC_STATE;
++}
++
++static void hsusb_viewport_write(void *opaque, hwaddr offset, uint64_t value,
++                                 unsigned size)
++{
++    QcomHsusbState *s = opaque;
++    uint8_t addr = ULPI_ADDR(value);
++
++    if (!(value & ULPI_RUN)) {
++        s->ulpi_viewport = value;
++        return;
++    }
++    /* PHY register accesses complete at once */
++    if (value & ULPI_WRITE) {
++        ulpi_write(s, addr, value & 0xff);
++        s->ulpi_viewport = value & ~ULPI_RUN;
++    } else {
++        uint8_t data = *ulpi_reg(s, addr);
++
++        if (addr == ULPI_SNPS_CHG_DET) {
++            /* contact made, primary and secondary detection: a DCP */
++            data = s->dcp && s->vbus ? 0x03 : 0x00;
++        }
++        s->ulpi_viewport = (value & ~(ULPI_RUN | 0xff00)) | (data << 8);
++    }
++    trace_qcom_hsusb_ulpi(!!(value & ULPI_WRITE), addr,
++                          value & ULPI_WRITE ? value & 0xff
++                                             : *ulpi_reg(s, addr));
++}
++
++/*
++ * USBCMD is shared by the host and the device controller.  Only a host
++ * runs QEMU's EHCI: in device mode (not modelled) its run bit stays here,
++ * or EHCI would walk the device's endpoint lists as schedules.
++ */
++static bool hsusb_is_host(QcomHsusbState *s)
++{
++    return (s->regs[CI_USBMODE / 4] & 3) == USBMODE_CM_HOST;
++}
++
++static uint64_t hsusb_usbcmd_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomHsusbState *s = opaque;
++    uint64_t val = 0;
++
++    memory_region_dispatch_read(&s->ehci.ehci.mem_opreg, 0, &val, MO_32,
++                                MEMTXATTRS_UNSPECIFIED);
++    if (!hsusb_is_host(s)) {
++        val = (val & ~USBCMD_RS) | (s->regs[CI_USBCMD / 4] & USBCMD_RS);
++    }
++    return val;
++}
++
++static void hsusb_usbcmd_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned size)
++{
++    QcomHsusbState *s = opaque;
++
++    s->regs[CI_USBCMD / 4] = value;
++    if (!hsusb_is_host(s)) {
++        value &= ~USBCMD_RS;
++    }
++    memory_region_dispatch_write(&s->ehci.ehci.mem_opreg, 0, value, MO_32,
++                                 MEMTXATTRS_UNSPECIFIED);
++}
++
++static const MemoryRegionOps hsusb_usbcmd_ops = {
++    .read = hsusb_usbcmd_read,
++    .write = hsusb_usbcmd_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static const MemoryRegionOps hsusb_viewport_ops = {
++    .read = hsusb_viewport_read,
++    .write = hsusb_viewport_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static uint64_t hsusb_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomHsusbState *s = opaque;
++
++    switch (offset) {
++    case CI_ID:
++        return 0x0042fa05;              /* ChipIdea 1.x, ID 5 */
++    case CI_HWGENERAL:
++        return 0x00000002;
++    case CI_HWHOST:
++        return 0x10020001;              /* host capable, one port */
++    case CI_HWDEVICE:
++        return (DCCPARAMS_DEN << 1) | 1;
++    case CI_HWTXBUF:
++        return 0x80060010;
++    case CI_HWRXBUF:
++        return 0x00000010;
++    case CI_DCIVERSION:
++        return 0x0001;
++    case CI_DCCPARAMS:
++        return DCCPARAMS_HC | DCCPARAMS_DC | DCCPARAMS_DEN;
++    case CI_OTGSC:
++        return hsusb_otgsc(s);
++    default:
++        return s->regs[offset / 4];
++    }
++}
++
++static void hsusb_write(void *opaque, hwaddr offset, uint64_t value,
++                        unsigned size)
++{
++    QcomHsusbState *s = opaque;
++
++    switch (offset) {
++    case CI_ID ... CI_HWRXBUF:
++    case CI_DCIVERSION:
++    case CI_DCCPARAMS:
++        return;
++    case CI_OTGSC:
++        s->regs[offset / 4] = (s->regs[offset / 4] & OTGSC_STATUS &
++                               ~value) |
++                              (value & (OTGSC_CONTROL | OTGSC_ENABLES));
++        hsusb_update(s);
++        return;
++    default:
++        s->regs[offset / 4] = value;
++        return;
++    }
++}
++
++static const MemoryRegionOps hsusb_ops = {
++    .read = hsusb_read,
++    .write = hsusb_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void hsusb_reset(DeviceState *dev)
++{
++    QcomHsusbState *s = QCOM_HSUSB(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->ulpi, 0, sizeof(s->ulpi));
++    s->ulpi[0x00] = 0x24;       /* vendor and product IDs */
++    s->ulpi[0x01] = 0x04;
++    s->ulpi[0x02] = 0x04;
++    s->ulpi[0x03] = 0x00;
++    s->ulpi[0x04] = 0x41;       /* function control: suspendM, full speed */
++    s->ulpi[0x0a] = 0x06;       /* OTG control: D+/D- pull-downs */
++    s->ulpi_viewport = 0;
++    hsusb_update(s);
++}
++
++static void hsusb_init(Object *obj)
++{
++    QcomHsusbState *s = QCOM_HSUSB(obj);
++
++    object_initialize_child(obj, "ehci", &s->ehci, TYPE_QCOM_EHCI);
++    s->id = true;
++}
++
++static void hsusb_realize(DeviceState *dev, Error **errp)
++{
++    QcomHsusbState *s = QCOM_HSUSB(dev);
++    SysBusDevice *ehci = SYS_BUS_DEVICE(&s->ehci);
++
++    if (!sysbus_realize(ehci, errp)) {
++        return;
++    }
++    memory_region_init(&s->container, OBJECT(s), "qcom-hsusb",
++                       QCOM_HSUSB_SIZE);
++    memory_region_init_io(&s->iomem, OBJECT(s), &hsusb_ops, s,
++                          "qcom-hsusb.regs", QCOM_HSUSB_SIZE);
++    memory_region_init_io(&s->viewport, OBJECT(s), &hsusb_viewport_ops, s,
++                          "qcom-hsusb.ulpi", 4);
++    memory_region_init_io(&s->usbcmd, OBJECT(s), &hsusb_usbcmd_ops, s,
++                          "qcom-hsusb.usbcmd", 4);
++    memory_region_add_subregion_overlap(&s->container, 0, &s->iomem, -1);
++    memory_region_add_subregion(&s->container, 0,
++                                sysbus_mmio_get_region(ehci, 0));
++    memory_region_add_subregion_overlap(&s->container, CI_ULPI_VIEWPORT,
++                                        &s->viewport, 1);
++    memory_region_add_subregion_overlap(&s->container, CI_USBCMD,
++                                        &s->usbcmd, 1);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->container);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    qdev_init_gpio_in_named(dev, hsusb_ehci_irq, "ehci-irq", 1);
++    sysbus_connect_irq(ehci, 0, qdev_get_gpio_in_named(dev, "ehci-irq", 0));
++    qdev_init_gpio_in_named(dev, hsusb_set_id, "id", 1);
++    qdev_init_gpio_in_named(dev, hsusb_set_vbus, "vbus", 1);
++    qdev_init_gpio_in_named(dev, hsusb_set_dcp, "dcp", 1);
++}
++
++static const VMStateDescription vmstate_hsusb = {
++    .name = TYPE_QCOM_HSUSB,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(ehci_irq, QcomHsusbState),
++        VMSTATE_BOOL(id, QcomHsusbState),
++        VMSTATE_BOOL(vbus, QcomHsusbState),
++        VMSTATE_BOOL(dcp, QcomHsusbState),
++        VMSTATE_UINT32_ARRAY(regs, QcomHsusbState, QCOM_HSUSB_SIZE / 4),
++        VMSTATE_UINT32(ulpi_viewport, QcomHsusbState),
++        VMSTATE_UINT8_ARRAY(ulpi, QcomHsusbState, 256),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void hsusb_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = hsusb_realize;
++    device_class_set_legacy_reset(dc, hsusb_reset);
++    dc->vmsd = &vmstate_hsusb;
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++}
++
++static const TypeInfo hsusb_info = {
++    .name = TYPE_QCOM_HSUSB,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomHsusbState),
++    .instance_init = hsusb_init,
++    .class_init = hsusb_class_init,
++};
++
++static void hsusb_register_types(void)
++{
++    type_register_static(&hsusb_info);
++}
++
++type_init(hsusb_register_types)
+diff --git a/hw/usb/trace-events b/hw/usb/trace-events
+index 41897b4..cff94c0 100644
+--- a/hw/usb/trace-events
++++ b/hw/usb/trace-events
+@@ -77,6 +77,9 @@ usb_ohci_init_time(int64_t frametime, int64_t bittime) "usb_bit_time=%" PRId64 "
+ usb_ohci_die(void) ""
+ usb_ohci_async_complete(void) ""
+ 
++# qcom-hsusb.c
++qcom_hsusb_ulpi(int write, uint32_t addr, uint32_t val) "write %d ULPI reg 0x%02x val 0x%02x"
++
+ # hcd-ehci.c
+ usb_ehci_reset(void) "=== RESET ==="
+ usb_ehci_unrealize(void) "=== UNREALIZE ==="
+diff --git a/include/hw/usb/qcom-hsusb.h b/include/hw/usb/qcom-hsusb.h
+new file mode 100644
+index 0000000..9399ce5
+--- /dev/null
++++ b/include/hw/usb/qcom-hsusb.h
+@@ -0,0 +1,40 @@
++/*
++ * Qualcomm high speed USB controller (ChipIdea core with MSM glue)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_USB_QCOM_HSUSB_H
++#define HW_USB_QCOM_HSUSB_H
++
++#include "hw/core/sysbus.h"
++#include "hw/usb/hcd-ehci.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_HSUSB "qcom-hsusb"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomHsusbState, QCOM_HSUSB)
++
++#define QCOM_HSUSB_SIZE     0x1000
++
++struct QcomHsusbState {
++    SysBusDevice parent_obj;
++
++    EHCISysBusState ehci;
++    MemoryRegion container;
++    MemoryRegion iomem;         /* ChipIdea and MSM registers around EHCI */
++    MemoryRegion viewport;      /* ULPI viewport, inside EHCI's registers */
++    MemoryRegion usbcmd;        /* USBCMD, in front of EHCI's */
++    qemu_irq irq;
++
++    bool ehci_irq;
++    bool id;                    /* ID pin: high unless an OTG cable is in */
++    bool vbus;                  /* B session valid: a host powers VBUS */
++    bool dcp;                   /* VBUS comes from a dedicated charger */
++    uint32_t regs[QCOM_HSUSB_SIZE / 4];
++    uint32_t ulpi_viewport;
++    uint8_t ulpi[256];
++};
++
++#endif /* HW_USB_QCOM_HSUSB_H */

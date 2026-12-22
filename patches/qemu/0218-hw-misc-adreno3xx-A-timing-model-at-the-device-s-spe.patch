@@ -1,0 +1,790 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 20:06:10 +0100
+Subject: [PATCH] hw/misc/adreno3xx: A timing model at the device's speed
+
+-global adreno320.speed=device makes the GPU take as long as a Nexus 7's
+Adreno 320 would; "full" (the default) runs as fast as the host can and
+costs nothing.
+
+The model counts what each draw does: the instructions its shaders run,
+by kind (ALU, half, multiply-add, transcendental, nops the compiler
+added, interpolation, memory loads, branches), texture reads by texel
+size, pixels drawn and hidden by early depth, vertices, triangles drawn
+and culled, resolves from GMEM.  The costs are the device's, measured
+with the GPU workbench's a320 probes: ALU, transcendental and texture
+units and fill work side by side, so the slowest of them sets a pixel's
+time.  The work moves the GPU's own timeline on, at the GFX3D clock read
+from the MMCC (gfx3d_src: bank, M/N, PXO/PLL2/PLL8/PLL15) at each
+submission, so KGSL's DVFS changes the model's speed.
+
+Before the guest can see work finished (a timestamp or memory write, an
+interrupt, the CP going idle), the CP waits until the virtual clock
+reaches that time.  Without -icount the GPU so never finishes sooner
+than the device would.  With -icount (sleep=off) a virtual timer also
+holds the clock while the CP works, so the guest sees the device's time
+however long the model takes: on emulated Android 4.4 the workbench's
+fill probe measures 0.29 ns a pixel opaque (device 0.26), 13.4 ns with
+64 vec4 mad (14.9), 0.13 hidden (0.10).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c          | 257 ++++++++++++++++++++++++++++++++++-
+ hw/misc/adreno3xx_draw.c     |  98 ++++++++++++-
+ hw/misc/adreno3xx_internal.h |  55 ++++++++
+ hw/misc/adreno3xx_ir3.c      |  44 +++++-
+ hw/misc/adreno3xx_tex.c      |   7 +
+ include/hw/misc/adreno3xx.h  |   3 +
+ 6 files changed, 458 insertions(+), 6 deletions(-)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index 154e44b..7c7da71 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -29,6 +29,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "migration/blocker.h"
+ #include "system/address-spaces.h"
++#include "exec/icount.h"
+ #include "trace.h"
+ #include "adreno3xx_internal.h"
+ 
+@@ -360,6 +361,8 @@ static uint64_t a3xx_mmio_read(void *opaque, hwaddr addr, unsigned size)
+     return val;
+ }
+ 
++static uint32_t a3xx_gfx3d_hz(Adreno3xxState *s);
++
+ static void a3xx_mmio_write(void *opaque, hwaddr addr, uint64_t value,
+                             unsigned size)
+ {
+@@ -411,6 +414,14 @@ static void a3xx_mmio_write(void *opaque, hwaddr addr, uint64_t value,
+         g->wptr = val;
+         g->regs[idx] = val;
+         kick = true;
++        if (g->timing) {
++            uint32_t hz = a3xx_gfx3d_hz(s);
++
++            if (hz != g->gpu_hz && (g->debug & A3XX_DBG_TIME)) {
++                qemu_log("adreno3xx: GPU clock %u Hz\n", hz);
++            }
++            qatomic_set(&g->gpu_hz, hz);
++        }
+         break;
+     case REG_CP_RB_RPTR_WR:
+         g->regs[idx] = val;
+@@ -717,6 +728,8 @@ static void a3xx_draw_packet(A3xxGpu *g, uint32_t op, const uint32_t *p,
+     a3xx_draw(g, &dp);
+ }
+ 
++static void a3xx_poll_sleep(A3xxGpu *g);
++
+ static bool a3xx_wait_reg(A3xxGpu *g, uint32_t reg, uint32_t ref,
+                           uint32_t mask, bool gte)
+ {
+@@ -732,7 +745,7 @@ static bool a3xx_wait_reg(A3xxGpu *g, uint32_t reg, uint32_t ref,
+         if (!a3xx_cp_running(g)) {
+             return false;
+         }
+-        g_usleep(1000);
++        a3xx_poll_sleep(g);
+     }
+     qemu_log_mask(LOG_GUEST_ERROR, "adreno3xx: CP wait on reg 0x%x timed "
+                   "out\n", reg);
+@@ -775,8 +788,213 @@ static void a3xx_event_write(A3xxGpu *g, const uint32_t *p, uint32_t count)
+     }
+ }
+ 
++
++/* ------------------------------------------------------------------ */
++/* Timing model (-global adreno320.speed=device)                       */
++
++/*
++ * The GPU's clock: GFX3D_SRC in the MMCC, a banked M/N divider on PXO,
++ * PLL2, PLL8 or PLL15 (Linux mmcc-msm8960.c: gfx3d_src).  KGSL sets it
++ * for each power level, so the device's DVFS changes the model's speed.
++ */
++static uint32_t pll_hz(uint64_t base, uint32_t l_reg)
++{
++    uint32_t l = address_space_ldl_le(&address_space_memory, base + l_reg,
++                                      MEMTXATTRS_UNSPECIFIED, NULL);
++    uint32_t m = address_space_ldl_le(&address_space_memory, base + l_reg + 4,
++                                      MEMTXATTRS_UNSPECIFIED, NULL);
++    uint32_t n = address_space_ldl_le(&address_space_memory, base + l_reg + 8,
++                                      MEMTXATTRS_UNSPECIFIED, NULL);
++
++    l &= 0x3ff;
++    m &= 0x7ffff;
++    n &= 0x7ffff;
++    return 27000000ull * l + (n ? 27000000ull * m / n : 0);
++}
++
++static uint32_t a3xx_gfx3d_hz(Adreno3xxState *s)
++{
++    uint64_t mm = s->mmcc_base;
++    uint32_t cc, ns, md, sel, nf, m, n, hz;
++    int bank;
++
++    if (!mm) {
++        return 0;
++    }
++    cc = address_space_ldl_le(&address_space_memory, mm + 0x80,
++                              MEMTXATTRS_UNSPECIFIED, NULL);
++    ns = address_space_ldl_le(&address_space_memory, mm + 0x8c,
++                              MEMTXATTRS_UNSPECIFIED, NULL);
++    bank = (cc >> 11) & 1;
++    md = address_space_ldl_le(&address_space_memory, mm + (bank ? 0x88 : 0x84),
++                              MEMTXATTRS_UNSPECIFIED, NULL);
++    sel = bank ? ns & 7 : (ns >> 3) & 7;
++    nf = bank ? (ns >> 14) & 0xf : (ns >> 18) & 0xf;
++    switch (sel) {
++    case 0:
++        hz = 27000000;                          /* PXO */
++        break;
++    case 1:
++        hz = pll_hz(mm, 0x320);                 /* PLL2 */
++        break;
++    case 2:
++        hz = s->gcc_base ? pll_hz(s->gcc_base, 0x3144) : 0;  /* PLL8 */
++        break;
++    case 3:
++        hz = pll_hz(mm, 0x33c);                 /* PLL15 */
++        break;
++    default:
++        return 0;
++    }
++    m = (md >> 4) & 0xf;
++    n = (~nf & 0xf) + m;
++    if ((cc & (1u << (bank ? 5 : 8))) && m && n) {
++        hz = (uint64_t)hz * m / n;
++    }
++    return hz;
++}
++
++/* Work for the device, ns at its 400 MHz: the GPU's timeline moves on */
++void a3xx_timing_add(A3xxGpu *g, double ns)
++{
++    uint32_t hz = qatomic_read(&g->gpu_hz);
++
++    if (hz < 10000000 || hz > 1000000000) {
++        hz = A3XX_REF_HZ;       /* no clock controller seen */
++    }
++    g->dev_t += (int64_t)(ns * (A3XX_REF_HZ / hz));
++    if (g->icount) {
++        qemu_mutex_lock(&g->lock);
++        qemu_cond_broadcast(&g->sync_cond);
++        qemu_mutex_unlock(&g->lock);
++    }
++}
++
++/* the CP waits for the guest: the clock must run */
++static void a3xx_poll_sleep(A3xxGpu *g)
++{
++    if (g->timing && !g->cp_stalled) {
++        qemu_mutex_lock(&g->lock);
++        g->cp_stalled = true;
++        qemu_cond_broadcast(&g->sync_cond);
++        qemu_mutex_unlock(&g->lock);
++    }
++    g_usleep(1000);
++}
++
++/*
++ * Before the guest can see work finished (a timestamp, an interrupt, a
++ * memory write), the CP waits until the virtual clock reaches the time
++ * the device would finish it.  A virtual timer at that time wakes it and
++ * holds the clock there until the CP has done what the guest will see:
++ * with -icount (sleep=off) the guest so sees the device's time however
++ * long the model takes; without, the work is never done sooner than on
++ * the device.
++ */
++static void a3xx_timing_sync(A3xxGpu *g)
++{
++    int64_t due = g->dev_t;
++
++    if (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) >= due) {
++        return;
++    }
++    qemu_mutex_lock(&g->lock);
++    g->sync_go = false;
++    g->sync_wait = true;
++    timer_mod(g->sync_timer, due);
++    while (!g->sync_go && !g->cp_quit && a3xx_cp_running(g) &&
++           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) < due) {
++        qemu_cond_timedwait(&g->sync_cond, &g->lock, 10);
++    }
++    qemu_mutex_unlock(&g->lock);
++}
++
++/* what the guest will see is done: the clock may move on */
++static void a3xx_timing_done(A3xxGpu *g)
++{
++    qemu_mutex_lock(&g->lock);
++    if (g->sync_wait) {
++        g->sync_wait = false;
++        qemu_cond_broadcast(&g->sync_cond);
++    }
++    qemu_mutex_unlock(&g->lock);
++}
++
++/*
++ * The timer: at a visible operation's time it lets the CP go and holds
++ * the clock until the guest can see the result.  With -icount it is also
++ * a barrier while the CP works: the clock may not pass the device's time
++ * for the work the model has done so far, so a slow model does not show
++ * the guest a slow GPU.
++ */
++static void a3xx_sync_timer(void *opaque)
++{
++    A3xxGpu *g = opaque;
++    int64_t t0 = get_clock_realtime();
++
++    qemu_mutex_lock(&g->lock);
++    while (!g->cp_quit) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++        if (g->sync_wait) {
++            if (!g->sync_go) {
++                g->sync_go = true;
++                qemu_cond_broadcast(&g->sync_cond);
++            }
++        } else if (!g->icount || !g->cp_busy || g->cp_stalled ||
++                   !g->s->powered) {
++            break;
++        } else if (g->dev_t > now) {
++            timer_mod(g->sync_timer, g->dev_t);
++            break;
++        }
++        if (get_clock_realtime() - t0 > 5 * SCALE_MS) {
++            /*
++             * Let the main loop run (the CP may need it), and come back
++             * almost at once: an idle guest's clock hardly moves.
++             */
++            if (g->icount) {
++                timer_mod(g->sync_timer, now + 1000);
++            }
++            break;
++        }
++        qemu_cond_timedwait(&g->sync_cond, &g->lock, 1);
++    }
++    qemu_mutex_unlock(&g->lock);
++}
++
++static bool a3xx_visible_op(uint32_t op)
++{
++    switch (op) {
++    case CP_EVENT_WRITE:
++    case CP_MEM_WRITE:
++    case CP_MEM_WRITE_CNTR:
++    case CP_INTERRUPT:
++    case CP_REG_TO_MEM:
++    case CP_COND_WRITE:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void a3xx_exec_type3_op(A3xxGpu *g, A3xxStream *st, uint32_t op,
++                               const uint32_t *p, uint32_t count);
++
+ static void a3xx_exec_type3(A3xxGpu *g, A3xxStream *st, uint32_t op,
+                             const uint32_t *p, uint32_t count)
++{
++    if (g->timing && a3xx_visible_op(op)) {
++        a3xx_timing_sync(g);
++        a3xx_exec_type3_op(g, st, op, p, count);
++        a3xx_timing_done(g);
++        return;
++    }
++    a3xx_exec_type3_op(g, st, op, p, count);
++}
++
++static void a3xx_exec_type3_op(A3xxGpu *g, A3xxStream *st, uint32_t op,
++                               const uint32_t *p, uint32_t count)
+ {
+     switch (op) {
+     case CP_NOP:
+@@ -951,7 +1169,7 @@ static void a3xx_exec_type3(A3xxGpu *g, A3xxStream *st, uint32_t op,
+                     break;
+                 }
+                 a3xx_mem_flush(&g->cp_mem);
+-                g_usleep(1000);
++                a3xx_poll_sleep(g);
+             }
+         }
+         break;
+@@ -1024,7 +1242,7 @@ static void a3xx_exec_type3(A3xxGpu *g, A3xxStream *st, uint32_t op,
+                     break;
+                 }
+                 a3xx_mem_flush(&g->cp_mem);
+-                g_usleep(1000);
++                a3xx_poll_sleep(g);
+             }
+         }
+         break;
+@@ -1071,6 +1289,9 @@ static void a3xx_write_rptr_shadow(A3xxGpu *g)
+ static void a3xx_exec_packet(A3xxGpu *g, A3xxStream *st, uint32_t hdr,
+                              const uint32_t *p, uint32_t count)
+ {
++    if (g->cp_stalled) {
++        g->cp_stalled = false;
++    }
+     switch (hdr >> 30) {
+     case 0: {                                   /* type 0: registers */
+         uint32_t reg = hdr & 0x7fff;
+@@ -1180,9 +1401,20 @@ static void *a3xx_cp_thread(void *opaque)
+ 
+         size = a3xx_ring_size(g);
+         if (!a3xx_cp_running(g) || g->rptr == g->wptr % size) {
++            if (g->cp_busy && g->timing && a3xx_cp_running(g)) {
++                /* busy until the device would be done */
++                qemu_mutex_unlock(&g->lock);
++                a3xx_timing_sync(g);
++                a3xx_timing_done(g);
++                qemu_mutex_lock(&g->lock);
++                if (g->rptr != g->wptr % size) {
++                    continue;
++                }
++            }
+             if (g->cp_busy) {
+                 g->cp_busy = false;
+                 qemu_cond_broadcast(&g->idle_cond);
++                qemu_cond_broadcast(&g->sync_cond);
+             }
+             qemu_cond_wait(&g->cp_cond, &g->lock);
+             continue;
+@@ -1190,6 +1422,12 @@ static void *a3xx_cp_thread(void *opaque)
+         g->cp_busy = true;
+         wptr = g->wptr % size;
+         qemu_mutex_unlock(&g->lock);
++        if (g->timing) {
++            g->dev_t = MAX(g->dev_t, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++            if (g->icount) {
++                timer_mod(g->sync_timer, g->dev_t);
++            }
++        }
+ 
+         a3xx_mem_flush(&g->cp_mem);
+         t0 = get_clock_realtime();
+@@ -1342,6 +1580,10 @@ static void adreno3xx_realize(DeviceState *dev, Error **errp)
+         error_setg(errp, "adreno320: gmem-size out of range");
+         return;
+     }
++    if (s->speed && strcmp(s->speed, "full") && strcmp(s->speed, "device")) {
++        error_setg(errp, "adreno320: speed must be \"full\" or \"device\"");
++        return;
++    }
+     if (!adreno3xx_migration_blocker) {
+         error_setg(&adreno3xx_migration_blocker,
+                    "adreno320: the command processor runs in a host "
+@@ -1378,6 +1620,10 @@ static void adreno3xx_realize(DeviceState *dev, Error **errp)
+     a3xx_mem_init(&g->cp_mem, &s->dram_as);
+     g->cp_mem.unit = "cp";
+     g->irq_bh = qemu_bh_new(a3xx_irq_bh, g);
++    g->timing = s->speed && !strcmp(s->speed, "device");
++    g->icount = g->timing && icount_enabled();
++    qemu_cond_init(&g->sync_cond);
++    g->sync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a3xx_sync_timer, g);
+     a3xx_draw_init(g);
+     qemu_thread_create(&g->cp_thread, "adreno-cp", a3xx_cp_thread, g,
+                        QEMU_THREAD_JOINABLE);
+@@ -1396,6 +1642,8 @@ static void adreno3xx_unrealize(DeviceState *dev)
+     a3xx_draw_fini(g);
+     ir3_program_cache_clear(g);
+     qemu_bh_delete(g->irq_bh);
++    timer_free(g->sync_timer);
++    qemu_cond_destroy(&g->sync_cond);
+     qemu_cond_destroy(&g->idle_cond);
+     qemu_cond_destroy(&g->cp_cond);
+     qemu_mutex_destroy(&g->lock);
+@@ -1423,6 +1671,9 @@ static const Property adreno3xx_properties[] = {
+     DEFINE_PROP_UINT32("chip-id", Adreno3xxState, chip_id, 0x03020002),
+     DEFINE_PROP_UINT32("gmem-size", Adreno3xxState, gmem_size, 512 * KiB),
+     DEFINE_PROP_UINT32("threads", Adreno3xxState, threads, 0),
++    DEFINE_PROP_STRING("speed", Adreno3xxState, speed),
++    DEFINE_PROP_UINT64("mmcc-base", Adreno3xxState, mmcc_base, 0x04000000),
++    DEFINE_PROP_UINT64("gcc-base", Adreno3xxState, gcc_base, 0x00900000),
+     DEFINE_PROP_LINK("dram", Adreno3xxState, dram_mr, TYPE_MEMORY_REGION,
+                      MemoryRegion *),
+     DEFINE_PROP_LINK("dram-priv", Adreno3xxState, dram_priv_mr,
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index f72ddee..f6a2d38 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -86,6 +86,9 @@ typedef struct A3xxJob {
+     uint32_t nverts, vcap;
+     A3xxTri *tris;
+     uint32_t ntris, tcap;
++    bool timing;            /* count the work for the timing model */
++    bool vs_ran;            /* the vertex shader ran (no cached results) */
++    uint32_t tri_in;        /* triangles assembled, before culling */
+ 
+     /* fragment stage */
+     const Ir3Program *fs;
+@@ -164,6 +167,8 @@ typedef struct A3xxWorker {
+     uint64_t samples;
+     uint64_t ns_fs, ns_rb, quads;
+     A3xxTexCache *texcache;
++    double cost[IR3C_N];    /* timing model: what the shader ran */
++    double dev_ns;          /* and what that takes on the device */
+ } A3xxWorker;
+ 
+ typedef struct A3xxDraw {
+@@ -737,6 +742,8 @@ static void setup_triangle(A3xxJob *j, uint32_t a, uint32_t b, uint32_t c,
+     uint32_t cntl = R(g, REG_GRAS_CL_CLIP_CNTL);
+     uint32_t su = R(g, REG_GRAS_SU_MODE_CONTROL);
+     uint32_t poly[16], tmp[16];
++
++    j->tri_in++;
+     int n = 3;
+     bool halfz = cntl & (1u << 22);
+     float xs = fabsf(a3xx_uif(R(g, REG_GRAS_CL_VPORT_XSCALE)));
+@@ -1375,6 +1382,25 @@ typedef struct A3xxEdge {
+ } A3xxEdge;
+ 
+ /* Run the fragment shader on the batched quads and write their pixels */
++/*
++ * The device's time for a batch of pixels: its ALU (with the compiler's
++ * nops and the interpolation), transcendental unit and texture unit work
++ * side by side, so the slowest of them, or the fill rate, sets it.
++ */
++static double fs_time(const double *c, int npix)
++{
++    double alu = c[IR3C_ALU] * A3XX_T_ALU + c[IR3C_MAD] * A3XX_T_MAD +
++                 c[IR3C_ALU_HALF] * A3XX_T_ALU_HALF +
++                 c[IR3C_MAD_HALF] * A3XX_T_MAD_HALF +
++                 c[IR3C_NOP] * A3XX_T_NOP + c[IR3C_VARY] * A3XX_T_VARY +
++                 c[IR3C_MEM] * A3XX_T_MEM + c[IR3C_BRANCH] * A3XX_T_BRANCH;
++    double sfu = c[IR3C_SFU] * A3XX_T_SFU;
++    double t = MAX(npix * A3XX_T_FILL, alu);
++
++    t = MAX(t, sfu);
++    return MAX(t, c[IR3C_TEX]);
++}
++
+ static void shade_batch(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+                         const A3xxPrim *pr)
+ {
+@@ -1392,11 +1418,26 @@ static void shade_batch(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+         .pvt_base = R(g, REG_SP_FS_PVT_MEM_ADDR) & ~31u,
+         .pvt_stride = 0,
+         .texcache = w->texcache,
++        .cost = j->timing ? w->cost : NULL,
+     };
+ 
+     if (!w->nquads) {
+         return;
+     }
++    if (j->timing) {
++        int npix = 0;
++
++        for (int b = 0; b < w->nquads; b++) {
++            npix += ctpop8(w->quad[b].pass);
++        }
++        memset(w->cost, 0, sizeof(w->cost));
++        if (j->fs) {
++            ir3_run(&env, j->fs, w->th, 4 * w->nquads);
++            env.cost = NULL;
++        }
++        w->dev_ns += fs_time(w->cost, npix);
++        goto shaded;
++    }
+     if (j->fs) {
+         if (g->debug & A3XX_DBG_TIME) {
+             int64_t t0 = get_clock_realtime();
+@@ -1407,6 +1448,7 @@ static void shade_batch(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+             ir3_run(&env, j->fs, w->th, 4 * w->nquads);
+         }
+     }
++shaded:
+     for (int b = 0; b < w->nquads; b++) {
+         Ir3Thread *th = &w->th[4 * b];
+         int qx = w->quad[b].qx, qy = w->quad[b].qy;
+@@ -1558,6 +1600,9 @@ static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+                 pass &= ~(1 << k);
+             }
+         }
++        if (j->timing) {
++            w->dev_ns += A3XX_T_HIDDEN * (ctpop8(cov) - ctpop8(pass));
++        }
+         if (!pass) {
+             return;
+         }
+@@ -1697,13 +1742,25 @@ static void vs_chunk(A3xxJob *j, A3xxWorker *w, int chunk)
+         .quad = false,
+         .pvt_base = R(g, REG_SP_VS_PVT_MEM_ADDR) & ~31u,
+         .texcache = w->texcache,
++        .cost = j->timing ? w->cost : NULL,
+     };
+ 
+     for (uint32_t k = 0; k < n; k++) {
+         fetch_vertex(g, &w->mem, &w->vs_th[k], j->uidx[first + k],
+                      j->uinst[first + k], first + k);
+     }
+-    ir3_run(&env, j->vs, w->vs_th, n);
++    if (j->timing) {
++        double *c = w->cost;
++
++        memset(c, 0, sizeof(w->cost));
++        ir3_run(&env, j->vs, w->vs_th, n);
++        w->dev_ns += n * A3XX_T_VERTEX + A3XX_T_VERTEX_ALU *
++                     (c[IR3C_ALU] + c[IR3C_ALU_HALF] + c[IR3C_MAD] +
++                      c[IR3C_MAD_HALF] + 4 * c[IR3C_SFU]) +
++                     A3XX_T_VERTEX_MEM * c[IR3C_MEM];
++    } else {
++        ir3_run(&env, j->vs, w->vs_th, n);
++    }
+     for (uint32_t k = 0; k < n; k++) {
+         A3xxVert *v = &j->verts[first + k];
+ 
+@@ -2020,6 +2077,10 @@ static void do_resolve(A3xxGpu *g, A3xxJob *j, A3xxMem *mem)
+     if (x0 >= x1 || y0 >= y1) {
+         return;
+     }
++    if (j->timing) {
++        a3xx_timing_add(g, A3XX_T_RESOLVE +
++                        (double)(x1 - x0) * (y1 - y0) * A3XX_T_STORE);
++    }
+     spitch = bin_w * cpp;
+     mem->unit = "resolve";
+     trace_adreno3xx_resolve(mode, fmt, dbase, dpitch, x0, y0, x1, y1);
+@@ -2380,7 +2441,7 @@ static uint32_t used_vary(A3xxGpu *g)
+ }
+ 
+ 
+-void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
++static void draw(A3xxGpu *g, const A3xxDrawParams *dp)
+ {
+     A3xxDraw *d = g->draw_priv;
+     A3xxJob *j = &d->job_store;
+@@ -2496,6 +2557,7 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         j->nverts = j->nuniq;
+         key = vs->stores ? 0 : vs_key(g, j, dp, minidx, maxidx);
+         if (!vcache_get(d, j, key)) {
++            j->vs_ran = true;
+             j->phase = PHASE_VS;
+             j->nchunks = DIV_ROUND_UP(j->nuniq, VS_BATCH);
+             j->next_chunk = 0;
+@@ -2676,6 +2738,38 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     }
+ }
+ 
++void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
++{
++    A3xxDraw *d = g->draw_priv;
++    A3xxJob *j = &d->job_store;
++    double ns;
++
++    j->timing = g->timing;
++    if (!j->timing) {
++        draw(g, dp);
++        return;
++    }
++    j->vs_ran = false;
++    j->tri_in = 0;
++    j->ntris = 0;
++    for (int i = 0; i <= MAX_WORKERS; i++) {
++        d->workers[i].dev_ns = 0;
++    }
++    draw(g, dp);
++    if (((R(g, REG_RB_MODE_CONTROL) >> 8) & 7) == RB_TILING_PASS) {
++        return;         /* the binning pass: in the triangles' cost */
++    }
++    ns = A3XX_T_DRAW + j->ntris * A3XX_T_TRI_VISIBLE;
++    if (j->vs_ran && j->tri_in > j->ntris) {
++        /* culled (or outside the bin) once, when the vertices ran */
++        ns += (j->tri_in - j->ntris) * A3XX_T_TRI_CULLED;
++    }
++    for (int i = 0; i <= MAX_WORKERS; i++) {
++        ns += d->workers[i].dev_ns;
++    }
++    a3xx_timing_add(g, ns);
++}
++
+ void a3xx_event_zpass(A3xxGpu *g)
+ {
+     uint32_t addr = R(g, REG_RB_SAMPLE_COUNT_ADDR);
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index e85a844..4b4ebe3 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -483,8 +483,18 @@ struct A3xxGpu;
+ struct A3xxPrim;
+ 
+ /* What a shader run needs from the pipeline */
++/*
++ * What a shader ran, for the timing model (-global adreno320.speed=device):
++ * instruction slots by kind, summed over threads; IR3C_TEX in ns already.
++ */
++enum {
++    IR3C_ALU, IR3C_ALU_HALF, IR3C_MAD, IR3C_MAD_HALF, IR3C_NOP, IR3C_SFU,
++    IR3C_VARY, IR3C_MEM, IR3C_BRANCH, IR3C_TEX, IR3C_N
++};
++
+ typedef struct Ir3Env {
+     struct A3xxGpu *g;
++    double *cost;                   /* IR3C_N counters, or NULL */
+     A3xxMem *mem;
+     int stage;                      /* A3XX_VS / A3XX_FS */
+     const uint32_t *consts;
+@@ -639,10 +649,55 @@ typedef struct A3xxGpu {
+     uint64_t submits;
+     uint32_t ts_start;
+ 
++    /*
++     * Timing model: work done on the GPU's own timeline (virtual ns),
++     * and the CP waiting for the virtual clock to reach it before the
++     * guest can see the work finished.
++     */
++    bool timing;
++    uint32_t gpu_hz;        /* the GFX3D clock, read at submissions */
++    int64_t dev_t;          /* when the work so far is done */
++    QEMUTimer *sync_timer;
++    QemuCond sync_cond;
++    bool sync_wait, sync_go;
++    bool icount;            /* virtual time from instructions: hold it */
++    bool cp_stalled;        /* the CP polls memory the guest writes */
++
+     /* debug */
+     int debug;
+ } A3xxGpu;
+ 
++/*
++ * The Adreno 320's costs, ns per pixel / vertex / item at its 400 MHz
++ * clock (measured on a Nexus 7; chip/a320 in the GPU workbench).
++ */
++#define A3XX_REF_HZ             400000000.0
++#define A3XX_T_FILL             0.258
++#define A3XX_T_HIDDEN           0.10
++#define A3XX_T_ALU              0.0388
++#define A3XX_T_ALU_HALF         0.0195
++#define A3XX_T_MAD              0.052
++#define A3XX_T_MAD_HALF         0.0285
++#define A3XX_T_NOP              0.0025
++#define A3XX_T_SFU              0.31
++#define A3XX_T_VARY             0.095
++#define A3XX_T_MEM              2.85
++#define A3XX_T_BRANCH           0.10
++#define A3XX_T_TEX              0.33    /* texels of 1-2 bytes, compressed */
++#define A3XX_T_TEX_32           0.57
++#define A3XX_T_TEX_64           1.1
++#define A3XX_T_TEX_128          2.2
++#define A3XX_T_VERTEX           3.0
++#define A3XX_T_VERTEX_ALU       0.020
++#define A3XX_T_VERTEX_MEM       3.5
++#define A3XX_T_TRI_CULLED       11.1
++#define A3XX_T_TRI_VISIBLE      17.0
++#define A3XX_T_DRAW             800.0
++#define A3XX_T_STORE            1.9     /* GMEM to memory, a pixel */
++#define A3XX_T_RESOLVE          2000.0  /* each resolve */
++
++void a3xx_timing_add(A3xxGpu *g, double ns);
++
+ #define A3XX_DBG_CP     0x01
+ #define A3XX_DBG_DRAW   0x02
+ #define A3XX_DBG_SHADER 0x04
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 655af74..74fcc3a 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -90,9 +90,11 @@ static uint16_t alu_f16(float f)
+         if (fabsf(f) < ldexpf(1.0f, -14)) {    /* smallest normal half */
+             return signbit(f) ? 0x8000 : 0;
+         }
+-        if (fabsf(f) >= 65520.0f) {
++        if (fabsf(f) >= 65504.0f) {
+             return (signbit(f) ? 0x8000 : 0) | 0x7bff;
+         }
++        /* drop the mantissa bits a half does not keep: exact after */
++        f = a3xx_uif(a3xx_fui(f) & ~0x1fffu);
+     }
+     return a3xx_f32_to_f16(f);
+ }
+@@ -1850,6 +1852,43 @@ static void exec_cat6(Ir3Env *env, Ir3Thread *t, int tid, const Ir3Op *op)
+ 
+ #define IR3_STEP_LIMIT 4000000
+ 
++/* the timing model's count of what ran: slots of each kind, per thread */
++static void ir3_count(Ir3Env *env, const Ir3Op *op, int nact)
++{
++    int kind;
++
++    switch (op->cat) {
++    case 0:
++        if (op->opc == 0) {
++            kind = IR3C_NOP;
++        } else if (op->opc == 1 || op->opc == 2) {
++            kind = IR3C_BRANCH;
++        } else {
++            return;
++        }
++        break;
++    case 1:
++        kind = op->dst_half ? IR3C_ALU_HALF : IR3C_ALU;
++        break;
++    case 2:
++        kind = op->opc == 57 ? IR3C_VARY :
++               op->dst_half ? IR3C_ALU_HALF : IR3C_ALU;
++        break;
++    case 3:
++        kind = op->dst_half ? IR3C_MAD_HALF : IR3C_MAD;
++        break;
++    case 4:
++        kind = IR3C_SFU;
++        break;
++    case 6:
++        kind = IR3C_MEM;
++        break;
++    default:            /* texture reads are counted as they sample */
++        return;
++    }
++    env->cost[kind] += (double)nact * (op->repeat + 1);
++}
++
+ void ir3_run(Ir3Env *env, const Ir3Program *prog, Ir3Thread *th, int n)
+ {
+     uint8_t mask[64];
+@@ -1893,6 +1932,9 @@ void ir3_run(Ir3Env *env, const Ir3Program *prog, Ir3Thread *th, int n)
+             nact += mask[i];
+         }
+         op = &prog->ops[pc];
++        if (env->cost) {
++            ir3_count(env, op, nact);
++        }
+ 
+         switch (op->cat) {
+         case 0:
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index e486b84..60a9306 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1855,6 +1855,13 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     if (!tex_view(env, tex, &v)) {
+         goto swizzle;
+     }
++    if (env->cost) {
++        int bpt = v.tf.bw > 1 ? 0 : v.tf.cpp;   /* compressed: the cheapest */
++
++        env->cost[IR3C_TEX] += bpt <= 2 ? A3XX_T_TEX : bpt <= 4 ?
++                               A3XX_T_TEX_32 : bpt <= 8 ? A3XX_T_TEX_64 :
++                               A3XX_T_TEX_128;
++    }
+     {
+         uint32_t si = ((env->tex_offset_reg & 0xff) + samp) % A3XX_MAX_TEX;
+         ss.s0 = env->st->samp[si][0];
+diff --git a/include/hw/misc/adreno3xx.h b/include/hw/misc/adreno3xx.h
+index 8910241..f1c939a 100644
+--- a/include/hw/misc/adreno3xx.h
++++ b/include/hw/misc/adreno3xx.h
+@@ -57,6 +57,9 @@ struct Adreno3xxState {
+     uint32_t chip_id;
+     uint32_t gmem_size;
+     uint32_t threads;       /* fragment worker threads (0: automatic) */
++    char *speed;            /* "full" (default) or "device" */
++    uint64_t mmcc_base;     /* clock controllers, for the GPU clock */
++    uint64_t gcc_base;
+     bool powered;
+ 
+     /* Opaque model state, see adreno3xx_internal.h */

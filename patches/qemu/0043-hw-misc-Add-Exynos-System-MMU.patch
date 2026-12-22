@@ -1,0 +1,403 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:46:18 +0100
+Subject: [PATCH] hw/misc: Add Exynos System MMU
+
+The SysMMUs of Exynos4 SoCs translate the addresses of one bus master
+each through a two-level page table: 4096 entries of 1 MiB sections or
+pointers to 256-entry tables of 64 KiB and 4 KiB pages.  Model versions
+1.x to 3.x as Linux's exynos-iommu driver programs them: control, config
+and page table base registers, the version register, translation faults
+reported through the interrupt status and fault address registers.
+
+The master side is an IOMMU memory region to hand to the master as its
+DMA memory.  With the walk done on every translation there is no TLB, so
+the flush registers do nothing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos_sysmmu.c         | 303 ++++++++++++++++++++++++++++++++
+ hw/misc/meson.build             |   1 +
+ hw/misc/trace-events            |   5 +
+ include/hw/misc/exynos_sysmmu.h |  36 ++++
+ 4 files changed, 345 insertions(+)
+ create mode 100644 hw/misc/exynos_sysmmu.c
+ create mode 100644 include/hw/misc/exynos_sysmmu.h
+
+diff --git a/hw/misc/exynos_sysmmu.c b/hw/misc/exynos_sysmmu.c
+new file mode 100644
+index 0000000..a81c215
+--- /dev/null
++++ b/hw/misc/exynos_sysmmu.c
+@@ -0,0 +1,303 @@
++/*
++ * Samsung Exynos System MMU (versions 1.x to 3.x)
++ *
++ * Each SysMMU sits between one bus master (the display controller, the
++ * video codec, a camera block...) and memory.  When enabled it translates
++ * the master's addresses through a two-level page table: 4096 first-level
++ * entries of 1 MiB sections or pointers to second-level tables of 256
++ * entries for 64 KiB or 4 KiB pages.  Translation faults are reported in
++ * the interrupt status and fault address registers.
++ *
++ * The master side is an IOMMU memory region; give it to the master as its
++ * DMA memory.  TLB maintenance registers are accepted and ignored since
++ * the walk is done on every access.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/misc/exynos_sysmmu.h"
++#include "migration/vmstate.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++
++#define TYPE_EXYNOS_SYSMMU_IOMMU_MEMORY_REGION "exynos-sysmmu-iommu-memory-region"
++
++#define REG_MMU_CTRL        0x000
++#define REG_MMU_CFG         0x004
++#define REG_MMU_STATUS      0x008
++#define REG_MMU_FLUSH       0x00c
++#define REG_MMU_FLUSH_ENTRY 0x010
++#define REG_PT_BASE_ADDR    0x014
++#define REG_INT_STATUS      0x018
++#define REG_INT_CLEAR       0x01c
++#define REG_PAGE_FAULT_ADDR 0x024
++#define REG_AW_FAULT_ADDR   0x028
++#define REG_AR_FAULT_ADDR   0x02c
++#define REG_MMU_VERSION     0x034
++
++#define CTRL_ENABLE         BIT(0)
++#define CTRL_BLOCK          BIT(1)
++#define STATUS_BLOCKED      BIT(0)
++
++/* Interrupt sources: bit numbers as reported in REG_INT_STATUS */
++#define INT_PAGEFAULT       0
++#define INT_AR_MULTIHIT     1
++#define INT_AW_MULTIHIT     2
++#define INT_BUSERROR        3
++#define INT_AR_SECURITY     4
++#define INT_AR_ACCESS       5
++#define INT_AW_SECURITY     6
++#define INT_AW_ACCESS       7
++
++/* Version register: major in bits 31:28, minor in 27:21 */
++#define MMU_VERSION(maj, min) (((maj) << 28) | ((min) << 21))
++
++#define SECT_SIZE           (1 << 20)
++#define LPAGE_SIZE          (1 << 16)
++#define SPAGE_SIZE          (1 << 12)
++
++static uint32_t sysmmu_ldl(hwaddr addr, bool *ok)
++{
++    MemTxResult res;
++    uint32_t val = address_space_ldl_le(&address_space_memory, addr,
++                                        MEMTXATTRS_UNSPECIFIED, &res);
++
++    *ok = res == MEMTX_OK;
++    return val;
++}
++
++static void sysmmu_update_irq(ExynosSysmmuState *s)
++{
++    qemu_set_irq(s->irq, s->int_status != 0);
++}
++
++static void sysmmu_fault(ExynosSysmmuState *s, hwaddr iova, bool write)
++{
++    trace_exynos_sysmmu_fault(s->id, iova, write);
++    if (!s->int_status) {
++        s->fault_addr = iova;
++        s->int_status |= BIT(INT_PAGEFAULT);
++        sysmmu_update_irq(s);
++    }
++}
++
++static IOMMUTLBEntry exynos_sysmmu_translate(IOMMUMemoryRegion *iommu,
++                                             hwaddr addr,
++                                             IOMMUAccessFlags flag,
++                                             int iommu_idx)
++{
++    ExynosSysmmuState *s = container_of(iommu, ExynosSysmmuState, iommu);
++    IOMMUTLBEntry entry = {
++        .target_as = &address_space_memory,
++        .iova = addr,
++        .translated_addr = addr,
++        .addr_mask = SPAGE_SIZE - 1,
++        .perm = IOMMU_RW,
++    };
++    uint32_t lv1, lv2;
++    bool ok;
++
++    addr &= 0xffffffff;
++    if (!(s->ctrl & CTRL_ENABLE)) {
++        /* Disabled: addresses pass through */
++        return entry;
++    }
++
++    lv1 = sysmmu_ldl(s->pt_base + (addr >> 20) * 4, &ok);
++    if (ok && (lv1 & 3) == 2) {
++        entry.iova = addr & ~(hwaddr)(SECT_SIZE - 1);
++        entry.translated_addr = lv1 & ~(SECT_SIZE - 1);
++        entry.addr_mask = SECT_SIZE - 1;
++        return entry;
++    }
++    if (ok && (lv1 & 3) == 1) {
++        lv2 = sysmmu_ldl((lv1 & ~0x3ff) + ((addr >> 12) & 0xff) * 4, &ok);
++        if (ok && (lv2 & 2)) {
++            entry.iova = addr & ~(hwaddr)(SPAGE_SIZE - 1);
++            entry.translated_addr = lv2 & ~(SPAGE_SIZE - 1);
++            return entry;
++        }
++        if (ok && (lv2 & 3) == 1) {
++            entry.iova = addr & ~(hwaddr)(LPAGE_SIZE - 1);
++            entry.translated_addr = lv2 & ~(LPAGE_SIZE - 1);
++            entry.addr_mask = LPAGE_SIZE - 1;
++            return entry;
++        }
++    }
++
++    sysmmu_fault(s, addr, flag & IOMMU_WO);
++    entry.perm = IOMMU_NONE;
++    return entry;
++}
++
++static uint64_t exynos_sysmmu_read(void *opaque, hwaddr offset,
++                                   unsigned size)
++{
++    ExynosSysmmuState *s = opaque;
++    uint32_t val = 0;
++
++    switch (offset) {
++    case REG_MMU_CTRL:
++        val = s->ctrl;
++        break;
++    case REG_MMU_CFG:
++        val = s->cfg;
++        break;
++    case REG_MMU_STATUS:
++        val = (s->ctrl & CTRL_BLOCK) ? STATUS_BLOCKED : 0;
++        break;
++    case REG_PT_BASE_ADDR:
++        val = s->pt_base;
++        break;
++    case REG_INT_STATUS:
++        val = s->int_status;
++        break;
++    case REG_PAGE_FAULT_ADDR:
++    case REG_AW_FAULT_ADDR:
++    case REG_AR_FAULT_ADDR:
++        val = s->fault_addr;
++        break;
++    case REG_MMU_VERSION:
++        val = MMU_VERSION(s->version >> 8, s->version & 0x7f);
++        break;
++    default:
++        break;
++    }
++    trace_exynos_sysmmu_read(s->id, offset, val);
++    return val;
++}
++
++static void exynos_sysmmu_write(void *opaque, hwaddr offset,
++                                uint64_t val, unsigned size)
++{
++    ExynosSysmmuState *s = opaque;
++
++    trace_exynos_sysmmu_write(s->id, offset, val);
++
++    switch (offset) {
++    case REG_MMU_CTRL:
++        s->ctrl = val & (CTRL_ENABLE | CTRL_BLOCK);
++        break;
++    case REG_MMU_CFG:
++        s->cfg = val;
++        break;
++    case REG_PT_BASE_ADDR:
++        s->pt_base = val & ~0x3fff;
++        break;
++    case REG_INT_CLEAR:
++        s->int_status &= ~val;
++        sysmmu_update_irq(s);
++        break;
++    case REG_MMU_FLUSH:
++    case REG_MMU_FLUSH_ENTRY:
++    default:
++        /* No TLB to maintain */
++        break;
++    }
++}
++
++static const MemoryRegionOps exynos_sysmmu_ops = {
++    .read = exynos_sysmmu_read,
++    .write = exynos_sysmmu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos_sysmmu_reset_hold(Object *obj, ResetType type)
++{
++    ExynosSysmmuState *s = EXYNOS_SYSMMU(obj);
++
++    s->ctrl = 0;
++    s->cfg = 0;
++    s->pt_base = 0;
++    s->int_status = 0;
++    s->fault_addr = 0;
++}
++
++static void exynos_sysmmu_reset_exit(Object *obj, ResetType type)
++{
++    sysmmu_update_irq(EXYNOS_SYSMMU(obj));
++}
++
++static void exynos_sysmmu_init(Object *obj)
++{
++    ExynosSysmmuState *s = EXYNOS_SYSMMU(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos_sysmmu_ops, s,
++                          TYPE_EXYNOS_SYSMMU, 0x1000);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    memory_region_init_iommu(&s->iommu, sizeof(s->iommu),
++                             TYPE_EXYNOS_SYSMMU_IOMMU_MEMORY_REGION, obj,
++                             "exynos-sysmmu", UINT32_MAX + 1ULL);
++}
++
++static const VMStateDescription exynos_sysmmu_vmstate = {
++    .name = TYPE_EXYNOS_SYSMMU,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(ctrl, ExynosSysmmuState),
++        VMSTATE_UINT32(cfg, ExynosSysmmuState),
++        VMSTATE_UINT32(pt_base, ExynosSysmmuState),
++        VMSTATE_UINT32(int_status, ExynosSysmmuState),
++        VMSTATE_UINT32(fault_addr, ExynosSysmmuState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property exynos_sysmmu_properties[] = {
++    /* Major << 8 | minor; Exynos4210 has 3.0, Exynos4412 3.2 */
++    DEFINE_PROP_UINT32("version", ExynosSysmmuState, version, 0x302),
++    /* For tracing only */
++    DEFINE_PROP_UINT32("id", ExynosSysmmuState, id, 0),
++};
++
++static void exynos_sysmmu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Exynos System MMU";
++    dc->vmsd = &exynos_sysmmu_vmstate;
++    rc->phases.hold = exynos_sysmmu_reset_hold;
++    rc->phases.exit = exynos_sysmmu_reset_exit;
++    device_class_set_props(dc, exynos_sysmmu_properties);
++}
++
++static void exynos_sysmmu_iommu_class_init(ObjectClass *klass,
++                                           const void *data)
++{
++    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(klass);
++
++    imrc->translate = exynos_sysmmu_translate;
++}
++
++static const TypeInfo exynos_sysmmu_types[] = {
++    {
++        .name          = TYPE_EXYNOS_SYSMMU,
++        .parent        = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(ExynosSysmmuState),
++        .instance_init = exynos_sysmmu_init,
++        .class_init    = exynos_sysmmu_class_init,
++    }, {
++        .name          = TYPE_EXYNOS_SYSMMU_IOMMU_MEMORY_REGION,
++        .parent        = TYPE_IOMMU_MEMORY_REGION,
++        .class_init    = exynos_sysmmu_iommu_class_init,
++    },
++};
++
++DEFINE_TYPES(exynos_sysmmu_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 49b6ea0..be708a9 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -67,6 +67,7 @@ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos
+   'exynos4412_pmu.c', 'exynos4412_cmu.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
++system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos_sysmmu.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 18ce01d..61fe8db 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -458,3 +458,8 @@ max77686_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+ # max77693.c
+ max77693_read(const char *dev, uint8_t reg, uint8_t val) "%s reg 0x%02x -> 0x%02x"
+ max77693_write(const char *dev, uint8_t reg, uint8_t val) "%s reg 0x%02x <- 0x%02x"
++
++# exynos_sysmmu.c
++exynos_sysmmu_read(uint32_t id, uint64_t offset, uint32_t val) "sysmmu%u 0x%03" PRIx64 " -> 0x%08" PRIx32
++exynos_sysmmu_write(uint32_t id, uint64_t offset, uint64_t val) "sysmmu%u 0x%03" PRIx64 " <- 0x%08" PRIx64
++exynos_sysmmu_fault(uint32_t id, uint64_t iova, bool write) "sysmmu%u fault at 0x%08" PRIx64 " write %d"
+diff --git a/include/hw/misc/exynos_sysmmu.h b/include/hw/misc/exynos_sysmmu.h
+new file mode 100644
+index 0000000..52d4685
+--- /dev/null
++++ b/include/hw/misc/exynos_sysmmu.h
+@@ -0,0 +1,36 @@
++/*
++ * Samsung Exynos System MMU (versions 1.x to 3.x)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_EXYNOS_SYSMMU_H
++#define HW_MISC_EXYNOS_SYSMMU_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_EXYNOS_SYSMMU "exynos.sysmmu"
++OBJECT_DECLARE_SIMPLE_TYPE(ExynosSysmmuState, EXYNOS_SYSMMU)
++
++struct ExynosSysmmuState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    /* What the bus master behind this SysMMU sees as memory */
++    IOMMUMemoryRegion iommu;
++    qemu_irq irq;
++
++    uint32_t ctrl;
++    uint32_t cfg;
++    uint32_t pt_base;
++    uint32_t int_status;
++    uint32_t fault_addr;
++
++    uint32_t version;
++    uint32_t id;
++};
++
++#endif

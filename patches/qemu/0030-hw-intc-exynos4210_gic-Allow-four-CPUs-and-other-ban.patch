@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:39:38 +0100
+Subject: [PATCH] hw/intc/exynos4210_gic: Allow four CPUs and other bank
+ spacing
+
+The Exynos4412 uses the same external GIC with four cores, and spaces
+the per-CPU banks of the distributor and CPU interface 0x4000 apart
+rather than 0x8000 (the cpu-offset of its device tree).  Raise the CPU
+limit to four, turn the spacing into a "cpu-offset" property defaulting
+to the Exynos4210 value, and report bad settings instead of asserting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/intc/exynos4210_gic.c         | 22 ++++++++++++++--------
+ include/hw/intc/exynos4210_gic.h |  3 ++-
+ 2 files changed, 16 insertions(+), 9 deletions(-)
+
+diff --git a/hw/intc/exynos4210_gic.c b/hw/intc/exynos4210_gic.c
+index d15e411..20bb64c 100644
+--- a/hw/intc/exynos4210_gic.c
++++ b/hw/intc/exynos4210_gic.c
+@@ -36,11 +36,6 @@
+ #define EXYNOS4210_EXT_GIC_CPU_REGION_SIZE     0x10000
+ #define EXYNOS4210_EXT_GIC_DIST_REGION_SIZE    0x10000
+ 
+-#define EXYNOS4210_EXT_GIC_PER_CPU_OFFSET      0x8000
+-#define EXYNOS4210_EXT_GIC_CPU_GET_OFFSET(n) \
+-    ((n) * EXYNOS4210_EXT_GIC_PER_CPU_OFFSET)
+-#define EXYNOS4210_EXT_GIC_DIST_GET_OFFSET(n) \
+-    ((n) * EXYNOS4210_EXT_GIC_PER_CPU_OFFSET)
+ 
+ #define EXYNOS4210_GIC_CPU_REGION_SIZE  0x100
+ #define EXYNOS4210_GIC_DIST_REGION_SIZE 0x1000
+@@ -83,7 +78,16 @@ static void exynos4210_gic_realize(DeviceState *dev, Error **errp)
+      * enough room for the cpu numbers.  gcc 9.2.1 on 32-bit x86
+      * doesn't figure this out, otherwise and gives spurious warnings.
+      */
+-    assert(n <= EXYNOS4210_GIC_NCPUS);
++    if (n > EXYNOS4210_GIC_NCPUS) {
++        error_setg(errp, "num-cpu must be at most %d", EXYNOS4210_GIC_NCPUS);
++        return;
++    }
++    if (s->cpu_offset < EXYNOS4210_GIC_DIST_REGION_SIZE ||
++        s->cpu_offset * n > EXYNOS4210_EXT_GIC_CPU_REGION_SIZE) {
++        error_setg(errp, "cpu-offset 0x%x does not fit %u CPUs",
++                   s->cpu_offset, n);
++        return;
++    }
+     for (i = 0; i < n; i++) {
+         g_autofree char *cpu_alias_name = g_strdup_printf("exynos4210-gic-alias_cpu%u", i);
+         g_autofree char *dist_alias_name = g_strdup_printf("exynos4210-gic-alias_dist%u", i);
+@@ -95,7 +99,7 @@ static void exynos4210_gic_realize(DeviceState *dev, Error **errp)
+                                  0,
+                                  EXYNOS4210_GIC_CPU_REGION_SIZE);
+         memory_region_add_subregion(&s->cpu_container,
+-                EXYNOS4210_EXT_GIC_CPU_GET_OFFSET(i), &s->cpu_alias[i]);
++                i * s->cpu_offset, &s->cpu_alias[i]);
+ 
+         /* Map Distributor per SMP Core */
+         memory_region_init_alias(&s->dist_alias[i], obj,
+@@ -104,7 +108,7 @@ static void exynos4210_gic_realize(DeviceState *dev, Error **errp)
+                                  0,
+                                  EXYNOS4210_GIC_DIST_REGION_SIZE);
+         memory_region_add_subregion(&s->dist_container,
+-                EXYNOS4210_EXT_GIC_DIST_GET_OFFSET(i), &s->dist_alias[i]);
++                i * s->cpu_offset, &s->dist_alias[i]);
+     }
+ 
+     sysbus_init_mmio(sbd, &s->cpu_container);
+@@ -113,6 +117,8 @@ static void exynos4210_gic_realize(DeviceState *dev, Error **errp)
+ 
+ static const Property exynos4210_gic_properties[] = {
+     DEFINE_PROP_UINT32("num-cpu", Exynos4210GicState, num_cpu, 1),
++    /* Distance between the per-CPU banks of each interface */
++    DEFINE_PROP_UINT32("cpu-offset", Exynos4210GicState, cpu_offset, 0x8000),
+ };
+ 
+ static void exynos4210_gic_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/intc/exynos4210_gic.h b/include/hw/intc/exynos4210_gic.h
+index 6ffe57c..416985c 100644
+--- a/include/hw/intc/exynos4210_gic.h
++++ b/include/hw/intc/exynos4210_gic.h
+@@ -27,7 +27,7 @@
+ #define TYPE_EXYNOS4210_GIC "exynos4210.gic"
+ OBJECT_DECLARE_SIMPLE_TYPE(Exynos4210GicState, EXYNOS4210_GIC)
+ 
+-#define EXYNOS4210_GIC_NCPUS 2
++#define EXYNOS4210_GIC_NCPUS 4
+ 
+ struct Exynos4210GicState {
+     SysBusDevice parent_obj;
+@@ -37,6 +37,7 @@ struct Exynos4210GicState {
+     MemoryRegion cpu_alias[EXYNOS4210_GIC_NCPUS];
+     MemoryRegion dist_alias[EXYNOS4210_GIC_NCPUS];
+     uint32_t num_cpu;
++    uint32_t cpu_offset;
+     DeviceState *gic;
+ };
+ 

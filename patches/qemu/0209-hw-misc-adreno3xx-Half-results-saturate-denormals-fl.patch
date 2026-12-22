@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:39:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Half results saturate, denormals flush
+
+Half precision results flush subnormals to zero and saturate at 65504
+(an Adreno 320 turns 70000 into 65504 and 1e-5 into 0 in mediump);
+single precision results flush denormals to zero too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_ir3.c | 36 ++++++++++++++++++++++++++++++------
+ 1 file changed, 30 insertions(+), 6 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 6e74dc7..803315b 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -79,6 +79,30 @@ uint16_t a3xx_f32_to_f16(float f)
+     }
+ }
+ 
++/*
++ * Half results of the ALUs: subnormals flush to zero and finite values
++ * too large for a half saturate at 65504 (an Adreno 320 turns 70000 into
++ * 65504, 1e-5 into 0).
++ */
++static uint16_t alu_f16(float f)
++{
++    if (isfinite(f)) {
++        if (fabsf(f) < ldexpf(1.0f, -14)) {    /* smallest normal half */
++            return signbit(f) ? 0x8000 : 0;
++        }
++        if (fabsf(f) >= 65520.0f) {
++            return (signbit(f) ? 0x8000 : 0) | 0x7bff;
++        }
++    }
++    return a3xx_f32_to_f16(f);
++}
++
++/* full results: subnormals flush to zero */
++static float alu_ftz(float f)
++{
++    return (f != 0 && fabsf(f) < FLT_MIN) ? copysignf(0.0f, f) : f;
++}
++
+ static float f16_table[65536];
+ 
+ static float f16_to_f32_slow(uint16_t h)
+@@ -908,12 +932,12 @@ static uint32_t src_raw(Ir3Env *env, Ir3Thread *t, const Ir3Src *s, int rpt,
+         v = env->consts[idx];
+         if (half) {
+             /* constant demotion: fp32 constants read as fp16 */
+-            return float_op ? a3xx_f32_to_f16(a3xx_uif(v)) : (v & 0xffff);
++            return float_op ? alu_f16(a3xx_uif(v)) : (v & 0xffff);
+         }
+         return v;
+     case IR3_SRC_IMMED:
+         if (s->flags & IR3_SF_FLUT) {
+-            return half ? a3xx_f32_to_f16(a3xx_uif(s->imm)) : s->imm;
++            return half ? alu_f16(a3xx_uif(s->imm)) : s->imm;
+         }
+         return half ? (s->imm & 0xffff) : s->imm;
+     }
+@@ -1031,7 +1055,7 @@ static void dst_f(Ir3Thread *t, int idx, bool half, bool sat, float f)
+     if (sat) {
+         f = isnan(f) ? 0.0f : MIN(MAX(f, 0.0f), 1.0f);
+     }
+-    dst_write(t, idx, half, half ? a3xx_f32_to_f16(f) : a3xx_fui(f));
++    dst_write(t, idx, half, half ? alu_f16(f) : a3xx_fui(alu_ftz(f)));
+ }
+ 
+ static bool cmp_f(uint32_t cond, float a, float b)
+@@ -1142,7 +1166,7 @@ static void exec_cat1(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+         }
+         switch (dt) {
+         case 0:
+-            out = a3xx_f32_to_f16(f);
++            out = alu_f16(f);
+             break;
+         case 1:
+             out = a3xx_fui(f);
+@@ -1200,7 +1224,7 @@ static void exec_cat1(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+         }
+         switch (dt) {
+         case 0:
+-            out = a3xx_f32_to_f16((float)v);
++            out = alu_f16((float)v);
+             break;
+         case 1:
+             out = a3xx_fui((float)v);
+@@ -1564,7 +1588,7 @@ static void tex_write(Ir3Thread *t, const Ir3Op *op, const uint32_t *v,
+         }
+         if (op->dst_half) {
+             uint32_t x = is_int ? (v[c] & 0xffff) :
+-                         a3xx_f32_to_f16(a3xx_uif(v[c]));
++                         alu_f16(a3xx_uif(v[c]));
+             dst_write(t, op->dst + c, true, x);
+         } else {
+             dst_write(t, op->dst + c, false, v[c]);

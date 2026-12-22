@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 20:06:16 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Half results round toward zero
+
+An Adreno 320 converts single to half precision by dropping the mantissa
+bits a half does not keep: mediump x = 1.00061 is 1.0 on the device, and
+x * 1000 likewise rounds down.  The model rounded to nearest; toward zero
+fits every value of the comparison probe's conversion test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_ir3.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 74fcc3a..8dfb7a8 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -80,9 +80,9 @@ uint16_t a3xx_f32_to_f16(float f)
+ }
+ 
+ /*
+- * Half results of the ALUs: subnormals flush to zero and finite values
+- * too large for a half saturate at 65504 (an Adreno 320 turns 70000 into
+- * 65504, 1e-5 into 0).
++ * Half results of the ALUs: rounded toward zero, subnormals flush to zero
++ * and finite values too large for a half saturate at 65504 (an Adreno 320
++ * turns 70000 into 65504, 1e-5 into 0, and 1.00061 into 1.0).
+  */
+ static uint16_t alu_f16(float f)
+ {

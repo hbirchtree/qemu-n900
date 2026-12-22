@@ -1,0 +1,134 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:46:18 +0100
+Subject: [PATCH] hw/display/exynos4210_fimd: Read frame buffers through an
+ optional DMA region
+
+On the Exynos4412 FIMD sits behind a System MMU and Linux hands it IOMMU
+addresses; the pages behind a frame buffer need not be contiguous, so
+mapping it as one host buffer does not work.
+
+Add an optional "dma-memory" link.  When it is set, windows are drawn by
+reading each line through an address space on it, without dirty
+tracking.  Boards that do not set it keep the mapped, dirty-tracked
+path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_fimd.c | 60 +++++++++++++++++++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/exynos4210_fimd.c b/hw/display/exynos4210_fimd.c
+index e85e044..4cd2263 100644
+--- a/hw/display/exynos4210_fimd.c
++++ b/hw/display/exynos4210_fimd.c
+@@ -294,6 +294,8 @@ struct Exynos4210fimdWindow {
+     MemoryRegionSection mem_section; /* RAM fragment containing framebuffer */
+     uint8_t *host_fb_addr;           /* Host pointer to window's framebuffer */
+     hwaddr fb_len;       /* Framebuffer length */
++    hwaddr dma_fb_addr;  /* Framebuffer address, when read through dma_as */
++    bool dma_fb;         /* Framebuffer is read line by line from dma_as */
+ };
+ 
+ #define TYPE_EXYNOS4210_FIMD "exynos4210.fimd"
+@@ -306,6 +308,8 @@ struct Exynos4210fimdState {
+     QemuConsole *console;
+     qemu_irq irq[3];
+     MemoryRegion *fbmem;
++    MemoryRegion *dma_mr;   /* What the controller sees, e.g. via an IOMMU */
++    AddressSpace dma_as;
+ 
+     uint32_t vidcon[4];     /* Video main control registers 0-3 */
+     uint32_t vidtcon[4];    /* Video time control registers 0-3 */
+@@ -1105,6 +1109,17 @@ static void fimd_update_memory_section(Exynos4210fimdState *s, unsigned win)
+         goto error_return;
+     }
+ 
++    if (s->dma_mr) {
++        /*
++         * Behind an IOMMU the frame buffer need not be contiguous in
++         * guest RAM: read it a line at a time when drawing.
++         */
++        w->dma_fb_addr = fb_start_addr;
++        w->dma_fb = true;
++        exynos4210_fimd_invalidate(s);
++        return;
++    }
++
+     w->mem_section = memory_region_find(s->fbmem, fb_start_addr, w->fb_len);
+     if (!w->mem_section.mr) {
+         qemu_log_mask(LOG_GUEST_ERROR,
+@@ -1145,6 +1160,7 @@ static void fimd_update_memory_section(Exynos4210fimdState *s, unsigned win)
+     return;
+ 
+ error_return:
++    w->dma_fb = false;
+     memory_region_unref(w->mem_section.mr);
+     w->mem_section.mr = NULL;
+     w->mem_section.size = int128_zero();
+@@ -1267,7 +1283,40 @@ static bool exynos4210_fimd_update(void *opaque)
+ 
+     for (i = 0; i < NUM_OF_WINDOWS; i++) {
+         w = &s->window[i];
+-        if ((w->wincon & FIMD_WINCON_ENWIN) && w->host_fb_addr) {
++        if ((w->wincon & FIMD_WINCON_ENWIN) && w->dma_fb) {
++            uint32_t rightbot_x, rightbot_y;
++            g_autofree uint8_t *linebuf = NULL;
++
++            if (w->lefttop_x >= global_width ||
++                w->lefttop_y >= global_height) {
++                continue;
++            }
++            rightbot_x = MIN(w->rightbot_x, global_width - 1);
++            rightbot_y = MIN(w->rightbot_y, global_height - 1);
++            scrn_height = rightbot_y - w->lefttop_y + 1;
++            scrn_width = w->virtpage_width;
++            window_width = rightbot_x - w->lefttop_x + 1;
++            inc_size = scrn_width + w->virtpage_offsize;
++            /* draw_line() consumes 8 bytes at a time */
++            linebuf = g_malloc0(scrn_width + 8);
++
++            /* No dirty tracking through an IOMMU: redraw every line */
++            for (line = 0; line < scrn_height; line++) {
++                address_space_read(&s->dma_as,
++                                   w->dma_fb_addr + line * inc_size,
++                                   MEMTXATTRS_UNSPECIFIED, linebuf,
++                                   scrn_width);
++                w->draw_line(w, linebuf, s->ifb +
++                             w->lefttop_x * RGBA_SIZE + (w->lefttop_y + line) *
++                             global_width * RGBA_SIZE,
++                             window_width, blend);
++            }
++            if (first_line == -1 || w->lefttop_y < first_line) {
++                first_line = w->lefttop_y;
++            }
++            last_line = MAX(last_line, (int)rightbot_y);
++            blend = true;
++        } else if ((w->wincon & FIMD_WINCON_ENWIN) && w->host_fb_addr) {
+             uint32_t rightbot_x, rightbot_y;
+ 
+             if (w->lefttop_x >= global_width ||
+@@ -1939,6 +1988,12 @@ static const GraphicHwOps exynos4210_fimd_ops = {
+ static const Property exynos4210_fimd_properties[] = {
+     DEFINE_PROP_LINK("framebuffer-memory", Exynos4210fimdState, fbmem,
+                      TYPE_MEMORY_REGION, MemoryRegion *),
++    /*
++     * Optional: the memory the controller's DMA sees when it differs from
++     * framebuffer-memory, typically the output of an IOMMU.
++     */
++    DEFINE_PROP_LINK("dma-memory", Exynos4210fimdState, dma_mr,
++                     TYPE_MEMORY_REGION, MemoryRegion *),
+ };
+ 
+ static void exynos4210_fimd_init(Object *obj)
+@@ -1975,6 +2030,9 @@ static void exynos4210_fimd_realize(DeviceState *dev, Error **errp)
+         return;
+     }
+ 
++    if (s->dma_mr) {
++        address_space_init(&s->dma_as, s->dma_mr, "exynos4210.fimd-dma");
++    }
+     s->console = qemu_graphic_console_create(dev, 0, &exynos4210_fimd_ops, s);
+ }
+ 

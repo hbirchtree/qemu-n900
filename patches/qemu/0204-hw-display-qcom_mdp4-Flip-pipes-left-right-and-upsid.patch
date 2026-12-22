@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:44:25 +0100
+Subject: [PATCH] hw/display/qcom_mdp4: Flip pipes left-right and upside down
+
+Android turns its picture upside down, for portrait upside down and the
+second landscape rotation, with the pipe's FLIP_LR and FLIP_UD bits;
+without them that landscape showed upside down.  The flips apply within
+the source rectangle.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/qcom_mdp4.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/hw/display/qcom_mdp4.c b/hw/display/qcom_mdp4.c
+index 2b77695..0923bed 100644
+--- a/hw/display/qcom_mdp4.c
++++ b/hw/display/qcom_mdp4.c
+@@ -72,6 +72,8 @@
+ #define FMT_SOLID_FILL          BIT(22)
+ #define FMT_FRAME_FORMAT(f)     (((f) >> 29) & 3)
+ #define OP_MODE_SRC_YCBCR       BIT(9)
++#define OP_MODE_FLIP_LR         BIT(13)
++#define OP_MODE_FLIP_UD         BIT(14)
+ /*
+  * Blend: out = fg * fg_a + bg * bg_a, each alpha selected from the stage's
+  * constants or a layer's pixel alpha, optionally modulated by the
+@@ -312,12 +314,15 @@ static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
+     MemTxAttrs attrs = { .requester_id = s->requester_id };
+     g_autofree uint8_t *line = NULL;
+     bool base_stage = stage <= 1;
++    /* Android turns the screen upside down with these, within the source */
++    uint32_t op = REG(s, base + PIPE_OP_MODE);
++    bool flip_lr = op & OP_MODE_FLIP_LR, flip_ud = op & OP_MODE_FLIP_UD;
+     Mdp4Fetch f;
+     int x, y, i;
+ 
+     if (!sw || !sh || !dw || !dh || (fmt & FMT_SOLID_FILL) ||
+         FMT_FRAME_FORMAT(fmt) ||
+-        (REG(s, base + PIPE_OP_MODE) & OP_MODE_SRC_YCBCR)) {
++        (op & OP_MODE_SRC_YCBCR)) {
+         qemu_log_mask(LOG_UNIMP, "qcom-mdp4: pipe %d: unsupported source "
+                       "format 0x%08x\n", pipe, fmt);
+         return;
+@@ -335,12 +340,13 @@ static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
+     line = g_malloc(sw * f.cpp);
+     for (y = 0; y < dh; y++) {
+         int oy = dy0 + y;
+-        int sy = sy0 + (int64_t)y * sh / dh;
++        int sy = (int64_t)y * sh / dh;
+         uint32_t *out;
+ 
+         if (oy >= out_h) {
+             break;
+         }
++        sy = sy0 + (flip_ud ? sh - 1 - sy : sy);
+         if (address_space_read(&s->dma_as,
+                                addr + (hwaddr)sy * stride + sx0 * f.cpp,
+                                attrs, line, sw * f.cpp) != MEMTX_OK) {
+@@ -349,7 +355,12 @@ static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
+         out = dst + oy * dst_stride;
+         for (x = 0; x < dw && dx0 + x < out_w; x++) {
+             int sx = (int64_t)x * sw / dw;
+-            uint32_t px = mdp4_decode(&f, line + sx * f.cpp);
++            uint32_t px;
++
++            if (flip_lr) {
++                sx = sw - 1 - sx;
++            }
++            px = mdp4_decode(&f, line + sx * f.cpp);
+ 
+             if (!f.alpha) {
+                 px |= 0xff000000;

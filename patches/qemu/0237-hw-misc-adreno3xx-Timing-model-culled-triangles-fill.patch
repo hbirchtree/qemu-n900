@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 22:45:50 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Timing model: culled triangles, fill by
+ quads
+
+The binning pass computes only positions: a triangle that culling
+removes (back-facing, without area, out of sight) costs its 11 ns on a
+Nexus 7 whatever the vertex shader does, so the vertex shader's cost
+now goes with the share of triangles culling kept.  Fill goes by 2x2
+quads, so small triangles pay for their partial ones (a one pixel
+triangle 26 ns on the device).
+
+In the emulator (-icount, speed=device) the workbench's triangle cases
+now come within 25% of the device's except triangles of 50 pixels
+(24-34% fast); culled ones take 8.5-14 ns against 11.1-11.8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 22 +++++++++++++++++-----
+ 1 file changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 82b8265..da23bb6 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -88,6 +88,7 @@ typedef struct A3xxJob {
+     uint32_t ntris, tcap;
+     bool timing;            /* count the work for the timing model */
+     uint32_t tri_in;        /* triangles assembled, before culling */
++    uint32_t tri_vis;       /* and those culling kept (in any bin) */
+ 
+     /* fragment stage */
+     const Ir3Program *fs;
+@@ -706,6 +707,10 @@ static void emit_tri(A3xxJob *j, uint32_t a, uint32_t b, uint32_t c,
+         !(maxy == maxy)) {
+         return;     /* NaN */
+     }
++    if ((v[1]->win[0] - v[0]->win[0]) * (v[2]->win[1] - v[0]->win[1]) !=
++        (v[2]->win[0] - v[0]->win[0]) * (v[1]->win[1] - v[0]->win[1])) {
++        j->tri_vis++;           /* has an area: not culled */
++    }
+     t = &j->tris[j->ntris];
+     t->minx = MAX((int)floorf(minx), j->sx0);
+     t->miny = MAX((int)floorf(miny), j->sy0);
+@@ -1386,7 +1391,7 @@ typedef struct A3xxEdge {
+  * nops and the interpolation), transcendental unit and texture unit work
+  * side by side, so the slowest of them, or the fill rate, sets it.
+  */
+-static double fs_time(const double *c, int npix)
++static double fs_time(const double *c, int npix, int nquads)
+ {
+     double alu = c[IR3C_ALU] * A3XX_T_ALU + c[IR3C_MAD] * A3XX_T_MAD +
+                  c[IR3C_ALU_HALF] * A3XX_T_ALU_HALF +
+@@ -1397,7 +1402,8 @@ static double fs_time(const double *c, int npix)
+                  MAX(c[IR3C_VARY] - 4.0 * npix, 0) * A3XX_T_VARY +
+                  c[IR3C_MEM] * A3XX_T_MEM + c[IR3C_BRANCH] * A3XX_T_BRANCH;
+     double sfu = c[IR3C_SFU] * A3XX_T_SFU;
+-    double t = MAX(npix * A3XX_T_FILL, alu);
++    /* fill goes by 2x2 quads: small triangles pay for partial ones */
++    double t = MAX(4 * nquads * A3XX_T_FILL, alu);
+ 
+     t = MAX(t, sfu);
+     return MAX(t, c[IR3C_TEX]);
+@@ -1437,7 +1443,7 @@ static void shade_batch(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+             ir3_run(&env, j->fs, w->th, 4 * w->nquads);
+             env.cost = NULL;
+         }
+-        w->dev_ns += fs_time(w->cost, npix);
++        w->dev_ns += fs_time(w->cost, npix, w->nquads);
+         goto shaded;
+     }
+     if (j->fs) {
+@@ -2744,6 +2750,7 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         return;
+     }
+     j->tri_in = 0;
++    j->tri_vis = 0;
+     j->ntris = 0;
+     j->nuniq = 0;
+     j->vs = NULL;
+@@ -2763,10 +2770,15 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     ns = A3XX_T_DRAW + j->ntris * (A3XX_T_TRI_VISIBLE - A3XX_T_TRI_CULLED);
+     if (j->ox == 0 && j->oy == 0) {
+         ns += j->tri_in * A3XX_T_TRI_CULLED;
+-        if (j->vs) {
++        /*
++         * the binning pass only computes positions: the rest of the
++         * vertex shader runs for triangles that culling kept
++         */
++        if (j->vs && j->tri_in) {
+             ns += j->nuniq * (A3XX_T_VERTEX +
+                               A3XX_T_VERTEX_ALU * j->vs->t_slots +
+-                              A3XX_T_VERTEX_MEM * j->vs->t_mem);
++                              A3XX_T_VERTEX_MEM * j->vs->t_mem) *
++                  MIN((double)j->tri_vis / j->tri_in, 1.0);
+         }
+     }
+     for (int i = 0; i <= MAX_WORKERS; i++) {

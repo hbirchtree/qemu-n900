@@ -1,0 +1,425 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:50:49 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Float table immediates, madsh.u16,
+ Mesa-style disassembly
+
+Checked against Mesa's disassembler on 171332 instructions that
+Qualcomm's A320 compiler produced (the a320 corpus of the GPU workbench),
+the decoder reads every operand the same way.  What that showed:
+
+- Qualcomm's compiler writes immediates of floating point cat2
+  operations without bit 11 set (e.g. max.f r0.x, r1.x, 0); on a3xx
+  these are indices into the float table like the ones with bit 11 set,
+  as Mesa's encoder writes them.
+- The blob multiplies 32 bit integers with mull.u and two madsh.u16,
+  the same pattern as Mesa's mull.u/madsh.m16: madsh.u16 takes the high
+  half of its first source too.
+
+The debug disassembly (ADRENO3XX_DEBUG=4) now prints Mesa's syntax.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_internal.h |   1 +
+ hw/misc/adreno3xx_ir3.c      | 280 +++++++++++++++++++++++++++--------
+ 2 files changed, 216 insertions(+), 65 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index be5240c..c98cb4a 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -408,6 +408,7 @@ enum {
+ 
+ typedef struct Ir3Src {
+     uint8_t kind;
++    uint8_t enc;            /* encoding kind, for disassembly */
+     uint8_t flags;
+     int16_t num;            /* component index, const component, or offset */
+     uint32_t imm;
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index fdf23c6..0a1742f 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -120,12 +120,21 @@ static inline int32_t sext(uint32_t v, int nbits)
+     return (int32_t)(v << (32 - nbits)) >> (32 - nbits);
+ }
+ 
+-/* the 16 bit source of cat2 and cat4 */
+-static void dec_multisrc(Ir3Src *s, uint32_t v, bool full, bool bitwise)
++/*
++ * The 16 bit source of cat2 and cat4.  Bits 11..13 give the kind
++ * (0: register, x10: constant, 001: relative, 100/101: immediate), 14 and
++ * 15 negate and absolute value (bit 14 is a bitwise not for the bitwise
++ * operations).  Immediates of floating point operations are indices into
++ * the float table (0.0, 0.5, 1.0, 2.0, e, pi, ...) on a3xx, whether bit 11
++ * is set (as Mesa encodes them) or not (as Qualcomm's compiler does).
++ */
++static void dec_multisrc(Ir3Src *s, uint32_t v, bool full, bool bitwise,
++                         bool float_op)
+ {
+     uint32_t kind = (v >> 11) & 7;
+ 
+     memset(s, 0, sizeof(*s));
++    s->enc = kind;
+     if (bitwise) {
+         if (v & (1u << 14)) {
+             s->flags |= IR3_SF_BNOT;
+@@ -153,22 +162,25 @@ static void dec_multisrc(Ir3Src *s, uint32_t v, bool full, bool bitwise)
+     } else if (kind == 1) {
+         s->kind = (v & (1u << 10)) ? IR3_SRC_REL_CONST : IR3_SRC_REL_GPR;
+         s->num = sext(v & 0x3ff, 10);
+-    } else if (kind == 4) {
+-        s->kind = IR3_SRC_IMMED;
+-        s->imm = sext(v & 0x7ff, 11);
+-    } else if (kind == 5) {
+-        /* float lookup table (0.0, 0.5, 1.0, 2.0, e, pi, ...) */
+-        uint32_t idx = v & 0x3ff;
++    } else if (float_op && (kind == 4 || kind == 5)) {
++        uint32_t idx = v & (kind == 5 ? 0x3ff : 0x7ff);
+ 
+         s->kind = IR3_SRC_IMMED;
++        s->num = idx;
+         s->imm = idx < 12 ? flut32[idx] : 0;
+         s->flags |= IR3_SF_FLUT;
+     } else {
+         s->kind = IR3_SRC_IMMED;
+         s->imm = sext(v & 0x7ff, 11);
++        s->num = s->imm;
+     }
+ }
+ 
++static bool cat2_float(uint32_t opc)
++{
++    return opc <= 13;
++}
++
+ /* the 13 bit src1/src3 of cat3 */
+ static void dec_cat3src(Ir3Src *s, uint32_t v, bool full)
+ {
+@@ -286,14 +298,15 @@ static bool ir3_decode(uint32_t lo, uint32_t hi, Ir3Op *op)
+         op->full = bits64(w, 52, 52);
+         op->dst_half = (op->full == conv) && op->dst < 0xf8;
+         dec_multisrc(&op->src[0], lo & 0xffff, op->full,
+-                     cat2_bitwise(op->opc));
++                     cat2_bitwise(op->opc), cat2_float(op->opc));
+         if (op->repeat && bits64(w, 43, 43)) {
+             op->src[0].flags |= IR3_SF_R;
+         }
+         if (!cat2_onesrc(op->opc)) {
+             dec_multisrc(&op->src[1], lo >> 16, op->full,
+                          cat2_bitwise(op->opc) && op->opc != 55 &&
+-                         op->opc != 54 && op->opc != 59);
++                         op->opc != 54 && op->opc != 59,
++                         cat2_float(op->opc));
+             if (op->repeat && bits64(w, 51, 51)) {
+                 op->src[1].flags |= IR3_SF_R;
+             }
+@@ -360,7 +373,7 @@ static bool ir3_decode(uint32_t lo, uint32_t hi, Ir3Op *op)
+         conv = bits64(w, 46, 46);
+         op->full = bits64(w, 52, 52);
+         op->dst_half = (op->full == conv) && op->dst < 0xf8;
+-        dec_multisrc(&op->src[0], lo & 0xffff, op->full, false);
++        dec_multisrc(&op->src[0], lo & 0xffff, op->full, false, true);
+         if (op->repeat && bits64(w, 43, 43)) {
+             op->src[0].flags |= IR3_SF_R;
+         }
+@@ -596,98 +609,234 @@ static const char *const cat0_names[32] = {
+     [30] = "predf", [31] = "prede",
+ };
+ 
++static const char *const flut_names[12] = {
++    "(0.0)", "(0.5)", "(1.0)", "(2.0)", "(e)", "(pi)", "(1/pi)",
++    "(1/log2(e))", "(log2(e))", "(1/log2(10))", "(log2(10))", "(4.0)",
++};
++static const char *const type_names[8] = {
++    "f16", "f32", "u16", "u32", "s16", "s32", "u8", "s8",
++};
++
++static int fmt_reg(char *b, size_t n, int regid, bool half, bool cnst)
++{
++    if (!cnst && regid >= 244 && regid < 252) {
++        return snprintf(b, n, "%s0.%c", regid < 248 ? "a" : "p",
++                        "xyzw"[regid & 3]);
++    }
++    return snprintf(b, n, "%s%c%d.%c", half ? "h" : "", cnst ? 'c' : 'r',
++                    regid >> 2, "xyzw"[regid & 3]);
++}
++
++/* a source operand, in the syntax of Mesa's ir3 disassembler */
+ static int fmt_src(char *b, size_t n, const Ir3Src *s)
+ {
+-    const char *h = (s->flags & IR3_SF_HALF) ? "h" : "";
+-    const char *neg = (s->flags & IR3_SF_NEG) ? "-" :
+-                      (s->flags & IR3_SF_BNOT) ? "~" : "";
+-    const char *abs = (s->flags & IR3_SF_ABS) ? "|" : "";
+-    const char *r = (s->flags & IR3_SF_R) ? "(r)" : "";
++    bool half = s->flags & IR3_SF_HALF;
++    int k = 0;
+ 
++    if ((s->flags & IR3_SF_NEG) && (s->flags & IR3_SF_ABS)) {
++        k += snprintf(b + k, n - k, "(absneg)");
++    } else if (s->flags & IR3_SF_NEG) {
++        k += snprintf(b + k, n - k, "(neg)");
++    } else if (s->flags & IR3_SF_ABS) {
++        k += snprintf(b + k, n - k, "(abs)");
++    }
++    if (s->flags & IR3_SF_BNOT) {
++        k += snprintf(b + k, n - k, "(not)");
++    }
++    if (s->flags & IR3_SF_R) {
++        k += snprintf(b + k, n - k, "(r)");
++    }
+     switch (s->kind) {
+     case IR3_SRC_GPR:
+-        return snprintf(b, n, "%s%s%s%sr%d.%c%s", r, neg, abs, h, s->num >> 2,
+-                        "xyzw"[s->num & 3], abs);
++        k += fmt_reg(b + k, n - k, s->num, half, false);
++        break;
+     case IR3_SRC_CONST:
+-        return snprintf(b, n, "%s%s%s%sc%d.%c%s", r, neg, abs, h, s->num >> 2,
+-                        "xyzw"[s->num & 3], abs);
++        k += fmt_reg(b + k, n - k, s->num, half, true);
++        break;
+     case IR3_SRC_IMMED:
+-        return snprintf(b, n, "%s%s0x%x%s", neg, abs, s->imm, abs);
++        if (s->flags & IR3_SF_FLUT) {
++            if (s->enc == 5) {
++                k += snprintf(b + k, n - k, "%s%s", half ? "h" : "",
++                              s->num < 12 ? flut_names[s->num] : "(?)");
++            } else {
++                k += snprintf(b + k, n - k, half ? "h(%d)" : "%d",
++                              sext(s->num, 11));
++            }
++        } else {
++            k += snprintf(b + k, n - k, half ? "h(%d)" : "%d",
++                          (int32_t)s->imm);
++        }
++        break;
+     case IR3_SRC_REL_GPR:
+-        return snprintf(b, n, "%s%s%sr<a0.x%+d>", r, neg, h, s->num);
+     case IR3_SRC_REL_CONST:
+-        return snprintf(b, n, "%s%s%sc<a0.x%+d>", r, neg, h, s->num);
++        if (s->num) {
++            k += snprintf(b + k, n - k, "%s%c<a0.x + %d>", half ? "h" : "",
++                          s->kind == IR3_SRC_REL_GPR ? 'r' : 'c', s->num);
++        } else {
++            k += snprintf(b + k, n - k, "%s%c<a0.x>", half ? "h" : "",
++                          s->kind == IR3_SRC_REL_GPR ? 'r' : 'c');
++        }
++        break;
++    default:
++        k += snprintf(b + k, n - k, "?");
++        break;
+     }
+-    return snprintf(b, n, "?");
++    return k;
+ }
+ 
++/*
++ * Disassemble one decoded instruction, in the syntax of Mesa's ir3
++ * disassembler (without the (ss)/(sy)/(jp)/(ul)/(ei) scheduling flags).
++ * Branch targets are printed as #lN (absolute) for the instruction at pc.
++ */
+ int ir3_disasm_op(const Ir3Op *op, char *b, size_t n)
+ {
+     int k = 0;
+     const char *name = NULL;
+-    char rpt[16] = "";
+ 
+-    if (op->repeat) {
+-        snprintf(rpt, sizeof(rpt), "(rpt%d)", op->repeat);
++    if (op->repeat && op->cat != 5 && op->cat != 6) {
++        k += snprintf(b + k, n - k, "(rpt%d)", op->repeat);
+     }
+     switch (op->cat) {
+     case 0:
+         name = cat0_names[op->opc & 31];
+-        k = snprintf(b, n, "%s%s", rpt, name ? name : "cat0?");
+-        if (op->opc == 1 || op->opc == 5) {
++        k += snprintf(b + k, n - k, "%s", name ? name : "cat0?");
++        if (op->opc == 1) {
++            static const char *const br[8] = {
++                "", "ao", "aa", "ac", "any", "all", "ax", "?"
++            };
++            if (op->brtype) {
++                k = k - 2 + snprintf(b + k - 2, n - k + 2, "%s",
++                                     op->brtype >= 4 ? "b" : "br");
++                k += snprintf(b + k, n - k, "%s", br[op->brtype]);
++            }
++            if (op->brtype != 3 && op->brtype != 6) {
++                k += snprintf(b + k, n - k, " %sp0.%c,", op->inv0 ? "!" : "",
++                              "xyzw"[op->comp0]);
++            }
++            if (op->brtype == 1 || op->brtype == 2) {
++                k += snprintf(b + k, n - k, " %sp0.%c,", op->inv1 ? "!" : "",
++                              "xyzw"[op->comp1]);
++            }
++            k += snprintf(b + k, n - k, " #%d", op->imm);
++        } else if (op->opc == 5) {
+             k += snprintf(b + k, n - k, " %sp0.%c", op->inv0 ? "!" : "",
+                           "xyzw"[op->comp0]);
+-        }
+-        if (op->opc == 1 || op->opc == 2 || op->opc == 3) {
++        } else if (op->opc == 2 || op->opc == 3 || op->opc == 16 ||
++                   op->opc == 21 || op->opc == 23) {
+             k += snprintf(b + k, n - k, " #%d", op->imm);
+         }
+         return k;
+-    case 1:
+-        k = snprintf(b, n, "%s%s.%d%d %s%sr%d.%c, ", rpt,
+-                     op->src_type == op->dst_type ? "mov" : "cov",
+-                     op->src_type, op->dst_type, op->dst_rel ? "rel " : "",
+-                     op->dst_half ? "h" : "", op->dst >> 2,
+-                     "xyzw"[op->dst & 3]);
+-        k += fmt_src(b + k, n - k, &op->src[0]);
++    case 1: {
++        const Ir3Src *s = &op->src[0];
++
++        if (op->dst == 244 && op->src_type == 4 && op->dst_type == 4 &&
++            !op->dst_rel) {
++            k += snprintf(b + k, n - k, "mova a0.x, ");
++        } else {
++            k += snprintf(b + k, n - k, "%s.%s%s ",
++                          op->src_type == op->dst_type ? "mov" : "cov",
++                          type_names[op->src_type], type_names[op->dst_type]);
++            if (op->dst_rel) {
++                k += snprintf(b + k, n - k, "%sr<a0.x + %d>, ",
++                              op->dst_half ? "h" : "", op->dst);
++            } else {
++                k += fmt_reg(b + k, n - k, op->dst, op->dst_half, false);
++                k += snprintf(b + k, n - k, ", ");
++            }
++        }
++        if (s->kind == IR3_SRC_IMMED) {
++            if (s->flags & IR3_SF_R) {
++                k += snprintf(b + k, n - k, "(r)");
++            }
++            switch (op->src_type) {
++            case 0:
++                k += snprintf(b + k, n - k, "h(%g)",
++                              a3xx_f16_to_f32(s->imm & 0xffff));
++                break;
++            case 1:
++                k += snprintf(b + k, n - k, "(%g)", a3xx_uif(s->imm));
++                break;
++            case 3:
++                k += snprintf(b + k, n - k, s->imm > 0x1000 ? "0x%08x" : "%u",
++                              s->imm);
++                break;
++            case 4:
++                k += snprintf(b + k, n - k, "%d", (int16_t)s->imm);
++                break;
++            default:
++                k += snprintf(b + k, n - k, "%d", (int32_t)s->imm);
++                break;
++            }
++        } else {
++            k += fmt_src(b + k, n - k, s);
++        }
+         return k;
++    }
+     case 2:
+         name = cat2_names[op->opc];
++        k += snprintf(b + k, n - k, "%s", name ? name : "cat2?");
++        if (op->opc == 5 || op->opc == 7 || op->opc == 20 || op->opc == 21 ||
++            op->opc == 33 || op->opc == 34) {
++            static const char *const cond[8] = {
++                "lt", "le", "gt", "ge", "eq", "ne", "?", "?"
++            };
++            k += snprintf(b + k, n - k, ".%s", cond[op->cond]);
++        }
+         break;
+     case 3:
+         name = cat3_names[op->opc & 15];
++        k += snprintf(b + k, n - k, "%s", name);
+         break;
+     case 4:
+         name = cat4_names[op->opc & 15];
++        k += snprintf(b + k, n - k, "%s", name ? name : "cat4?");
+         break;
+-    case 5:
+-        return snprintf(b, n, "%s%s%s%s (t%d)(%x) %sr%d.%c, r%d.%c, s#%d, "
+-                        "t#%d", cat5_names[op->opc] ? cat5_names[op->opc] :
+-                        "cat5?", op->is_3d ? ".3d" : "", op->is_a ? ".a" : "",
+-                        op->is_s ? ".s" : "", op->dst_type, op->wrmask,
+-                        op->dst_half ? "h" : "", op->dst >> 2,
+-                        "xyzw"[op->dst & 3], op->src[0].num >> 2,
+-                        "xyzw"[op->src[0].num & 3], op->samp, op->tex);
++    case 5: {
++        static const char *const wr[16] = {
++            "", "x", "y", "xy", "z", "xz", "yz", "xyz", "w", "xw", "yw",
++            "xyw", "zw", "xzw", "yzw", "xyzw",
++        };
++        bool has_src1 = !(op->opc == 11 || op->opc == 13 || op->opc == 27);
++        bool has_src2 = op->is_o || op->opc == 1 || op->opc == 4 ||
++                        op->opc == 5 || op->opc == 8 || op->opc == 9;
++        bool has_samp = !(op->opc >= 10 && op->opc <= 15) &&
++                        op->opc != 24 && op->opc != 25 && op->opc != 26 &&
++                        op->opc != 27;
++        bool has_tex = !(op->opc == 14 || op->opc == 15 || op->opc >= 24);
++
++        k += snprintf(b + k, n - k, "%s%s%s%s%s%s (%s)(%s)",
++                      cat5_names[op->opc] ? cat5_names[op->opc] : "cat5?",
++                      op->is_3d ? ".3d" : "", op->is_a ? ".a" : "",
++                      op->is_o ? ".o" : "", op->is_p ? ".p" : "",
++                      op->is_s ? ".s" : "", type_names[op->dst_type],
++                      wr[op->wrmask]);
++        k += fmt_reg(b + k, n - k, op->dst, op->dst_half, false);
++        if (has_src1) {
++            k += snprintf(b + k, n - k, ", ");
++            k += fmt_reg(b + k, n - k, op->src[0].num, !op->full, false);
++        }
++        if (has_src2) {
++            k += snprintf(b + k, n - k, ", ");
++            k += fmt_reg(b + k, n - k, op->src[1].num, !op->full, false);
++        }
++        if (has_samp) {
++            k += snprintf(b + k, n - k, ", s#%d", op->samp);
++        }
++        if (has_tex) {
++            k += snprintf(b + k, n - k, ", t#%d", op->tex);
++        }
++        return k;
++    }
+     case 6:
+-        return snprintf(b, n, "%s.%d dst=r%d.%c src=r%d.%c val=r%d.%c off=%d "
+-                        "size=%d", cat6_names[op->opc] ? cat6_names[op->opc] :
+-                        "cat6?", op->dst_type, op->dst >> 2,
+-                        "xyzw"[op->dst & 3], op->src[0].num >> 2,
+-                        "xyzw"[op->src[0].num & 3], op->src[1].num >> 2,
+-                        "xyzw"[op->src[1].num & 3], op->imm, op->size);
++        return k + snprintf(b + k, n - k, "%s.%s",
++                            cat6_names[op->opc] ? cat6_names[op->opc] : "cat6?",
++                            type_names[op->dst_type]);
+     default:
+         return snprintf(b, n, "(undecoded)");
+     }
+-    k = snprintf(b, n, "%s%s%s", rpt, op->sat ? "(sat)" : "",
+-                 name ? name : "?");
+-    if (op->cat == 2 && (op->opc == 5 || op->opc == 20 || op->opc == 21 ||
+-                         op->opc == 7)) {
+-        static const char *const cond[8] = {
+-            "lt", "le", "gt", "ge", "eq", "ne", "?", "?"
+-        };
+-        k += snprintf(b + k, n - k, ".%s", cond[op->cond]);
+-    }
+-    k += snprintf(b + k, n - k, " %sr%d.%c", op->dst_half ? "h" : "",
+-                  op->dst >> 2, "xyzw"[op->dst & 3]);
++    k += snprintf(b + k, n - k, " %s", op->sat ? "(sat)" : "");
++    k += fmt_reg(b + k, n - k, op->dst, op->dst_half, false);
+     for (int i = 0; i < 3; i++) {
+         if (op->src[i].kind != IR3_SRC_NONE) {
+             k += snprintf(b + k, n - k, ", ");
+@@ -1124,8 +1273,9 @@ static void exec_cat3(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+     case 0:     /* mad.u16 */
+         r = (uint32_t)(uint16_t)ia * (uint16_t)ib + (uint32_t)ic;
+         break;
+-    case 1:     /* madsh.u16 */
+-        r = (((uint32_t)(uint16_t)ia * (uint16_t)ib) << 16) + (uint32_t)ic;
++    case 1:     /* madsh.u16: ((a >> 16) * (b & 0xffff)) << 16 + c */
++        r = ((((uint32_t)ia >> 16) * ((uint32_t)ib & 0xffff)) << 16) +
++            (uint32_t)ic;
+         break;
+     case 2:     /* mad.s16 */
+         r = (int16_t)ia * (int16_t)ib + ic;

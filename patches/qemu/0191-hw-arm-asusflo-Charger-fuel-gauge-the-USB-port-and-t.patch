@@ -1,0 +1,282 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:47 +0100
+Subject: [PATCH] hw/arm/asusflo: Charger, fuel gauge, the USB port and the
+ keys
+
+Make asusflo a machine type of its own with properties for what is
+plugged in, settable at run time with qom-set:
+ - otg-cable: an OTG adapter grounds the ID pin (TLMM 77 for Linux 3.4,
+   OTGSC for mainline) and USB1 becomes a host for QEMU's USB devices,
+   e.g. -device usb-net for Ethernet;
+ - charger: a USB charger (DCP) drives VBUS and the SMB345's ACOK;
+ - wireless-charger: the Qi receiver reports power on TLMM 34.
+Put the SMB345 charger (0x6a) and bq27541 fuel gauge (0x55) on GSBI1's
+I2C; a charger charges a full battery.
+
+The keys take QEMU's keyboard input ("sendkey power"): power on TLMM
+26, the volume keys on PM8921 GPIOs 4 and 38 and, for early boards, on
+TLMM 15 and 36.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c | 197 +++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 182 insertions(+), 15 deletions(-)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index 2060622..2fc99db 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -24,6 +24,8 @@
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/sd/sd.h"
+ #include "hw/core/irq.h"
++#include "hw/i2c/i2c.h"
++#include "ui/input.h"
+ 
+ /* Machine number of the Nexus 7 (2013) in its Linux 3.4 kernels (ATAGs) */
+ #define ASUSFLO_BOARD_ID    7801
+@@ -32,9 +34,39 @@
+ 
+ #define ASUSFLO_GPIO_ACOK   23
+ #define ASUSFLO_GPIO_USB_ID 77
++#define ASUSFLO_GPIO_WPC_POK 34         /* Qi receiver: power OK, low */
+ 
+-/* The keys, active low on TLMM GPIOs: volume up, power, volume down */
+-static const int asusflo_key_gpios[] = { 15, 26, 36 };
++/*
++ * The keys, active low.  Power is on TLMM GPIO 26; the volume keys moved
++ * from TLMM GPIOs 15 and 36 on early boards to PM8921 GPIOs 4 and 38
++ * (Linux 3.4 picks by board revision), so both are driven.
++ */
++typedef struct AsusfloKey {
++    QKeyCode qcode;
++    int tlmm_gpio;
++    int pm8921_gpio;            /* 1-based, 0 for none */
++} AsusfloKey;
++
++static const AsusfloKey asusflo_keys[] = {
++    { Q_KEY_CODE_POWER, 26, 0 },
++    { Q_KEY_CODE_VOLUMEUP, 15, 4 },
++    { Q_KEY_CODE_VOLUMEDOWN, 36, 38 },
++};
++
++#define TYPE_ASUSFLO_MACHINE MACHINE_TYPE_NAME("asusflo")
++OBJECT_DECLARE_SIMPLE_TYPE(AsusfloMachineState, ASUSFLO_MACHINE)
++
++struct AsusfloMachineState {
++    MachineState parent_obj;
++
++    QcomApq8064State *soc;
++    DeviceState *charger;       /* SMB345 */
++    DeviceState *gauge;         /* bq27541 */
++    bool otg_cable;
++    bool usb_charger;
++    bool wireless_charger;
++    QemuInputHandlerState *keys;
++};
+ 
+ static struct arm_boot_info asusflo_binfo;
+ 
+@@ -49,10 +81,115 @@ static void asusflo_reset_secondary(ARMCPU *cpu,
+ {
+ }
+ 
++static void asusflo_tlmm_set(AsusfloMachineState *ms, int gpio, int level)
++{
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&ms->soc->tlmm), gpio), level);
++}
++
++/*
++ * An OTG adapter in the micro-USB port grounds the ID pin, seen on TLMM
++ * GPIO 77 by Linux 3.4's msm_otg and in the controller's OTGSC by
++ * mainline's chipidea driver; the controller then becomes a host for the
++ * devices on its bus (-device usb-net, ...).
++ */
++static void asusflo_update_otg(AsusfloMachineState *ms)
++{
++    bool vbus = ms->usb_charger && !ms->otg_cable;
++    bool charging = vbus || ms->wireless_charger;
++    DeviceState *usb1;
++
++    if (!ms->soc) {
++        return;
++    }
++    usb1 = DEVICE(&ms->soc->usb1);
++    /* a charger: VBUS, the SMB345's ACOK (active low), a full battery */
++    asusflo_tlmm_set(ms, ASUSFLO_GPIO_ACOK, !vbus);
++    qemu_set_irq(qdev_get_gpio_in_named(usb1, "dcp", 0), vbus);
++    qemu_set_irq(qdev_get_gpio_in_named(usb1, "vbus", 0), vbus);
++    asusflo_tlmm_set(ms, ASUSFLO_GPIO_WPC_POK, !ms->wireless_charger);
++    qemu_set_irq(qdev_get_gpio_in_named(ms->charger, "input", 0), charging);
++    qemu_set_irq(qdev_get_gpio_in_named(ms->gauge, "charging", 0), charging);
++    asusflo_tlmm_set(ms, ASUSFLO_GPIO_USB_ID, !ms->otg_cable);
++    qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&ms->soc->usb1), "id", 0),
++                 !ms->otg_cable);
++}
++
++static void asusflo_key_event(DeviceState *dev, QemuConsole *src,
++                              QemuInputEvent *evt)
++{
++    AsusfloMachineState *ms = ASUSFLO_MACHINE(qdev_get_machine());
++    QemuInputKeyEvent *key = &evt->key;
++    int qcode = qemu_input_linux_to_qcode(key->key);
++
++    for (int i = 0; i < ARRAY_SIZE(asusflo_keys); i++) {
++        const AsusfloKey *k = &asusflo_keys[i];
++
++        if (k->qcode != qcode) {
++            continue;
++        }
++        asusflo_tlmm_set(ms, k->tlmm_gpio, !key->down);
++        if (k->pm8921_gpio) {
++            qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&ms->soc->pm8921),
++                                                "gpio", k->pm8921_gpio - 1),
++                         !key->down);
++        } else {
++            qemu_set_irq(qdev_get_gpio_in_named(DEVICE(&ms->soc->pm8921),
++                                                "pwrkey", 0), key->down);
++        }
++    }
++}
++
++static const QemuInputHandler asusflo_key_handler = {
++    .name  = "asusflo keys",
++    .mask  = INPUT_EVENT_MASK_KEY,
++    .event = asusflo_key_event,
++};
++
++static bool asusflo_get_charger(Object *obj, Error **errp)
++{
++    return ASUSFLO_MACHINE(obj)->usb_charger;
++}
++
++static void asusflo_set_charger(Object *obj, bool value, Error **errp)
++{
++    AsusfloMachineState *ms = ASUSFLO_MACHINE(obj);
++
++    ms->usb_charger = value;
++    asusflo_update_otg(ms);
++}
++
++static bool asusflo_get_wireless(Object *obj, Error **errp)
++{
++    return ASUSFLO_MACHINE(obj)->wireless_charger;
++}
++
++static void asusflo_set_wireless(Object *obj, bool value, Error **errp)
++{
++    AsusfloMachineState *ms = ASUSFLO_MACHINE(obj);
++
++    ms->wireless_charger = value;
++    asusflo_update_otg(ms);
++}
++
++static bool asusflo_get_otg_cable(Object *obj, Error **errp)
++{
++    return ASUSFLO_MACHINE(obj)->otg_cable;
++}
++
++static void asusflo_set_otg_cable(Object *obj, bool value, Error **errp)
++{
++    AsusfloMachineState *ms = ASUSFLO_MACHINE(obj);
++
++    ms->otg_cable = value;
++    asusflo_update_otg(ms);
++}
++
+ static void asusflo_init(MachineState *machine)
+ {
++    AsusfloMachineState *ms = ASUSFLO_MACHINE(machine);
+     QcomApq8064State *soc;
+     DriveInfo *dinfo;
++    I2CBus *bus;
+ 
+     if (machine->ram_size > APQ8064_DRAM_MAX_SIZE ||
+         machine->ram_size < 64 * MiB) {
+@@ -66,25 +203,27 @@ static void asusflo_init(MachineState *machine)
+     object_unref(OBJECT(soc));
+     sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
+ 
++    /* GSBI1 I2C: the battery charger and fuel gauge */
++    bus = I2C_BUS(qdev_get_child_bus(DEVICE(&soc->qup1), "i2c"));
++    ms->charger = DEVICE(i2c_slave_create_simple(bus, "smb345", 0x6a));
++    ms->gauge = DEVICE(i2c_slave_create_simple(bus, "bq27541", 0x55));
++    ms->soc = soc;
++
+     memory_region_add_subregion(get_system_memory(), APQ8064_DRAM_BASE,
+                                 machine->ram);
+ 
+-    /*
+-     * Nothing plugged into the micro-USB port: the charger's ACOK (GPIO
+-     * 23, active low) and the USB ID pin (GPIO 77, low for an OTG cable)
+-     * are pulled high.
+-     */
+-    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_ACOK), 1);
+-    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_USB_ID), 1);
++    /* the micro-USB port: a charger, an OTG adapter or nothing */
++    asusflo_update_otg(ms);
+ 
+     /*
+      * No key is pressed (Android starts in safe mode when it finds volume
+-     * down held at boot).
++     * down held at boot); the PM8921's pull-ups are its own.  Keys are
++     * pressed with QEMU's keyboard input: "sendkey power" in the monitor.
+      */
+-    for (int i = 0; i < ARRAY_SIZE(asusflo_key_gpios); i++) {
+-        qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm),
+-                                      asusflo_key_gpios[i]), 1);
++    for (int i = 0; i < ARRAY_SIZE(asusflo_keys); i++) {
++        asusflo_tlmm_set(ms, asusflo_keys[i].tlmm_gpio, 1);
+     }
++    ms->keys = qemu_input_handler_register(DEVICE(soc), &asusflo_key_handler);
+ 
+     /* eMMC on SDCC1: -drive if=sd,index=0 */
+     dinfo = drive_get(IF_SD, 0, 0);
+@@ -111,8 +250,10 @@ static void asusflo_init(MachineState *machine)
+     arm_load_kernel(&soc->cpu[0], machine, &asusflo_binfo);
+ }
+ 
+-static void asusflo_machine_init(MachineClass *mc)
++static void asusflo_machine_class_init(ObjectClass *oc, const void *data)
+ {
++    MachineClass *mc = MACHINE_CLASS(oc);
++
+     mc->desc = "Asus Nexus 7 2013 Wi-Fi \"flo\" (APQ8064, Krait 300)";
+     mc->init = asusflo_init;
+     mc->max_cpus = APQ8064_NCPUS;
+@@ -121,6 +262,32 @@ static void asusflo_machine_init(MachineClass *mc)
+     mc->default_ram_size = 2 * GiB;
+     mc->default_ram_id = "asusflo.ram";
+     mc->ignore_memory_transaction_failures = false;
++
++    object_class_property_add_bool(oc, "charger", asusflo_get_charger,
++                                   asusflo_set_charger);
++    object_class_property_set_description(oc, "charger",
++        "A USB charger (DCP) is in the micro-USB port, charging a full "
++        "battery (may be plugged and unplugged at run time with qom-set)");
++    object_class_property_add_bool(oc, "wireless-charger",
++                                   asusflo_get_wireless, asusflo_set_wireless);
++    object_class_property_set_description(oc, "wireless-charger",
++        "The tablet lies on a Qi charging pad (its receiver reports power "
++        "on TLMM GPIO 34), charging a full battery");
++    object_class_property_add_bool(oc, "otg-cable", asusflo_get_otg_cable,
++                                   asusflo_set_otg_cable);
++    object_class_property_set_description(oc, "otg-cable",
++        "An OTG adapter is in the micro-USB port: USB1 is a host (may be "
++        "plugged and unplugged at run time with qom-set)");
+ }
+ 
+-DEFINE_MACHINE_ARM("asusflo", asusflo_machine_init)
++static const TypeInfo asusflo_machine_types[] = {
++    {
++        .name           = TYPE_ASUSFLO_MACHINE,
++        .parent         = TYPE_MACHINE,
++        .instance_size  = sizeof(AsusfloMachineState),
++        .class_init     = asusflo_machine_class_init,
++        .interfaces     = arm_machine_interfaces,
++    },
++};
++
++DEFINE_TYPES(asusflo_machine_types)

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:31:53 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add the BAM-DMA engine
+
+Linux 3.4 sets up the BAM-DMA memory-to-memory engine (control at
+0x12240000, its BAM with 20 pipes at 0x12244000) at boot.  When that
+fails, its SPS driver leaves a device behind on char major 254 and frees
+the major, which the RTC class then gets; registering rtc0 fails with
+"cannot create duplicate filename '/dev/char/254:0'" and the clean-up
+corrupts kernel data until the boot oopses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |  1 +
+ hw/arm/qcom-apq8064.c         | 14 ++++++++++++++
+ include/hw/arm/qcom-apq8064.h |  3 +++
+ 3 files changed, 18 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 754b9e5..7c07d45 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -373,6 +373,7 @@ config QCOM_APQ8064
+     select QCOM_MSM_IOMMU
+     select QCOM_MDP4
+     select ADRENO3XX
++    select QCOM_BAM
+ 
+ config ALLWINNER_H3
+     bool
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index e1ec6fe..3fa6a80 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -61,6 +61,7 @@
+ #define APQ8064_MDP             0x05100000
+ #define APQ8064_MMSS_SFPB       0x05700000
+ #define APQ8064_SPS_SIC         0x12100000
++#define APQ8064_BAMDMA          0x12240000
+ #define APQ8064_SDCC1           0x12400000
+ #define APQ8064_TCSR            0x1a400000
+ #define APQ8064_LCC             0x28000000
+@@ -471,6 +472,7 @@ static void apq8064_init(Object *obj)
+     object_initialize_child(obj, "mdp", &s->mdp, TYPE_QCOM_MDP4);
+     object_initialize_child(obj, "dsi", &s->dsi, TYPE_QCOM_DSI);
+     object_initialize_child(obj, "gpu", &s->gpu, TYPE_ADRENO320);
++    object_initialize_child(obj, "bamdma-bam", &s->bamdma_bam, TYPE_QCOM_BAM);
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -703,6 +705,18 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+                                 qdev_get_gpio_in_named(DEVICE(sbd), "power",
+                                                        0));
+ 
++    /*
++     * BAM-DMA: a memory-to-memory DMA engine built on a BAM.  Nothing on
++     * the tablet uses it, but Linux 3.4 initialises it at boot.
++     */
++    apq8064_ram(s, &s->bamdma, "apq8064.bamdma", APQ8064_BAMDMA, 0x1000);
++    qdev_prop_set_uint32(DEVICE(&s->bamdma_bam), "num-pipes", 20);
++    qdev_prop_set_uint32(DEVICE(&s->bamdma_bam), "size", 0x4000);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->bamdma_bam), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->bamdma_bam), 0, APQ8064_BAMDMA + 0x4000);
++
+     /* SFPB hardware mutexes, for spinlocks shared with the RPM and DSPs */
+     memory_region_init_io(&s->sfpb_mutex_mem, OBJECT(s), &sfpb_mutex_ops, s,
+                           "apq8064.sfpb-mutex", sizeof(s->sfpb_mutex));
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 37cea9f..5d3a86f 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -23,6 +23,7 @@
+ #include "hw/display/qcom_mdp4.h"
+ #include "hw/display/qcom_dsi.h"
+ #include "hw/misc/adreno3xx.h"
++#include "hw/dma/qcom_bam.h"
+ #include "target/arm/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -82,6 +83,7 @@ struct QcomApq8064State {
+     QcomMdp4State mdp;
+     QcomDsiState dsi;
+     Adreno3xxState gpu;
++    QcomBamState bamdma_bam;
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;
+@@ -92,6 +94,7 @@ struct QcomApq8064State {
+     MemoryRegion mmss_sfpb;
+     MemoryRegion qfprom;
+     MemoryRegion sfpb_mutex_mem;
++    MemoryRegion bamdma;
+     uint32_t sfpb_mutex[64];
+ 
+     /* secure monitor state */

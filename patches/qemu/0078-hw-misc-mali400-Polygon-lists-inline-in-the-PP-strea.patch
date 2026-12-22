@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:15 +0100
+Subject: [PATCH] hw/misc/mali400: Polygon lists inline in the PP stream
+
+For some small render targets Mali's own driver does not point a tile
+at a polygon list but writes the list itself into the PP stream right
+after the tile's begin command (RSW, vertex base, clip, triangles, end).
+The model logged every entry as an unknown stream command and drew
+nothing.  Run such a list where it stands and carry on with the stream
+after its end command.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 9769406..cf1c52b 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -2711,7 +2711,8 @@ static void pp_tile_end(PPState *st)
+ }
+ 
+ /* Walk one block's polygon list for the current tile */
+-static bool pp_run_list(PPState *st, PPQuad *q, uint32_t addr)
++static bool pp_run_list(PPState *st, PPQuad *q, uint32_t addr,
++                        uint32_t *end_addr)
+ {
+     MaliMem *m = st->m;
+     int guard = 0;
+@@ -2779,6 +2780,9 @@ static bool pp_run_list(PPState *st, PPQuad *q, uint32_t addr)
+             addr = lo;
+             break;
+         case PLB_CMD_END:
++            if (end_addr) {
++                *end_addr = addr;
++            }
+             return true;
+         default:
+             qemu_log_mask(LOG_GUEST_ERROR,
+@@ -2840,13 +2844,25 @@ void mali_pp_run(MaliCore *c)
+             pp_tile_begin(st, hi & 0xff, (hi >> 8) & 0xff);
+         } else if (hi == 0xb0000000 && (lo >> 29) == 7) {
+             if (st->tile_active) {
+-                ok = pp_run_list(st, q, (lo & 0x1ffffffc) << 3);
++                ok = pp_run_list(st, q, (lo & 0x1ffffffc) << 3, NULL);
+                 if (!ok && !mali_core_aborted(c)) {
+                     c->result_irq |= PP_IRQ_INVALID_PLIST;
+                 }
+             }
+         } else if (op == 0xbc) {
+             break;
++        } else if ((op & 0xf0) == 0xc0) {
++            /*
++             * Mali's own driver also writes a tile's polygon list inline
++             * in the stream, right after the tile's begin command; the
++             * stream goes on after the list's end.
++             */
++            if (st->tile_active) {
++                ok = pp_run_list(st, q, addr - 8, &addr);
++                if (!ok && !mali_core_aborted(c)) {
++                    c->result_irq |= PP_IRQ_INVALID_PLIST;
++                }
++            }
+         } else if (lo == 0 && hi == 0) {
+             /* nothing */
+         } else {

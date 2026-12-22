@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:54:46 +0100
+Subject: [PATCH] hw/arm/exynos4412: Prepare the G3D (Mali-400 MP4) slot
+
+The Exynos4412 GPU is a Mali-400 MP4 at 0x13000000 with eleven
+interrupts (gp, gpmmu, pp0-3, ppmmu0-3, pmu) in the G3D power domain.
+Wire it up when a "mali400" GPU model is built in: its interrupts in
+device tree order, its power input from the PMU's G3D domain output,
+system memory for its DMA.  Until then the block stays an unimplemented
+device, and Linux's lima driver fails its MMU test and leaves it alone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c         | 47 +++++++++++++++++++++++++++++++++++++
+ include/hw/arm/exynos4412.h |  1 +
+ 2 files changed, 48 insertions(+)
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 7905358..a3f0da2 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -63,6 +63,8 @@
+ #define EXYNOS4412_UART_ADDR(n)         (0x13800000 + 0x10000 * (n))
+ #define EXYNOS4412_I2C_ADDR(n)          (0x13860000 + 0x10000 * (n))
+ #define EXYNOS4412_PWM_ADDR             0x139d0000
++#define EXYNOS4412_G3D_ADDR             0x13000000
++#define EXYNOS4412_G3D_SIZE             0x10000
+ 
+ static const hwaddr exynos4412_pinctrl_addr[EXYNOS4412_NUM_PINCTRL] = {
+     0x11400000, 0x11000000, 0x03860000, 0x106e0000,
+@@ -87,6 +89,14 @@ static const hwaddr exynos4412_pinctrl_addr[EXYNOS4412_NUM_PINCTRL] = {
+ #define SPI_EINT(n)         (16 + (n))  /* wake-up EINT 0-15 */
+ #define SPI_EINT_16_31      32
+ 
++/*
++ * Mali-400 MP4 interrupts in device tree order: gp, gpmmu, then pp and
++ * ppmmu for each of the four pixel processors, and the PMU.
++ */
++static const int exynos4412_g3d_spi[] = {
++    127, 122, 123, 118, 124, 119, 125, 120, 126, 121, 117,
++};
++
+ /* Combiner groups and the SPIs they drive */
+ #define COMBINER_NUM_GROUPS 20
+ static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
+@@ -351,6 +361,40 @@ static DeviceState *exynos4412_pl330(hwaddr base, qemu_irq irq, int nreq,
+     return dev;
+ }
+ 
++/*
++ * The 3D engine (G3D) at 0x13000000: a Mali-400 MP4 in the G3D power
++ * domain, clocked by the CMU's G3D clocks (SRC/DIV/GATE_IP_G3D).  Takes
++ * the "mali400" GPU model when it is built in: its sysbus interrupts in
++ * the order above, its "power" input from the G3D domain, and system
++ * memory for its DMA.  Without it the block reads as zero.
++ */
++static void exynos4412_init_g3d(Exynos4412State *s)
++{
++    DeviceState *dev;
++    SysBusDevice *sbd;
++    int i;
++
++    if (!object_class_by_name("mali400")) {
++        create_unimplemented_device("exynos4412.g3d", EXYNOS4412_G3D_ADDR,
++                                    EXYNOS4412_G3D_SIZE);
++        return;
++    }
++
++    dev = qdev_new("mali400");
++    object_property_set_link(OBJECT(dev), "dram",
++                             OBJECT(get_system_memory()), &error_fatal);
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_G3D_ADDR);
++    for (i = 0; i < ARRAY_SIZE(exynos4412_g3d_spi); i++) {
++        sysbus_connect_irq(sbd, i, exynos4412_spi(s, exynos4412_g3d_spi[i]));
++    }
++    qdev_connect_gpio_out_named(DEVICE(&s->pmu), "power-domain",
++                                EXYNOS4412_PD_G3D,
++                                qdev_get_gpio_in_named(dev, "power", 0));
++    s->gpu = dev;
++}
++
+ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+ {
+     Exynos4412State *s = EXYNOS4412_SOC(socdev);
+@@ -596,6 +640,9 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     sysbus_create_simple("exynos4210.dsim", EXYNOS4412_DSIM0_ADDR,
+                          exynos4412_spi(s, SPI_DSIM0));
+ 
++    /* 3D engine */
++    exynos4412_init_g3d(s);
++
+     /* USB host */
+     sysbus_create_simple(TYPE_EXYNOS4210_EHCI, EXYNOS4412_EHCI_ADDR,
+                          exynos4412_spi(s, SPI_USB_HOST));
+diff --git a/include/hw/arm/exynos4412.h b/include/hw/arm/exynos4412.h
+index 205d774..510a7ce 100644
+--- a/include/hw/arm/exynos4412.h
++++ b/include/hw/arm/exynos4412.h
+@@ -63,6 +63,7 @@ struct Exynos4412State {
+     DeviceState *sdhci[EXYNOS4412_NUM_SDHCI];
+     DeviceState *fimd;
+     ExynosSysmmuState *sysmmu_fimd;
++    DeviceState *gpu;       /* Mali-400 MP4, if the model is built in */
+ };
+ 
+ /* An interrupt line into the GIC (SPI n) or into combiner group/bit */

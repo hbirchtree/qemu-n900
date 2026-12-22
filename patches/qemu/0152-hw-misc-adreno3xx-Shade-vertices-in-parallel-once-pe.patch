@@ -1,0 +1,679 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:05:35 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Shade vertices in parallel, once per GMEM
+ render
+
+The tile passes of a GMEM render replay the same draws, and the vertex
+shader ran again for every tile.  Vertices are now collected first
+(indices deduplicated per instance), shaded by the worker threads in
+batches of 16, and kept in a cache keyed by everything the results
+depend on: program, constants, texture state, fetch registers, indices
+and the vertex data the indices reach.  The cache holds up to 192 MiB of
+compact vertices (clip position, point size and the VPC components the
+draw uses).
+
+On glmark2's heavier scenes this makes vertex work 3-4 times cheaper.
+ADRENO3XX_DEBUG=16 logs where the time goes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c          |  14 ++
+ hw/misc/adreno3xx_draw.c     | 442 ++++++++++++++++++++++++++++-------
+ hw/misc/adreno3xx_internal.h |   2 +
+ 3 files changed, 372 insertions(+), 86 deletions(-)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index 7979ee7..c0832a6 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -1008,6 +1008,7 @@ static void *a3xx_cp_thread(void *opaque)
+     qemu_mutex_lock(&g->lock);
+     while (!g->cp_quit) {
+         uint32_t wptr, size;
++        int64_t t0;
+         A3xxStream st = { 0 };
+ 
+         size = a3xx_ring_size(g);
+@@ -1024,6 +1025,7 @@ static void *a3xx_cp_thread(void *opaque)
+         qemu_mutex_unlock(&g->lock);
+ 
+         a3xx_mem_flush(&g->cp_mem);
++        t0 = get_clock_realtime();
+         st.pos = g->rptr;
+         st.len = wptr < st.pos ? wptr + size : wptr;
+         st.level = 0;
+@@ -1031,6 +1033,18 @@ static void *a3xx_cp_thread(void *opaque)
+         a3xx_exec_stream(g, &st);
+         a3xx_write_rptr_shadow(g);
+         a3xx_mem_flush(&g->cp_mem);
++        g->ns_cp += get_clock_realtime() - t0;
++        if ((g->debug & A3XX_DBG_TIME) && g->ns_cp > 1000000000ull) {
++            qemu_log("adreno3xx: %" PRIu64 " draws %" PRIu64 " tris %"
++                     PRIu64 " px; ms: cp %" PRIu64 " vs %" PRIu64 " setup %"
++                     PRIu64 " raster %" PRIu64 " resolve %" PRIu64 "\n",
++                     g->draws, g->prims, g->pixels, g->ns_cp / 1000000,
++                     g->ns_vs / 1000000, g->ns_setup / 1000000,
++                     g->ns_raster / 1000000, g->ns_resolve / 1000000);
++            g->draws = g->prims = g->pixels = 0;
++            g->ns_cp = g->ns_vs = g->ns_setup = g->ns_raster = 0;
++            g->ns_resolve = 0;
++        }
+ 
+         qemu_mutex_lock(&g->lock);
+     }
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 67cf074..5978c10 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -39,6 +39,7 @@
+ #include "qemu/atomic.h"
+ #include "qemu/bswap.h"
+ #include "qemu/bitops.h"
++#include "qemu/timer.h"
+ #include "trace.h"
+ #include "adreno3xx_internal.h"
+ 
+@@ -119,6 +120,14 @@ typedef struct A3xxJob {
+     float po_scale, po_units;
+     bool count_samples;
+ 
++    /* vertex shading */
++    int phase;                      /* PHASE_VS or PHASE_RASTER */
++    const Ir3Program *vs;
++    uint32_t *uidx, *uinst;         /* unique vertices: index, instance */
++    uint32_t nuniq, ucap;
++    int next_chunk, nchunks;
++    uint32_t nvary;                 /* VPC components in use */
++
+     /* tiles */
+     int tx0, ty0, ntx, nty;
+     int ntiles;
+@@ -134,6 +143,7 @@ typedef struct A3xxWorker {
+     QemuThread thread;
+     A3xxMem mem;
+     Ir3Thread th[4];
++    Ir3Thread vs_th[VS_BATCH];
+     uint64_t samples;
+ } A3xxWorker;
+ 
+@@ -147,10 +157,26 @@ typedef struct A3xxDraw {
+     uint32_t gen;
+     int busy;
+     bool quit;
+-    Ir3Thread vs_th[VS_BATCH];
+     A3xxJob job_store;
++    /* vertex shader results of recent draws, reused by the tile passes */
++    GHashTable *vcache;
++    GQueue vcache_lru;
++    uint64_t vcache_bytes;
+ } A3xxDraw;
+ 
++enum { PHASE_VS, PHASE_RASTER };
++
++/* shaded vertices of a draw, compact: clip, psize and nvary components */
++typedef struct A3xxVCacheEntry {
++    uint64_t key;
++    uint32_t nverts, nvary;
++    uint8_t *data;
++    size_t bytes;
++    GList *lru;
++} A3xxVCacheEntry;
++
++#define VCACHE_MAX_BYTES (192 * MiB)
++
+ /* ------------------------------------------------------------------ */
+ /* Helpers                                                             */
+ 
+@@ -487,13 +513,13 @@ static void vs_outputs(A3xxGpu *g, const Ir3Thread *t, A3xxVert *v)
+ /* Clipping and setup                                                  */
+ 
+ static void lerp_vert(A3xxVert *o, const A3xxVert *a, const A3xxVert *b,
+-                      float t)
++                      float t, uint32_t nvary)
+ {
+     for (int i = 0; i < 4; i++) {
+         o->clip[i] = a->clip[i] + t * (b->clip[i] - a->clip[i]);
+     }
+     o->psize = a->psize;
+-    for (int i = 0; i < A3XX_MAX_VARY; i++) {
++    for (uint32_t i = 0; i < nvary; i++) {
+         float x = a3xx_uif(a->vary[i]), y = a3xx_uif(b->vary[i]);
+ 
+         o->vary[i] = a3xx_fui(x + t * (y - x));
+@@ -547,7 +573,8 @@ static int clip_poly(A3xxJob *j, uint32_t *in, int n, uint32_t *out,
+             A3xxVert *o = new_vert(j);
+ 
+             /* new_vert may move the array: index again */
+-            lerp_vert(o, &j->verts[ia], &j->verts[ib], da / (da - db));
++            lerp_vert(o, &j->verts[ia], &j->verts[ib], da / (da - db),
++                      j->nvary);
+             out[m++] = o - j->verts;
+         }
+     }
+@@ -1383,13 +1410,49 @@ static void run_tile(A3xxJob *j, A3xxWorker *w, int tile)
+     }
+ }
+ 
++static void vs_chunk(A3xxJob *j, A3xxWorker *w, int chunk)
++{
++    A3xxGpu *g = j->g;
++    uint32_t first = chunk * VS_BATCH;
++    uint32_t n = MIN(VS_BATCH, j->nuniq - first);
++    Ir3Env env = {
++        .g = g,
++        .mem = &w->mem,
++        .stage = A3XX_VS,
++        .consts = g->stage[A3XX_VS].consts,
++        .st = &g->stage[A3XX_VS],
++        .tex_offset_reg = R(g, REG_TPL1_TP_VS_TEX_OFFSET),
++        .border_color_addr = R(g, REG_TPL1_TP_VS_BORDER_COLOR),
++        .quad = false,
++        .pvt_base = R(g, REG_SP_VS_PVT_MEM_ADDR) & ~31u,
++    };
++
++    for (uint32_t k = 0; k < n; k++) {
++        fetch_vertex(g, &w->mem, &w->vs_th[k], j->uidx[first + k],
++                     j->uinst[first + k]);
++    }
++    ir3_run(&env, j->vs, w->vs_th, n);
++    for (uint32_t k = 0; k < n; k++) {
++        A3xxVert *v = &j->verts[first + k];
++
++        memset(v->vary, 0, j->nvary * 4);
++        vs_outputs(g, &w->vs_th[k], v);
++    }
++}
++
+ static void worker_run_job(A3xxDraw *d, A3xxWorker *w, A3xxJob *j)
+ {
+-    int tile;
++    int t;
+ 
+     a3xx_mem_flush(&w->mem);
+-    while ((tile = qatomic_fetch_inc(&j->next_tile)) < j->ntiles) {
+-        run_tile(j, w, tile);
++    if (j->phase == PHASE_VS) {
++        while ((t = qatomic_fetch_inc(&j->next_chunk)) < j->nchunks) {
++            vs_chunk(j, w, t);
++        }
++    } else {
++        while ((t = qatomic_fetch_inc(&j->next_tile)) < j->ntiles) {
++            run_tile(j, w, t);
++        }
+     }
+     a3xx_mem_flush(&w->mem);
+ }
+@@ -1718,14 +1781,36 @@ static bool read_index(A3xxGpu *g, A3xxMem *mem, const A3xxDrawParams *dp,
+     return true;
+ }
+ 
++/* Run the job on the workers and the calling (CP) thread */
++static void dispatch(A3xxDraw *d, A3xxJob *j, bool parallel)
++{
++    if (d->nworkers == 0 || !parallel) {
++        worker_run_job(d, &d->workers[MAX_WORKERS], j);
++        return;
++    }
++    qemu_mutex_lock(&d->lock);
++    d->job = j;
++    d->busy = d->nworkers;
++    d->gen++;
++    qemu_cond_broadcast(&d->cond);
++    qemu_mutex_unlock(&d->lock);
++    /* the CP thread helps */
++    worker_run_job(d, &d->workers[MAX_WORKERS], j);
++    qemu_mutex_lock(&d->lock);
++    while (d->busy) {
++        qemu_cond_wait(&d->done_cond, &d->lock);
++    }
++    qemu_mutex_unlock(&d->lock);
++}
++
+ static void dispatch_raster(A3xxDraw *d, A3xxJob *j)
+ {
+-    A3xxGpu *g = d->g;
+     int area;
+ 
+     if (!j->ntris) {
+         return;
+     }
++    j->phase = PHASE_RASTER;
+     j->tx0 = j->sx0 & ~(RT_TILE - 1);
+     j->ty0 = j->sy0 & ~(RT_TILE - 1);
+     j->ntx = (j->sx1 - j->tx0 + RT_TILE - 1) / RT_TILE;
+@@ -1733,27 +1818,193 @@ static void dispatch_raster(A3xxDraw *d, A3xxJob *j)
+     j->ntiles = j->ntx * j->nty;
+     j->next_tile = 0;
+     area = (j->sx1 - j->sx0) * (j->sy1 - j->sy0);
++    dispatch(d, j, j->ntiles >= 2 && area >= 4096);
++}
+ 
+-    if (d->nworkers == 0 || j->ntiles < 2 || area < 4096) {
+-        worker_run_job(d, &d->workers[MAX_WORKERS], j);
++/* ------------------------------------------------------------------ */
++/* Vertex shading with a cache across tile passes                      */
++
++static uint64_t hash64(uint64_t h, const void *p, size_t len)
++{
++    const uint8_t *b = p;
++
++    while (len >= 8) {
++        uint64_t w;
++
++        memcpy(&w, b, 8);
++        h = (h ^ w) * 0x100000001b3ull;
++        h ^= h >> 29;
++        b += 8;
++        len -= 8;
++    }
++    while (len--) {
++        h = (h ^ *b++) * 0x100000001b3ull;
++    }
++    return h;
++}
++
++static uint64_t hash_mem(A3xxMem *mem, uint64_t h, uint32_t addr,
++                         uint32_t len)
++{
++    uint8_t buf[4096];
++
++    while (len) {
++        uint32_t n = MIN(len, 4096 - (addr & 0xfff));
++        void *p = a3xx_ptr(mem, addr, n, false);
++
++        if (!p) {
++            a3xx_read(mem, addr, buf, n);
++            p = buf;
++        }
++        h = hash64(h, p, n);
++        addr += n;
++        len -= n;
++    }
++    return h;
++}
++
++/*
++ * Everything the vertex shader results of a draw depend on: the program,
++ * its constants and textures, the fetch state, the indices and the vertex
++ * data in the range the indices reach.  The tile passes of a GMEM render
++ * replay the same draws: their vertices are shaded once.
++ */
++static uint64_t vs_key(A3xxGpu *g, A3xxJob *j, const A3xxDrawParams *dp,
++                       uint32_t minidx, uint32_t maxidx)
++{
++    const A3xxStageState *st = &g->stage[A3XX_VS];
++    uint32_t c0 = R(g, REG_VFD_CONTROL_0);
++    uint32_t nfetch = MIN((c0 >> 27) & 0x1f, 16);
++    uint64_t h = 0xcbf29ce484222325ull;
++
++    h = hash64(h, j->vs->key, sizeof(j->vs->key));
++    h = hash64(h, &j->vs->len, sizeof(j->vs->len));
++    h = hash64(h, dp, offsetof(A3xxDrawParams, immed));
++    if (dp->immed) {
++        h = hash64(h, dp->immed, dp->immed_dwords * 4);
++    }
++    h = hash64(h, st->consts, sizeof(st->consts));
++    h = hash64(h, st->samp, sizeof(st->samp));
++    h = hash64(h, st->tex, sizeof(st->tex));
++    h = hash64(h, st->mipaddr, sizeof(st->mipaddr));
++    h = hash64(h, &g->regs[REG_VFD_CONTROL_0], 0x3f * 4);
++    h = hash64(h, &g->regs[REG_SP_VS_CTRL_REG0], 0x1c * 4);
++    h = hash64(h, &g->regs[REG_VPC_ATTR], 0x0c * 4);
++    h = hash64(h, &g->regs[REG_PC_PRIM_VTX_CNTL], 4);
++    h = hash64(h, &g->regs[REG_GRAS_SU_POINT_SIZE], 4);
++    h = hash64(h, &g->regs[REG_TPL1_TP_VS_TEX_OFFSET], 8);
++    if (dp->src_sel == 0) {
++        h = hash_mem(&g->cp_mem, h, dp->index_addr,
++                     dp->count * dp->index_size);
++    }
++    for (uint32_t f = 0; f < nfetch; f++) {
++        uint32_t i0 = R(g, REG_VFD_FETCH_INSTR_0(f));
++        uint32_t base = R(g, REG_VFD_FETCH_INSTR_1(f));
++        uint32_t size = (i0 & 0x7f) + 1;
++        uint32_t stride = (i0 >> 7) & 0x1ff;
++        uint32_t lo, hi;
++
++        if (i0 & (1u << 16)) {
++            uint32_t step = MAX((i0 >> 24) & 0xff, 1);
++            lo = R(g, REG_VFD_INSTANCEID_OFFSET);
++            hi = lo + (dp->instances - 1) / step;
++        } else {
++            lo = minidx + R(g, REG_VFD_INDEX_OFFSET);
++            hi = maxidx + R(g, REG_VFD_INDEX_OFFSET);
++        }
++        if ((uint64_t)(hi - lo) * stride + size > (64u << 20)) {
++            return 0;   /* too much to hash: no caching */
++        }
++        h = hash_mem(&g->cp_mem, h, base + lo * stride,
++                     (hi - lo) * stride + size);
++    }
++    return h ? h : 1;
++}
++
++static size_t vcache_vert_bytes(uint32_t nvary)
++{
++    return offsetof(A3xxVert, vary) + nvary * 4;
++}
++
++static void vcache_evict(A3xxDraw *d)
++{
++    while (d->vcache_bytes > VCACHE_MAX_BYTES && d->vcache_lru.tail) {
++        A3xxVCacheEntry *e = d->vcache_lru.tail->data;
++
++        g_queue_delete_link(&d->vcache_lru, e->lru);
++        g_hash_table_remove(d->vcache, &e->key);
++        d->vcache_bytes -= e->bytes;
++        g_free(e->data);
++        g_free(e);
++    }
++}
++
++static bool vcache_get(A3xxDraw *d, A3xxJob *j, uint64_t key)
++{
++    A3xxVCacheEntry *e = key ? g_hash_table_lookup(d->vcache, &key) : NULL;
++    size_t vb;
++
++    if (!e || e->nverts != j->nuniq || e->nvary != j->nvary) {
++        return false;
++    }
++    vb = vcache_vert_bytes(e->nvary);
++    for (uint32_t i = 0; i < e->nverts; i++) {
++        memcpy(&j->verts[i], e->data + i * vb, vb);
++    }
++    g_queue_unlink(&d->vcache_lru, e->lru);
++    g_queue_push_head_link(&d->vcache_lru, e->lru);
++    return true;
++}
++
++static void vcache_put(A3xxDraw *d, A3xxJob *j, uint64_t key)
++{
++    A3xxVCacheEntry *e;
++    size_t vb = vcache_vert_bytes(j->nvary);
++
++    if (!key || g_hash_table_lookup(d->vcache, &key) ||
++        (uint64_t)j->nuniq * vb > VCACHE_MAX_BYTES / 4) {
+         return;
+     }
+-    qemu_mutex_lock(&d->lock);
+-    d->job = j;
+-    d->busy = d->nworkers;
+-    d->gen++;
+-    qemu_cond_broadcast(&d->cond);
+-    qemu_mutex_unlock(&d->lock);
+-    /* the CP thread helps */
+-    worker_run_job(d, &d->workers[MAX_WORKERS], j);
+-    qemu_mutex_lock(&d->lock);
+-    while (d->busy) {
+-        qemu_cond_wait(&d->done_cond, &d->lock);
++    e = g_new0(A3xxVCacheEntry, 1);
++    e->key = key;
++    e->nverts = j->nuniq;
++    e->nvary = j->nvary;
++    e->bytes = j->nuniq * vb;
++    e->data = g_malloc(MAX(e->bytes, 1));
++    for (uint32_t i = 0; i < j->nuniq; i++) {
++        memcpy(e->data + i * vb, &j->verts[i], vb);
++    }
++    g_hash_table_insert(d->vcache, &e->key, e);
++    g_queue_push_head(&d->vcache_lru, e);
++    e->lru = d->vcache_lru.head;
++    d->vcache_bytes += e->bytes;
++    vcache_evict(d);
++}
++
++/* VPC components the draw uses: the 8 fixed ones plus the outputs */
++static uint32_t used_vary(A3xxGpu *g)
++{
++    uint32_t nout = (R(g, REG_SP_VS_PARAM_REG) >> 20) & 0x1f;
++    uint32_t n = 8 + 4;
++
++    for (uint32_t i = 0; i < nout && i < 16; i++) {
++        uint32_t loc = (R(g, REG_SP_VS_VPC_DST_REG(i / 4)) >>
++                        ((i & 3) * 8)) & 0x7f;
++        n = MAX(n, loc + 4);
+     }
+-    qemu_mutex_unlock(&d->lock);
+-    (void)g;
++    for (int loc = 0; loc < 64; loc++) {
++        uint32_t m = (R(g, REG_VPC_VARYING_INTERP_MODE(loc / 16)) >>
++                      ((loc % 16) * 2)) & 3;
++        uint32_t r = (R(g, REG_VPC_VARYING_PS_REPL_MODE(loc / 16)) >>
++                      ((loc % 16) * 2)) & 3;
++        if (m >= 2 || r) {
++            n = MAX(n, loc + 8 + 1);
++        }
++    }
++    return MIN(ROUND_UP(n, 4), A3XX_MAX_VARY);
+ }
+ 
++
+ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+ {
+     A3xxDraw *d = g->draw_priv;
+@@ -1766,22 +2017,10 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     uint32_t restart_idx = R(g, REG_PC_RESTART_INDEX);
+     A3xxMem *mem = &g->cp_mem;
+     const Ir3Program *vs;
+-    Ir3Env venv = {
+-        .g = g,
+-        .mem = mem,
+-        .stage = A3XX_VS,
+-        .consts = g->stage[A3XX_VS].consts,
+-        .st = &g->stage[A3XX_VS],
+-        .tex_offset_reg = R(g, REG_TPL1_TP_VS_TEX_OFFSET),
+-        .border_color_addr = R(g, REG_TPL1_TP_VS_BORDER_COLOR),
+-        .quad = false,
+-        .pvt_base = R(g, REG_SP_VS_PVT_MEM_ADDR) & ~31u,
+-    };
+     uint32_t count = dp->count;
+     uint32_t *vidx;         /* per draw vertex: index into verts or ~0 */
+-    GHashTable *cache;
+-    uint32_t pending[VS_BATCH], npending = 0;
+-    uint32_t pending_idx[VS_BATCH];
++
++    int64_t t0 = get_clock_realtime(), t1;
+ 
+     g->draws++;
+     if (rb_mode == RB_TILING_PASS || gras_mode == RB_TILING_PASS) {
+@@ -1809,61 +2048,73 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     }
+ 
+     vidx = g_new(uint32_t, count * MAX(dp->instances, 1));
+-    cache = g_hash_table_new(NULL, NULL);
+-
+-    for (uint32_t inst = 0; inst < dp->instances; inst++) {
+-        g_hash_table_remove_all(cache);
+-        for (uint32_t i = 0; i < count; i++) {
+-            uint32_t index, slot = inst * count + i;
+-            gpointer hit;
+-
+-            if (!read_index(g, mem, dp, i, &index)) {
+-                vidx[slot] = ~0u;
+-                continue;
+-            }
+-            if (restart && dp->src_sel != 2 &&
+-                index == (restart_idx & (dp->index_size == 4 ? ~0u :
+-                                         dp->index_size == 2 ? 0xffff : 0xff))) {
+-                vidx[slot] = ~0u;
+-                continue;
+-            }
+-            hit = g_hash_table_lookup(cache, GUINT_TO_POINTER(index + 1));
+-            if (hit) {
+-                vidx[slot] = GPOINTER_TO_UINT(hit) - 1;
+-                continue;
+-            }
+-            /* shade a new vertex (batched) */
+-            {
+-                A3xxVert *v = new_vert(j);
+-                uint32_t vi = v - j->verts;
+-
+-                memset(v->vary, 0, sizeof(v->vary));
+-                g_hash_table_insert(cache, GUINT_TO_POINTER(index + 1),
+-                                    GUINT_TO_POINTER(vi + 1));
+-                vidx[slot] = vi;
+-                fetch_vertex(g, mem, &d->vs_th[npending], index, inst);
+-                pending[npending] = vi;
+-                pending_idx[npending] = index;
+-                npending++;
++    j->vs = vs;
++    j->nvary = used_vary(g);
++    j->nuniq = 0;
++    {
++        uint32_t minidx = UINT32_MAX, maxidx = 0;
++        GHashTable *seen = dp->src_sel == 2 ? NULL :
++                           g_hash_table_new(NULL, NULL);
++        uint64_t key;
++
++        if (j->ucap < count * dp->instances) {
++            j->ucap = count * dp->instances;
++            j->uidx = g_renew(uint32_t, j->uidx, j->ucap);
++            j->uinst = g_renew(uint32_t, j->uinst, j->ucap);
++        }
++        for (uint32_t inst = 0; inst < dp->instances; inst++) {
++            if (seen) {
++                g_hash_table_remove_all(seen);
+             }
+-            if (npending == VS_BATCH) {
+-                ir3_run(&venv, vs, d->vs_th, npending);
+-                for (uint32_t k = 0; k < npending; k++) {
+-                    vs_outputs(g, &d->vs_th[k], &j->verts[pending[k]]);
++            for (uint32_t i = 0; i < count; i++) {
++                uint32_t index, slot = inst * count + i;
++                gpointer hit;
++
++                if (!read_index(g, mem, dp, i, &index) ||
++                    (restart && dp->src_sel != 2 &&
++                     index == (restart_idx & (dp->index_size == 4 ? ~0u :
++                               dp->index_size == 2 ? 0xffff : 0xff)))) {
++                    vidx[slot] = ~0u;
++                    continue;
++                }
++                if (seen) {
++                    hit = g_hash_table_lookup(seen,
++                                              GUINT_TO_POINTER(index + 1));
++                    if (hit) {
++                        vidx[slot] = GPOINTER_TO_UINT(hit) - 1;
++                        continue;
++                    }
++                    g_hash_table_insert(seen, GUINT_TO_POINTER(index + 1),
++                                        GUINT_TO_POINTER(j->nuniq + 1));
+                 }
+-                npending = 0;
++                vidx[slot] = j->nuniq;
++                j->uidx[j->nuniq] = index;
++                j->uinst[j->nuniq] = inst;
++                j->nuniq++;
++                minidx = MIN(minidx, index);
++                maxidx = MAX(maxidx, index);
+             }
+         }
+-        if (npending) {
+-            ir3_run(&venv, vs, d->vs_th, npending);
+-            for (uint32_t k = 0; k < npending; k++) {
+-                vs_outputs(g, &d->vs_th[k], &j->verts[pending[k]]);
+-            }
+-            npending = 0;
++        if (seen) {
++            g_hash_table_destroy(seen);
++        }
++        if (!j->nuniq) {
++            minidx = maxidx = 0;
++        }
++        if (j->vcap < j->nuniq) {
++            j->vcap = j->nuniq;
++            j->verts = g_renew(A3xxVert, j->verts, j->vcap);
++        }
++        j->nverts = j->nuniq;
++        key = vs_key(g, j, dp, minidx, maxidx);
++        if (!vcache_get(d, j, key)) {
++            j->phase = PHASE_VS;
++            j->nchunks = DIV_ROUND_UP(j->nuniq, VS_BATCH);
++            j->next_chunk = 0;
++            dispatch(d, j, j->nchunks >= 8);
++            vcache_put(d, j, key);
+         }
+     }
+-    g_hash_table_destroy(cache);
+-    (void)pending_idx;
+ 
+     /* fixed varying values (point sprite z/w components) */
+     for (int loc = 0; loc < 64; loc++) {
+@@ -1877,9 +2128,13 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         }
+     }
+ 
++    t1 = get_clock_realtime();
++    g->ns_vs += t1 - t0;
++    t0 = t1;
+     if (j->resolve) {
+         do_resolve(g, j, mem);
+         g_free(vidx);
++        g->ns_resolve += get_clock_realtime() - t0;
+         return;
+     }
+ 
+@@ -1998,6 +2253,9 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     g_free(vidx);
+ 
+     g->prims += j->ntris;
++    t1 = get_clock_realtime();
++    g->ns_setup += t1 - t0;
++    t0 = t1;
+     for (int i = 0; i <= MAX_WORKERS; i++) {
+         d->workers[i].samples = 0;
+     }
+@@ -2006,6 +2264,8 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         j->samples += d->workers[i].samples;
+     }
+     g->sample_count += j->samples;
++    g->pixels += j->samples;
++    g->ns_raster += get_clock_realtime() - t0;
+     if (g->debug & A3XX_DBG_DRAW) {
+         qemu_log("adreno3xx: draw prim %u count %u: %u verts, %u tris, "
+                  "%" PRIu64 " samples, mode %s, mrt0 fmt %u base 0x%x "
+@@ -2046,6 +2306,8 @@ void a3xx_draw_init(A3xxGpu *g)
+     qemu_cond_init(&d->cond);
+     qemu_cond_init(&d->done_cond);
+     g->draw_priv = d;
++    d->vcache = g_hash_table_new(g_int64_hash, g_int64_equal);
++    g_queue_init(&d->vcache_lru);
+     for (int i = 0; i <= MAX_WORKERS; i++) {
+         d->workers[i].d = d;
+         d->workers[i].index = i;
+@@ -2075,6 +2337,14 @@ void a3xx_draw_fini(A3xxGpu *g)
+     qemu_mutex_destroy(&d->lock);
+     g_free(d->job_store.verts);
+     g_free(d->job_store.tris);
++    g_free(d->job_store.uidx);
++    g_free(d->job_store.uinst);
++    while (d->vcache_lru.head) {
++        A3xxVCacheEntry *e = g_queue_pop_head(&d->vcache_lru);
++        g_free(e->data);
++        g_free(e);
++    }
++    g_hash_table_destroy(d->vcache);
+     g_free(d);
+     g->draw_priv = NULL;
+ }
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index c98cb4a..3a50e5c 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -594,6 +594,7 @@ typedef struct A3xxGpu {
+ 
+     /* statistics */
+     uint64_t draws, prims, pixels;
++    uint64_t ns_vs, ns_setup, ns_raster, ns_resolve, ns_cp;
+     uint64_t submits;
+     uint32_t ts_start;
+ 
+@@ -605,6 +606,7 @@ typedef struct A3xxGpu {
+ #define A3XX_DBG_DRAW   0x02
+ #define A3XX_DBG_SHADER 0x04
+ #define A3XX_DBG_UNIMP  0x08
++#define A3XX_DBG_TIME   0x10    /* time spent per submission */
+ 
+ uint32_t a3xx_reg(A3xxGpu *g, uint32_t idx);
+ 

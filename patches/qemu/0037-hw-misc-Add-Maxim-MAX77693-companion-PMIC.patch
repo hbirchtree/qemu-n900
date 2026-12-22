@@ -1,0 +1,317 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:40:10 +0100
+Subject: [PATCH] hw/misc: Add Maxim MAX77693 companion PMIC
+
+The MAX77693 combines a battery charger, flash LED driver, micro-USB
+interface controller (MUIC) and haptic motor driver, on I2C addresses
+0x66, 0x25 and 0x48.  Model them as register files showing a phone with
+nothing plugged into its micro-USB port: MUIC ADC open, no charger
+input, battery present, charger off.  Interrupt status registers clear
+on read; nothing raises interrupts yet.
+
+Without the MUIC, Linux defers everything linked to its USB connector
+node forever, which on the Galaxy S III includes the MHL bridge whose
+probe then keeps retriggering deferred probing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig      |   4 +
+ hw/misc/max77693.c   | 249 +++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build  |   1 +
+ hw/misc/trace-events |   4 +
+ 4 files changed, 258 insertions(+)
+ create mode 100644 hw/misc/max77693.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index aeaf875..add59ea 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -266,3 +266,7 @@ source macio/Kconfig
+ config MAX77686
+     bool
+     depends on I2C
++
++config MAX77693
++    bool
++    depends on I2C
+diff --git a/hw/misc/max77693.c b/hw/misc/max77693.c
+new file mode 100644
+index 0000000..4c77c6d
+--- /dev/null
++++ b/hw/misc/max77693.c
+@@ -0,0 +1,249 @@
++/*
++ * Maxim MAX77693 companion PMIC: charger, flash LED, MUIC, haptic driver
++ *
++ * Three I2C clients: 0x66 for the PMIC core (interrupts, flash LED,
++ * charger, safe-out regulators), 0x25 for the micro-USB interface
++ * controller (MUIC) and 0x48 for the haptic motor driver.  They are
++ * register files with the status a phone shows with nothing plugged into
++ * its micro-USB port: MUIC ADC open, no charger input, battery present
++ * and charger off.  Nothing raises interrupts yet.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_MAX77693           "max77693"
++#define TYPE_MAX77693_MUIC      "max77693-muic"
++#define TYPE_MAX77693_HAPTIC    "max77693-haptic"
++
++typedef struct Max77693State Max77693State;
++DECLARE_INSTANCE_CHECKER(Max77693State, MAX77693_REGS, TYPE_I2C_SLAVE)
++
++/* PMIC core */
++#define PMIC_FLASH_INT_MASK     0x0f
++#define PMIC_ID1                0x20
++#define PMIC_ID2                0x21
++#define PMIC_INTSRC             0x22
++#define PMIC_INTSRC_MASK        0x23
++#define PMIC_TOPSYS_INT_MASK    0x26
++#define CHG_INT_MASK            0xb1
++#define CHG_INT_OK              0xb2
++#define CHG_DETAILS_00          0xb3
++#define CHG_DETAILS_01          0xb4
++#define CHG_DETAILS_02          0xb5
++#define CHG_CNFG_00             0xb7
++
++#define CHG_INT_OK_BAT          BIT(3)
++#define CHG_DTLS_OFF            0x08
++#define BAT_DTLS_OKAY           (0x3 << 4)
++#define CHG_CNFG_00_BUCK        BIT(2)
++
++/* MUIC */
++#define MUIC_ID                 0x00
++#define MUIC_INT1               0x01
++#define MUIC_INT3               0x03
++#define MUIC_STATUS1            0x04
++#define MUIC_INTMASK1           0x07
++#define MUIC_ADC_OPEN           0x1f
++
++struct Max77693State {
++    I2CSlave parent_obj;
++
++    uint8_t reg[256];
++    uint8_t ptr;
++    bool addr_phase;
++    qemu_irq irq;
++};
++
++static int max77693_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Max77693State *s = MAX77693_REGS(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->addr_phase = true;
++    }
++    return 0;
++}
++
++static bool max77693_read_clears(I2CSlave *i2c, uint8_t reg)
++{
++    if (object_dynamic_cast(OBJECT(i2c), TYPE_MAX77693)) {
++        /* FLASH_INT, TOPSYS_INT, CHG_INT */
++        return reg == 0x0e || reg == 0x24 || reg == 0xb0;
++    }
++    if (object_dynamic_cast(OBJECT(i2c), TYPE_MAX77693_MUIC)) {
++        return reg >= MUIC_INT1 && reg <= MUIC_INT3;
++    }
++    return false;
++}
++
++static bool max77693_read_only(I2CSlave *i2c, uint8_t reg)
++{
++    if (object_dynamic_cast(OBJECT(i2c), TYPE_MAX77693)) {
++        return reg == PMIC_ID1 || reg == PMIC_ID2 || reg == PMIC_INTSRC ||
++               (reg >= CHG_INT_OK && reg <= 0xb6);
++    }
++    if (object_dynamic_cast(OBJECT(i2c), TYPE_MAX77693_MUIC)) {
++        return reg <= 0x06;
++    }
++    return false;
++}
++
++static uint8_t max77693_recv(I2CSlave *i2c)
++{
++    Max77693State *s = MAX77693_REGS(i2c);
++    uint8_t reg = s->ptr++;
++    uint8_t val = s->reg[reg];
++
++    if (max77693_read_clears(i2c, reg)) {
++        s->reg[reg] = 0;
++    }
++    trace_max77693_read(object_get_typename(OBJECT(i2c)), reg, val);
++    return val;
++}
++
++static int max77693_send(I2CSlave *i2c, uint8_t data)
++{
++    Max77693State *s = MAX77693_REGS(i2c);
++    uint8_t reg;
++
++    if (s->addr_phase) {
++        s->addr_phase = false;
++        s->ptr = data;
++        return 0;
++    }
++    reg = s->ptr++;
++    trace_max77693_write(object_get_typename(OBJECT(i2c)), reg, data);
++    if (!max77693_read_only(i2c, reg)) {
++        s->reg[reg] = data;
++    }
++    return 0;
++}
++
++static void max77693_pmic_reset_hold(Object *obj, ResetType type)
++{
++    Max77693State *s = MAX77693_REGS(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->ptr = 0;
++    s->reg[PMIC_ID1] = 0x93;
++    s->reg[PMIC_ID2] = 0x01;
++    s->reg[PMIC_INTSRC_MASK] = 0xff;
++    s->reg[PMIC_TOPSYS_INT_MASK] = 0xff;
++    s->reg[PMIC_FLASH_INT_MASK] = 0xff;
++    s->reg[CHG_INT_MASK] = 0xff;
++    /* No input, battery fine, charger off */
++    s->reg[CHG_INT_OK] = CHG_INT_OK_BAT;
++    s->reg[CHG_DETAILS_01] = BAT_DTLS_OKAY | CHG_DTLS_OFF;
++    s->reg[CHG_CNFG_00] = CHG_CNFG_00_BUCK;
++}
++
++static void max77693_muic_reset_hold(Object *obj, ResetType type)
++{
++    Max77693State *s = MAX77693_REGS(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->ptr = 0;
++    s->reg[MUIC_ID] = 0x1a;
++    /* Nothing on the micro-USB port */
++    s->reg[MUIC_STATUS1] = MUIC_ADC_OPEN;
++    memset(&s->reg[MUIC_INTMASK1], 0, 3);
++}
++
++static void max77693_haptic_reset_hold(Object *obj, ResetType type)
++{
++    Max77693State *s = MAX77693_REGS(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->ptr = 0;
++}
++
++static void max77693_pmic_reset_exit(Object *obj, ResetType type)
++{
++    /* Interrupt output is active low; nothing is pending */
++    qemu_set_irq(MAX77693_REGS(obj)->irq, 1);
++}
++
++static void max77693_pmic_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &MAX77693_REGS(obj)->irq, "irq", 1);
++}
++
++static const VMStateDescription vmstate_max77693 = {
++    .name = TYPE_MAX77693,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Max77693State),
++        VMSTATE_UINT8_ARRAY(reg, Max77693State, 256),
++        VMSTATE_UINT8(ptr, Max77693State),
++        VMSTATE_BOOL(addr_phase, Max77693State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void max77693_common_class_init(ObjectClass *klass)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    dc->vmsd = &vmstate_max77693;
++    k->event = max77693_event;
++    k->recv = max77693_recv;
++    k->send = max77693_send;
++}
++
++static void max77693_pmic_class_init(ObjectClass *klass, const void *data)
++{
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    max77693_common_class_init(klass);
++    DEVICE_CLASS(klass)->desc = "Maxim MAX77693 PMIC (charger, flash LED)";
++    rc->phases.hold = max77693_pmic_reset_hold;
++    rc->phases.exit = max77693_pmic_reset_exit;
++}
++
++static void max77693_muic_class_init(ObjectClass *klass, const void *data)
++{
++    max77693_common_class_init(klass);
++    DEVICE_CLASS(klass)->desc = "Maxim MAX77693 micro-USB interface";
++    RESETTABLE_CLASS(klass)->phases.hold = max77693_muic_reset_hold;
++}
++
++static void max77693_haptic_class_init(ObjectClass *klass, const void *data)
++{
++    max77693_common_class_init(klass);
++    DEVICE_CLASS(klass)->desc = "Maxim MAX77693 haptic driver";
++    RESETTABLE_CLASS(klass)->phases.hold = max77693_haptic_reset_hold;
++}
++
++static const TypeInfo max77693_types[] = {
++    {
++        .name          = TYPE_MAX77693,
++        .parent        = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Max77693State),
++        .instance_init = max77693_pmic_init,
++        .class_init    = max77693_pmic_class_init,
++    }, {
++        .name          = TYPE_MAX77693_MUIC,
++        .parent        = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Max77693State),
++        .class_init    = max77693_muic_class_init,
++    }, {
++        .name          = TYPE_MAX77693_HAPTIC,
++        .parent        = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Max77693State),
++        .class_init    = max77693_haptic_class_init,
++    },
++};
++
++DEFINE_TYPES(max77693_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index f68da0a..49b6ea0 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -66,6 +66,7 @@ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+   'exynos4412_pmu.c', 'exynos4412_cmu.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
++system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 50269dd..18ce01d 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -454,3 +454,7 @@ exynos4412_cmu_write(uint64_t offset, uint64_t val) "0x%05" PRIx64 " <- 0x%08" P
+ # max77686.c
+ max77686_read(uint8_t reg, uint8_t val) "reg 0x%02x -> 0x%02x"
+ max77686_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
++
++# max77693.c
++max77693_read(const char *dev, uint8_t reg, uint8_t val) "%s reg 0x%02x -> 0x%02x"
++max77693_write(const char *dev, uint8_t reg, uint8_t val) "%s reg 0x%02x <- 0x%02x"

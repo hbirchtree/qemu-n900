@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:23:21 +0100
+Subject: [PATCH] hw/display: Command mode panel goes dark with the DSI
+ controller
+
+A command mode panel keeps showing its last frame, which the MDP4
+model drew whenever one had been sent, so the display stayed lit after
+Linux turned the panel off.  Linux 3.4 turns the DSI controller off
+with the panel: the DSI controller now reports its enable bit to the
+MDP4 (GPIO "enabled" -> "dsi-enabled"), which shows command mode frames
+only while it is set.  Video mode is unchanged.
+
+Document holding the power key (sendkey power 300) to wake the screen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst    |  7 ++++---
+ hw/arm/qcom-apq8064.c          |  3 +++
+ hw/display/qcom_dsi.c          |  8 ++++++++
+ hw/display/qcom_mdp4.c         | 17 ++++++++++++++++-
+ include/hw/display/qcom_dsi.h  |  1 +
+ include/hw/display/qcom_mdp4.h |  1 +
+ 6 files changed, 33 insertions(+), 4 deletions(-)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 6294206..3db0719 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -121,6 +121,7 @@ be given with ``-M asusflo,...`` and changed while the guest runs with
+ ``wireless-charger``
+   The tablet lies on a Qi charging pad.
+ 
+-The power and volume keys take QEMU's keyboard input: ``sendkey power``
+-in the monitor presses and releases the power key, for instance to wake
+-the screen after Android's screen timeout.
++The power and volume keys take QEMU's keyboard input: ``sendkey power
++300`` in the monitor holds the power key for 300 ms, for instance to wake
++the screen after Android's screen timeout (Android ignores the default
++100 ms press).  While Linux has the panel off, the display is black.
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 0dd514a..3dd4607 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -745,6 +745,9 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     qdev_connect_gpio_out_named(DEVICE(&s->mdp), "frame-done", 0,
+                                 qdev_get_gpio_in_named(DEVICE(&s->dsi),
+                                                        "mdp-done", 0));
++    qdev_connect_gpio_out_named(DEVICE(&s->dsi), "enabled", 0,
++                                qdev_get_gpio_in_named(DEVICE(&s->mdp),
++                                                       "dsi-enabled", 0));
+ 
+     /*
+      * GPU: Adreno 320 ("qcom,adreno-320.2").  It fetches through the GFX3D
+diff --git a/hw/display/qcom_dsi.c b/hw/display/qcom_dsi.c
+index 8c108cc..baefc2b 100644
+--- a/hw/display/qcom_dsi.c
++++ b/hw/display/qcom_dsi.c
+@@ -22,6 +22,8 @@
+ #include "qemu/module.h"
+ #include "trace.h"
+ 
++#define DSI_CTRL            0x000
++#define DSI_CTRL_ENABLE     BIT(0)
+ #define DSI_STATUS0         0x004
+ #define DSI_DMA_BASE        0x044
+ #define DSI_DMA_LEN         0x048
+@@ -79,6 +81,10 @@ static void qcom_dsi_write(void *opaque, hwaddr offset, uint64_t value,
+         s->intr &= ~(value & DSI_IRQ_STATUS_BITS);
+         s->regs[offset / 4] = value & ~DSI_IRQ_STATUS_BITS;
+         break;
++    case DSI_CTRL:
++        s->regs[offset / 4] = value;
++        qemu_set_irq(s->enabled, value & DSI_CTRL_ENABLE);
++        break;
+     case DSI_TRIG_DMA:
+         trace_qcom_dsi_command_dma(s->regs[DSI_DMA_BASE / 4],
+                                    s->regs[DSI_DMA_LEN / 4]);
+@@ -108,6 +114,7 @@ static void qcom_dsi_reset(DeviceState *dev)
+     s->intr = 0;
+     s->commands = 0;
+     qemu_set_irq(s->irq, 0);
++    qemu_set_irq(s->enabled, 0);
+ }
+ 
+ /* The MDP finished sending a command mode frame through the controller */
+@@ -130,6 +137,7 @@ static void qcom_dsi_init(Object *obj)
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+     qdev_init_gpio_in_named(DEVICE(obj), qcom_dsi_mdp_done, "mdp-done", 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->enabled, "enabled", 1);
+ }
+ 
+ static const VMStateDescription vmstate_qcom_dsi = {
+diff --git a/hw/display/qcom_mdp4.c b/hw/display/qcom_mdp4.c
+index 827c737..3708b77 100644
+--- a/hw/display/qcom_mdp4.c
++++ b/hw/display/qcom_mdp4.c
+@@ -151,6 +151,13 @@ static void mdp4_kickoff_done(void *opaque)
+     qemu_irq_pulse(s->frame_done);
+ }
+ 
++static void mdp4_dsi_enabled(void *opaque, int n, int level)
++{
++    QcomMdp4State *s = opaque;
++
++    s->dsi_enabled = level;
++}
++
+ static void mdp4_kickoff(QcomMdp4State *s, uint32_t irqs)
+ {
+     s->cmd_frame = true;
+@@ -318,7 +325,12 @@ static bool mdp4_update_display(void *opaque)
+     for (y = 0; y < h; y++) {
+         memset(data + y * stride, 0, w * 4);
+     }
+-    if ((REG(s, MDP4_DSI_ENABLE) & 1) || s->cmd_frame) {
++    /*
++     * Video mode scans out while the timing generator runs; a command
++     * mode panel keeps showing its last frame while the DSI controller
++     * is on (Linux turns it off with the panel).
++     */
++    if ((REG(s, MDP4_DSI_ENABLE) & 1) || (s->cmd_frame && s->dsi_enabled)) {
+         /* mixer 0, from the base stage up */
+         for (stage = 1; stage <= 7; stage++) {
+             for (p = 0; p < MDP4_NUM_PIPES; p++) {
+@@ -423,6 +435,7 @@ static void mdp4_reset(DeviceState *dev)
+     s->frames = 0;
+     s->kickoff_irqs = 0;
+     s->cmd_frame = false;
++    s->dsi_enabled = false;
+     timer_del(s->vsync_timer);
+     timer_del(s->kickoff_timer);
+     qemu_set_irq(s->irq, 0);
+@@ -442,6 +455,7 @@ static void mdp4_realize(DeviceState *dev, Error **errp)
+     s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mdp4_vsync, s);
+     s->kickoff_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mdp4_kickoff_done, s);
+     qdev_init_gpio_out_named(dev, &s->frame_done, "frame-done", 1);
++    qdev_init_gpio_in_named(dev, mdp4_dsi_enabled, "dsi-enabled", 1);
+     s->con = qemu_graphic_console_create(dev, 0, &mdp4_gfx_ops, s);
+     qemu_console_resize(s->con, s->width, s->height);
+ }
+@@ -458,6 +472,7 @@ static const VMStateDescription vmstate_mdp4 = {
+         VMSTATE_TIMER_PTR(kickoff_timer, QcomMdp4State),
+         VMSTATE_UINT32(kickoff_irqs, QcomMdp4State),
+         VMSTATE_BOOL(cmd_frame, QcomMdp4State),
++        VMSTATE_BOOL(dsi_enabled, QcomMdp4State),
+         VMSTATE_TIMER_PTR(vsync_timer, QcomMdp4State),
+         VMSTATE_END_OF_LIST()
+     }
+diff --git a/include/hw/display/qcom_dsi.h b/include/hw/display/qcom_dsi.h
+index d970a28..4f3d1f6 100644
+--- a/include/hw/display/qcom_dsi.h
++++ b/include/hw/display/qcom_dsi.h
+@@ -22,6 +22,7 @@ struct QcomDsiState {
+ 
+     MemoryRegion iomem;
+     qemu_irq irq;
++    qemu_irq enabled;           /* DSI_CTRL enable, to the MDP */
+ 
+     uint32_t regs[QCOM_DSI_SIZE / 4];
+     uint32_t intr;          /* INTR_CTRL status bits */
+diff --git a/include/hw/display/qcom_mdp4.h b/include/hw/display/qcom_mdp4.h
+index 59ffbdf..926f317 100644
+--- a/include/hw/display/qcom_mdp4.h
++++ b/include/hw/display/qcom_mdp4.h
+@@ -39,6 +39,7 @@ struct QcomMdp4State {
+     QEMUTimer *kickoff_timer;   /* command mode frame in flight */
+     uint32_t kickoff_irqs;      /* raised when it is done */
+     bool cmd_frame;             /* a command mode frame was sent */
++    bool dsi_enabled;           /* the DSI controller is on */
+     qemu_irq frame_done;        /* to the DSI controller */
+ };
+ 

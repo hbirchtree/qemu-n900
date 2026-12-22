@@ -1,0 +1,209 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:54:40 +0100
+Subject: [PATCH] hw/arm/asusflo: Sound
+
+Add the LPASS audio DSP (QDSP6SS at 0x28800000, SMD and SMSM on GIC SPI
+90 and 89, IPC bit 15 from the KPSS) and the SLIMbus manager
+(0x28080000, SPI 33) to the APQ8064, and give the machine an audiodev.
+
+The firmware hole: as the tablet's boot loader does, RAM from 0x88e00000
+is kept from Linux (its RAM console sits at the end of the first bank,
+where mainline's flo DTS has the ramoops), up to 0x8f000000 so that
+Linux 3.4 loads the audio DSP's firmware there.  The tablet's hole goes
+on to 0x90000000 over WCNSS and the DSPS; those are not modelled and
+Linux keeps the memory, so their loaders fail as before rather than
+Bluetooth and the sensor daemon polling for processors that never
+answer.
+
+Android 4.4 (KTU84P) plays UI sounds, ringtones and WAV files: the
+sound card apq8064-tabla-snd-card comes up, and audio leaves through
+QEMU's backend at the right pitch and length.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst   | 28 ++++++++++++++++++++++++++--
+ hw/arm/Kconfig                |  2 ++
+ hw/arm/asusflo.c              | 18 ++++++++++++++++++
+ hw/arm/qcom-apq8064.c         | 25 +++++++++++++++++++++++++
+ include/hw/arm/qcom-apq8064.h |  1 +
+ 5 files changed, 72 insertions(+), 2 deletions(-)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 6c0f634..ade5438 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -57,14 +57,17 @@ Supported devices
+   command mode (Linux 3.4)
+ * Adreno 320 GPU (see :doc:`virt` for the model) behind the GFX3D IOMMU,
+   powered by the MMCC GFX3D footswitch
++* Audio for Linux 3.4 (Android): the LPASS audio DSP and the SLIMbus to a
++  WCD9310 codec, playing through the machine's ``audiodev`` (see below)
+ 
+ Missing devices
+ """""""""""""""
+ 
+ * ADM DMA engine, the BAMs of other peripherals
+ * The other I2C controllers and their devices: touchscreen, sensors
+-* USB device mode, audio (SLIMbus, WCD9310), Wi-Fi and Bluetooth (Riva),
+-  the DSPS sensor processor, video codec, camera, HDMI, thermal sensors
++* USB device mode, Wi-Fi and Bluetooth (Riva), the DSPS sensor
++  processor, video codec, camera, HDMI, thermal sensors; mainline Linux's
++  audio (it does not drive the LPASS DSP on this SoC)
+ 
+ The rest of the peripheral space reads as zero and ignores writes.
+ 
+@@ -138,6 +141,27 @@ hub), for example to use Android without the tablet's own touchscreen,
+ which is not modelled.  ``usb-touchscreen`` takes absolute pointer events
+ (like ``usb-tablet``) and Android sees a touchscreen.
+ 
++Sound
++"""""
++
++Linux 3.4 plays sound through the audio DSP (QDSP6) of the LPASS: it
++loads the DSP's firmware, talks to it over a shared-memory (SMD) channel
++with the APR protocol, and sets up the WCD9310 codec over SLIMbus.  The
++model plays the firmware's part without running it: once Linux takes the
++DSP out of reset, it opens the APR channel as the firmware does, answers
++the core, AFE, ADM and ASM services, and plays the PCM buffers of each
++stream through QEMU's audio backend, which takes them at the stream's
++real rate.  Recording streams get silence.  The codec is a register file
++that Linux identifies as a WCD9310 2.0.  The machine's audio backend is
++given as usual::
++
++    -audiodev pa,id=snd0 -M asusflo,audiodev=snd0
++
++The boot loader keeps RAM from 0x88e00000 from Linux for the firmware of
++other processors; the machine passes that hole up to 0x8f000000 (the
++audio DSP's firmware ends below it) and leaves the rest to Linux, as the
++WCNSS and DSPS processors are not modelled.
++
+ Android's accelerometer, gyroscope and compass sit behind the DSPS sensor
+ processor, which is not modelled, so Android cannot turn the screen by
+ itself.  It turns it when told to, for instance with adb::
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index b1831ec..74ead54 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -377,6 +377,8 @@ config QCOM_APQ8064
+     select QCOM_HSUSB
+     select QCOM_QUP_I2C
+     select QCOM_PRNG
++    select QCOM_LPASS_Q6
++    select QCOM_SLIMBUS
+     select BQ27541
+     select SMB345
+ 
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index 6b5c161..179d3d8 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -31,6 +31,18 @@
+ #define ASUSFLO_BOARD_ID    7801
+ 
+ #define ASUSFLO_SMEM_SIZE   (2 * MiB)
++/*
++ * The boot loader keeps the other processors' firmware regions from Linux:
++ * from 0x88e00000 (Linux 3.4 puts its persistent RAM console at the end
++ * of the first bank; mainline's flo DTS has the ramoops at 0x88d00000)
++ * over TrustZone apps and the audio DSP.  On the tablet the hole goes on
++ * to 0x90000000 over WCNSS and the sensor processor (DSPS).  Those are
++ * not modelled, so Linux keeps that part and its loader refuses their
++ * firmware, as before; otherwise Bluetooth and the sensor daemon would
++ * poll for processors that never answer.
++ */
++#define ASUSFLO_FW_BASE     0x88e00000
++#define ASUSFLO_FW_SIZE     (0x8f000000 - ASUSFLO_FW_BASE)
+ 
+ #define ASUSFLO_GPIO_ACOK   23
+ #define ASUSFLO_GPIO_USB_ID 77
+@@ -217,6 +229,9 @@ static void asusflo_init(MachineState *machine)
+     soc = QCOM_APQ8064(object_new(TYPE_QCOM_APQ8064));
+     object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
+     object_unref(OBJECT(soc));
++    if (machine->audiodev) {
++        qdev_prop_set_string(soc->lpass_q6, "audiodev", machine->audiodev);
++    }
+     sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
+ 
+     /* GSBI1 I2C: the battery charger and fuel gauge */
+@@ -261,6 +276,8 @@ static void asusflo_init(MachineState *machine)
+     asusflo_binfo.loader_start = APQ8064_DRAM_BASE + ASUSFLO_SMEM_SIZE;
+     asusflo_binfo.ram_size = machine->ram_size - ASUSFLO_SMEM_SIZE;
+     asusflo_binfo.board_id = ASUSFLO_BOARD_ID;
++    asusflo_binfo.atag_mem_hole_start = ASUSFLO_FW_BASE;
++    asusflo_binfo.atag_mem_hole_size = ASUSFLO_FW_SIZE;
+     asusflo_binfo.write_secondary_boot = asusflo_write_secondary;
+     asusflo_binfo.secondary_cpu_reset_hook = asusflo_reset_secondary;
+     arm_load_kernel(&soc->cpu[0], machine, &asusflo_binfo);
+@@ -276,6 +293,7 @@ static void asusflo_machine_class_init(ObjectClass *oc, const void *data)
+     mc->min_cpus = APQ8064_NCPUS;
+     mc->default_cpus = APQ8064_NCPUS;
+     mc->default_ram_size = 2 * GiB;
++    machine_add_audiodev_property(mc);
+     mc->default_ram_id = "asusflo.ram";
+     mc->ignore_memory_transaction_failures = false;
+ 
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index a7a04ec..792e3ef 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -66,6 +66,12 @@
+ #define APQ8064_SDCC1           0x12400000
+ #define APQ8064_TCSR            0x1a400000
+ #define APQ8064_LCC             0x28000000
++#define APQ8064_SLIMBUS         0x28080000
++#define APQ8064_LPASS_QDSP6SS   0x28800000
++#define APQ8064_SPI_SLIMBUS     33
++#define APQ8064_SPI_LPASS_SMSM  89      /* LPASS_SCSS_GP_MEDIUM_IRQ */
++#define APQ8064_SPI_LPASS_SMD   90      /* LPASS_SCSS_GP_HIGH_IRQ */
++#define APQ8064_IPC_Q6_SMD      15
+ #define APQ8064_IMEM            0x2a03f000
+ 
+ /* Private interrupts of the Krait timers: DGT, GPT0, GPT1 */
+@@ -483,6 +489,9 @@ static void apq8064_init(Object *obj)
+     object_initialize_child(obj, "mmcc", &s->mmcc, TYPE_QCOM_APQ8064_MMCC);
+     object_initialize_child(obj, "lcc", &s->lcc, TYPE_QCOM_APQ8064_LCC);
+     object_initialize_child(obj, "rpm", &s->rpm, TYPE_QCOM_RPM);
++    s->lpass_q6 = qdev_new("qcom-lpass-q6");
++    object_property_add_child(obj, "lpass-q6", OBJECT(s->lpass_q6));
++    object_unref(OBJECT(s->lpass_q6));
+     for (i = 0; i < APQ8064_NUM_UART; i++) {
+         object_initialize_child(obj, "uart[*]", &s->uart[i], TYPE_MSM_UARTDM);
+     }
+@@ -699,6 +708,22 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     /* the random number generator (Android 4.4's init reads it) */
+     sysbus_create_simple("qcom-prng", APQ8064_PRNG, NULL);
+ 
++    /*
++     * Audio: the LPASS DSP, which Linux reaches over SMD with IPC
++     * interrupts, and the SLIMbus to the WCD9310 codec
++     */
++    sbd = SYS_BUS_DEVICE(s->lpass_q6);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, APQ8064_LPASS_QDSP6SS);
++    sysbus_connect_irq(sbd, 0, apq8064_spi(s, APQ8064_SPI_LPASS_SMD));
++    sysbus_connect_irq(sbd, 1, apq8064_spi(s, APQ8064_SPI_LPASS_SMSM));
++    qdev_connect_gpio_out_named(DEVICE(&s->rpm), "ipc", APQ8064_IPC_Q6_SMD,
++        qdev_get_gpio_in_named(s->lpass_q6, "ipc", APQ8064_IPC_Q6_SMD));
++    sysbus_create_simple("qcom-slimbus", APQ8064_SLIMBUS,
++                         apq8064_spi(s, APQ8064_SPI_SLIMBUS));
++
+     /* GSBI1's QUP as an I2C controller (the board's devices go on it) */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->qup1), errp)) {
+         return;
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 6c9b9c7..8a39f50 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -74,6 +74,7 @@ struct QcomApq8064State {
+     QcomClkCtlState mmcc;
+     QcomClkCtlState lcc;
+     QcomRpmState rpm;
++    DeviceState *lpass_q6;      /* the audio DSP; "audiodev" is the board's */
+     MsmUartDmState uart[APQ8064_NUM_UART];
+     QcomTlmmState tlmm;
+     QcomSsbiState ssbi;         /* PM8921 */

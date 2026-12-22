@@ -1,0 +1,1437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:44:15 +0100
+Subject: [PATCH] hw/misc/mali400: Counters, timing model, 4x MSAA, bus errors
+ and hangs
+
+Performance counters: the GP and PP counter registers count what the
+Galaxy S III's counters count for the sources found there (PP 0 active
+cycles, 2/3 bus reads/writes, 30/31 quads/fragments rasterised, 34
+fragments passing depth/stencil, 37 instructions; GP 1 active cycles,
+10/11 vertices, 12 primitives), so its kernel driver and tools that
+read them work as on the phone.
+
+Timing: "speed=device" (default "full") holds each job's completion
+back until the virtual clock has advanced by what the job would take
+the S III's GPU at the clock on the new "core" clock input (the
+Exynos 4412's SCLK_G3D, so DVFS changes it; "device-clock-hz" when
+unconnected).  The work is counted per job: rasterised and shaded
+fragments in quads (1.18 cycles an instruction in straight-line code,
+1.0 in loops, quads waiting for their slowest pixel), spills, a small
+texture cache model, tile writeback, vertices, vertex shader
+instructions, attributes, primitives and binned tiles; the costs are
+the ones the S III's hardware counters gave.  With speed=full nothing
+is held back and the counting is a few additions.
+
+As on the chip, fragments that fail the stencil test are not shaded
+when nothing could tell, and draws whose shader output is unused
+(colour masked off, no discard, alpha test or depth output) are not
+shaded at all.
+
+Validated with the workbench's timing probe under CM11 with the
+counters on, against the S III's counter runs: fill 15/16 cases within
+25 % of the phone's cycles, arithmetic 58/58 (median 1.02, instruction
+counts identical), varyings 16/16, triangles (GP) 14/15.
+
+4x multisampling: draws with RSW multisampling get per-sample coverage
+and depth/stencil at four rotated-grid positions, the shader running
+once a pixel; a tile switches to four samples at the first such draw.
+Writeback stores each sample to its own buffer when given several,
+else averages them.
+
+Bus errors: a read or write the bus refuses stops the job with
+BUS_ERROR (PP) or AXI_BUS_ERROR (GP); a page table the bus will not
+give raises the MMU's READ_BUS_ERROR.  Hangs: a shader or command list
+that never ends raises HANG and leaves the core busy until reset.
+
+PMU: a power domain that is off has its registers read 0 and ignore
+writes, and comes back up as from reset.
+
+atan: the second part passes on what the first computed (unverified:
+no probe of the real chip covers atan).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400.c          | 372 ++++++++++++++++++++++++++++++++++++-
+ hw/misc/mali400_gp.c       |  45 ++++-
+ hw/misc/mali400_internal.h |  83 ++++++++-
+ hw/misc/mali400_pp.c       | 258 ++++++++++++++++++++++++-
+ hw/misc/trace-events       |   1 +
+ include/hw/misc/mali400.h  |  11 ++
+ 6 files changed, 744 insertions(+), 26 deletions(-)
+
+diff --git a/hw/misc/mali400.c b/hw/misc/mali400.c
+index dc37878..98118ea 100644
+--- a/hw/misc/mali400.c
++++ b/hw/misc/mali400.c
+@@ -21,6 +21,8 @@
+ #include "qapi/error.h"
+ #include "hw/core/irq.h"
+ #include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-clock.h"
++#include "qemu/timer.h"
+ #include "migration/blocker.h"
+ #include "system/address-spaces.h"
+ #include "trace.h"
+@@ -120,6 +122,9 @@ void mali_mem_begin(MaliMem *m, AddressSpace *as, bool paging, uint32_t dte)
+     m->paging = paging;
+     m->dte = dte;
+     m->fault = false;
++    m->bus_error = false;
++    m->pt_bus_error = false;
++    m->hang = false;
+     m->fault_write = false;
+     m->fault_addr = 0;
+ }
+@@ -151,13 +156,21 @@ static uint32_t mali_walk(MaliMem *m, uint32_t va)
+     }
+     pde = address_space_ldl_le(m->as, m->dte + (va >> 22) * 4,
+                                MEMTXATTRS_UNSPECIFIED, &res);
+-    if (res != MEMTX_OK || !(pde & 1)) {
++    if (res != MEMTX_OK) {
++        m->pt_bus_error = true;
++        return 0;
++    }
++    if (!(pde & 1)) {
+         return 0;
+     }
+     pte = address_space_ldl_le(m->as, (pde & ~0xfffu) +
+                                ((va >> 12) & 0x3ff) * 4,
+                                MEMTXATTRS_UNSPECIFIED, &res);
+-    if (res != MEMTX_OK || !(pte & 1)) {
++    if (res != MEMTX_OK) {
++        m->pt_bus_error = true;
++        return 0;
++    }
++    if (!(pte & 1)) {
+         return 0;
+     }
+     return pte;
+@@ -250,8 +263,11 @@ static bool mali_access(MaliMem *m, uint32_t va, void *buf, uint32_t len,
+                 memcpy(b, e->host + (va & 0xfff), chunk);
+             }
+         } else {
+-            address_space_rw(m->as, e->pa + (va & 0xfff),
+-                             MEMTXATTRS_UNSPECIFIED, b, chunk, write);
++            if (address_space_rw(m->as, e->pa + (va & 0xfff),
++                                 MEMTXATTRS_UNSPECIFIED, b, chunk,
++                                 write) != MEMTX_OK) {
++                m->bus_error = true;
++            }
+         }
+         va += chunk;
+         b += chunk;
+@@ -317,6 +333,13 @@ static void *mali_core_thread(void *opaque)
+         qemu_mutex_unlock(&c->lock);
+ 
+         mali_mem_begin(&c->mem, &s->dram_as, c->mmu_paging, c->mmu_dte);
++        memset(&c->work, 0, sizeof(c->work));
++        if ((s->device_speed || c->want_cycles) && c->index > 0) {
++            memset(&c->tcache, 0, sizeof(c->tcache));
++            c->mem.tcache = &c->tcache;
++        } else {
++            c->mem.tcache = NULL;
++        }
+         c->result = MALI_JOB_DONE;
+         c->result_irq = 0;
+         if (c->index == 0) {
+@@ -328,6 +351,11 @@ static void *mali_core_thread(void *opaque)
+             c->result = MALI_JOB_MMU_FAULT;
+             c->fault_addr = c->mem.fault_addr;
+             c->fault_write = c->mem.fault_write;
++            c->fault_pt_bus = c->mem.pt_bus_error;
++        } else if (c->mem.bus_error) {
++            c->result = MALI_JOB_BUS_ERROR;
++        } else if (c->mem.hang) {
++            c->result = MALI_JOB_HANG;
+         }
+         mali_mem_end(&c->mem);
+ 
+@@ -421,6 +449,7 @@ static void mali_core_post(Mali400Priv *p, MaliCore *c, MaliMMU *mmu)
+     c->mmu_dte = mmu->dte;
+     c->job_generation = c->generation;
+     c->job_pending = true;
++    c->post_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     qemu_cond_broadcast(&c->cond);
+     qemu_mutex_unlock(&c->lock);
+ }
+@@ -428,6 +457,10 @@ static void mali_core_post(Mali400Priv *p, MaliCore *c, MaliMMU *mmu)
+ /* Called with BQL held: stop whatever the core is doing */
+ static void mali_core_abort(MaliCore *c)
+ {
++    if (c->hold) {
++        timer_del(c->hold);
++    }
++    c->held = false;
+     qemu_mutex_lock(&c->lock);
+     c->generation++;
+     c->job_pending = false;
+@@ -470,10 +503,195 @@ static void mali_oom_bh(void *opaque)
+     }
+ }
+ 
+-static void mali_done_bh(void *opaque)
++/* ------------------------------------------------------------------ */
++/* Timing model                                                        */
++
++/*
++ * With speed=device a job's result is held back until the virtual clock
++ * has advanced by what the job would take a Galaxy S III's Mali-400 MP4
++ * at the current GPU clock.  The costs are the ones measured with the
++ * hardware counters (mobile-gpu-workbench, chip/mali400, section 10):
++ *
++ * PP, per processor: a rasterised fragment 1 cycle; a shaded one 1.18
++ * cycles an instruction in straight-line code and 1.0 in loops, at least
++ * one (a quad's pixels run in step, so a quad waits for its slowest and
++ * divergent branches cost both sides); spilled temporaries 5-7 cycles an
++ * instruction; texture misses as modelled in mali_tcache_touch(); tile
++ * writeback at about 1.4 bytes a cycle.  Fragments the stencil test
++ * rejects early cost 0.2; draws that need no shading (colour masked off)
++ * only the rasteriser's cycle.
++ *
++ * GP: about 11.5 cycles a vertex with a trivial shader (4 + 0.92 a
++ * vertex shader instruction), +5.3 for each further attribute; the
++ * polygon list builder 32 cycles a primitive (56 culled) and 25 a tile
++ * it is binned into beyond the first four.  Vertex shading and binning
++ * overlap.  What this computer cannot do as fast stays late.
++ */
++#define GP_VERTEX_CYCLES        4.0     /* + the shader's instructions */
++#define GP_INSTR_CYCLES         0.92
++#define GP_ATTR_CYCLES          5.3
++#define GP_PRIM_CYCLES          32.0
++#define GP_CULLED_CYCLES        24.0    /* on top of GP_PRIM_CYCLES */
++#define GP_TILE_CYCLES          25.0
++#define GP_JOB_CYCLES           200.0
++#define PP_WB_CYCLES            0.7     /* a byte written back */
++#define PP_TILE_CYCLES          30.0
++#define PP_JOB_CYCLES           500.0
++/*
++ * The texture cache, roughly: a 64 byte line read from memory costs 20
++ * cycles and a 1 KiB block not read lately 35 more (4.2 times that for a
++ * bilinear read, whose texels then come from far apart); when later
++ * pixels read the same line the wait overlaps their work (1.25 cycles
++ * back for each of the next 15 reads).  Fits the S III's texture timings:
++ * 1:1 about 0.3 cycles a read, 4:1 without mipmaps 22 nearest and 25
++ * bilinear, 16:1 55 nearest and 198 bilinear.
++ */
++#define TC_LINE_MISS_CYCLES     20.0
++#define TC_BLOCK_MISS_CYCLES    35.0
++#define TC_BLOCK_BILINEAR       4.2
++#define TC_HIT_REFUND           1.25
++#define TC_HIT_REFUNDS          15
++
++void mali_tcache_touch(MaliTexCache *tc, uint32_t va)
++{
++    uint32_t line = (va >> 6) + 1, blk = (va >> 10) + 1;
++    unsigned i = (va >> 6) % MALI_TC_LINES;
++
++    if (tc->line[i] == line) {
++        if (tc->line_hits[i] < TC_HIT_REFUNDS) {
++            tc->line_hits[i]++;
++            tc->cycles -= TC_HIT_REFUND;
++        }
++        return;
++    }
++    tc->line[i] = line;
++    tc->line_hits[i] = 0;
++    tc->misses++;
++    tc->cycles += TC_LINE_MISS_CYCLES;
++    for (int k = 0; k < MALI_TC_BLOCKS; k++) {
++        if (tc->block[k] == blk) {
++            return;
++        }
++    }
++    tc->block[tc->block_next++ % MALI_TC_BLOCKS] = blk;
++    tc->cycles += TC_BLOCK_MISS_CYCLES * (tc->bilinear ? TC_BLOCK_BILINEAR : 1);
++}
++
++static uint64_t mali_clock_hz(Mali400State *s)
++{
++    uint64_t hz = s->clk ? clock_get_hz(s->clk) : 0;
++
++    return hz ? hz : s->device_clock_hz;
++}
++
++static double mali_job_cycles(MaliCore *c)
++{
++    const MaliWork *w = &c->work;
++
++    if (c->index == 0) {
++        double vs = w->gp_vertices * GP_VERTEX_CYCLES +
++                    w->gp_vs_instr * GP_INSTR_CYCLES +
++                    w->gp_attr_extra * GP_ATTR_CYCLES;
++        double plbu = w->gp_prims * GP_PRIM_CYCLES +
++                      w->gp_prims_culled * GP_CULLED_CYCLES +
++                      w->gp_bin_tiles * GP_TILE_CYCLES;
++
++        return MAX(vs, plbu) + GP_JOB_CYCLES;
++    }
++    return w->pp_cycles + c->tcache.cycles + w->pp_wb_bytes * PP_WB_CYCLES +
++           w->pp_tiles * PP_TILE_CYCLES + PP_JOB_CYCLES;
++}
++
++static void mali_job_finish(MaliCore *c, bool timed);
++
++/*
++ * Performance counters, numbered as on the chip (found with fixed
++ * workloads on a Galaxy S III, mobile-gpu-workbench section 10): the
++ * value a job leaves in the counter register for the source chosen.
++ */
++static uint32_t mali_counter(MaliCore *c, uint32_t src)
++{
++    const MaliWork *w = &c->work;
++
++    if (c->index == 0) {
++        switch (src) {
++        case 1:
++            return mali_job_cycles(c);
++        case 10:
++        case 11:
++            return w->gp_vertices;
++        case 12:
++            return w->gp_prims;
++        default:
++            return 0;
++        }
++    }
++    switch (src) {
++    case 0:
++        return mali_job_cycles(c);
++    case 2:                     /* bus reads, 8 byte words */
++        return c->tcache.misses * 8;
++    case 3:                     /* bus writes, 8 byte words */
++        return w->pp_wb_bytes / 8;
++    case 30:
++        return w->pp_quads;
++    case 31:
++        return w->pp_frags;
++    case 34:
++        return w->pp_zpass;
++    case 37:
++        return w->pp_instr;
++    default:
++        return 0;
++    }
++}
++
++static void mali_update_counters(MaliCore *c)
++{
++    Mali400Priv *p = c->p;
++
++    if (c->index == 0) {
++        for (int k = 0; k < 2; k++) {
++            if (p->gp_regs[(GP_PERF_CNT_0_ENABLE + k * 4) / 4]) {
++                uint32_t src = p->gp_regs[(GP_PERF_CNT_0_SRC + k * 4) / 4];
++
++                p->gp_regs[(GP_PERF_CNT_0_VALUE + k * 4) / 4] +=
++                    mali_counter(c, src);
++            }
++        }
++    } else {
++        uint32_t *m = p->pp_mgmt[c->index - 1];
++
++        for (int k = 0; k < 2; k++) {
++            hwaddr en = (k ? PP_PERF_CNT_1_ENABLE : PP_PERF_CNT_0_ENABLE) -
++                        0x1000;
++
++            if (m[en / 4]) {
++                m[(en + 0xc) / 4] += mali_counter(c, m[(en + 4) / 4]);
++            }
++        }
++    }
++}
++
++static void mali_hold_expired(void *opaque)
+ {
+     MaliCore *c = opaque;
++
++    if (c->held) {
++        c->held = false;
++        mali_job_finish(c, false);
++    }
++}
++
++static void mali_done_bh(void *opaque)
++{
++    mali_job_finish(opaque, true);
++}
++
++static void mali_job_finish(MaliCore *c, bool timed)
++{
+     Mali400Priv *p = c->p;
++    Mali400State *s = p->s;
+     MaliJobResult result;
+     uint32_t irq, fault_addr;
+     bool fault_write, stale;
+@@ -485,10 +703,29 @@ static void mali_done_bh(void *opaque)
+     fault_addr = c->fault_addr;
+     fault_write = c->fault_write;
+     qemu_mutex_unlock(&c->lock);
+-    trace_mali400_job_done(c->name, stale ? -1 : result, irq);
+     if (stale) {
++        trace_mali400_job_done(c->name, -1, irq);
+         return;
+     }
++    if (timed && s->device_speed && result == MALI_JOB_DONE) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        double cycles = mali_job_cycles(c);
++        uint64_t hz = mali_clock_hz(s);
++        int64_t until = MAX(c->post_ns, c->busy_until) +
++                        (int64_t)(cycles * NANOSECONDS_PER_SECOND / hz);
++
++        trace_mali400_job_time(c->name, (uint64_t)cycles, hz / 1000000,
++                               (until - c->post_ns) / 1000,
++                               (now - c->post_ns) / 1000);
++        c->busy_until = until;
++        if (until > now) {
++            c->held = true;
++            timer_mod_ns(c->hold, until);
++            return;
++        }
++    }
++    trace_mali400_job_done(c->name, result, irq);
++    mali_update_counters(c);
+ 
+     if (result == MALI_JOB_MMU_FAULT) {
+         MaliMMU *mmu = &p->mmu[c->index];
+@@ -500,10 +737,30 @@ static void mali_done_bh(void *opaque)
+             mmu->status |= MMU_STATUS_PF_WRITE;
+         }
+         mmu->pf_addr = fault_addr;
+-        mmu->rawstat |= MMU_IRQ_PAGE_FAULT;
++        /* a page table the bus would not give is a read bus error */
++        mmu->rawstat |= c->fault_pt_bus ? MMU_IRQ_READ_BUS_ERROR :
++                                          MMU_IRQ_PAGE_FAULT;
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "mali400: %s page fault at 0x%08x (%s)\n",
+                       c->name, fault_addr, fault_write ? "write" : "read");
++    } else if (result == MALI_JOB_HANG) {
++        /* a job that never ends: the core stays busy until reset */
++        qemu_log_mask(LOG_GUEST_ERROR, "mali400: %s job hangs\n", c->name);
++        if (c->index == 0) {
++            p->gp_rawstat |= GP_IRQ_HANG;
++        } else {
++            p->pp_rawstat[c->index - 1] |= PP_IRQ_HANG;
++        }
++    } else if (result == MALI_JOB_BUS_ERROR) {
++        qemu_log_mask(LOG_GUEST_ERROR, "mali400: %s bus error\n", c->name);
++        if (c->index == 0) {
++            p->gp_status &= ~(GP_STATUS_VS_ACTIVE | GP_STATUS_PLBU_ACTIVE);
++            p->gp_status |= GP_STATUS_BUS_ERROR;
++            p->gp_rawstat |= GP_IRQ_AXI_BUS_ERROR;
++        } else {
++            p->pp_status[c->index - 1] &= ~PP_STATUS_ACTIVE;
++            p->pp_rawstat[c->index - 1] |= PP_IRQ_BUS_ERROR;
++        }
+     } else if (c->index == 0) {
+         p->gp_status &= ~(GP_STATUS_VS_ACTIVE | GP_STATUS_PLBU_ACTIVE);
+         p->gp_rawstat |= irq;
+@@ -647,6 +904,7 @@ static void mali_gp_cmd(Mali400Priv *p, uint32_t v)
+     if (v & (GP_CMD_RESET | GP_CMD_SOFT_RESET)) {
+         mali_core_abort(c);
+         p->gp_status &= ~(GP_STATUS_VS_ACTIVE | GP_STATUS_PLBU_ACTIVE |
++                          GP_STATUS_BUS_ERROR |
+                           GP_STATUS_BUS_STOPPED);
+         if (v & GP_CMD_RESET) {
+             p->gp_rawstat = 0;
+@@ -718,6 +976,12 @@ static void mali_gp_write(Mali400Priv *p, hwaddr off, uint32_t v)
+     case GP_INT_MASK:
+         p->gp_mask = v;
+         break;
++    case GP_PERF_CNT_0_ENABLE:
++    case GP_PERF_CNT_1_ENABLE:
++        /* enabling a counter starts it from 0 */
++        p->gp_regs[off / 4] = v;
++        p->gp_regs[(off - GP_PERF_CNT_0_ENABLE + GP_PERF_CNT_0_VALUE) / 4] = 0;
++        break;
+     case GP_INT_RAWSTAT:
+     case GP_INT_STAT:
+     case GP_STATUS:
+@@ -817,6 +1081,11 @@ static void mali_pp_ctrl(Mali400Priv *p, int i, uint32_t v)
+         memcpy(c->pp_job.wb, p->pp_wb[i], sizeof(c->pp_job.wb));
+         c->cur_list_addr = p->pp_frame[i][0];
+         p->pp_status[i] = PP_STATUS_ACTIVE;
++        c->want_cycles =
++            (p->pp_mgmt[i][(PP_PERF_CNT_0_ENABLE - 0x1000) / 4] &&
++             p->pp_mgmt[i][(PP_PERF_CNT_0_SRC - 0x1000) / 4] == 0) ||
++            (p->pp_mgmt[i][(PP_PERF_CNT_1_ENABLE - 0x1000) / 4] &&
++             p->pp_mgmt[i][(PP_PERF_CNT_1_SRC - 0x1000) / 4] == 0);
+         mali_core_post(p, c, &p->mmu[1 + i]);
+     }
+ }
+@@ -842,6 +1111,12 @@ static void mali_pp_write(Mali400Priv *p, int i, hwaddr off, uint32_t v)
+     case PP_INT_MASK:
+         p->pp_mask[i] = v;
+         break;
++    case PP_PERF_CNT_0_ENABLE:
++    case PP_PERF_CNT_1_ENABLE:
++        /* enabling a counter starts it from 0 */
++        p->pp_mgmt[i][(off - 0x1000) / 4] = v;
++        p->pp_mgmt[i][(off - 0x1000 + 0xc) / 4] = 0;
++        break;
+     case PP_INT_RAWSTAT:
+     case PP_INT_STATUS:
+     case PP_STATUS:
+@@ -882,16 +1157,52 @@ static uint64_t mali_pmu_read(Mali400Priv *p, hwaddr off)
+     }
+ }
+ 
++/*
++ * Power domains of the GPU's own PMU: bit 0 the GP (and its MMU), bit 1
++ * the L2 cache, bit 2 + n PP n (and its MMU).  A domain that is off loses
++ * its state: its registers read 0 and ignore writes, and it comes back
++ * up as from reset.
++ */
++static bool mali_domain_on(Mali400Priv *p, uint32_t bit)
++{
++    return !(p->pmu_status & bit);
++}
++
++static void mali_domain_reset(Mali400Priv *p, uint32_t bits)
++{
++    if (bits & 1) {
++        mali_core_abort(&p->core[0]);
++        memset(p->gp_regs, 0, sizeof(p->gp_regs));
++        p->gp_rawstat = p->gp_mask = p->gp_status = 0;
++        memset(&p->mmu[0], 0, sizeof(p->mmu[0]));
++    }
++    if (bits & 2) {
++        memset(p->l2_regs, 0, sizeof(p->l2_regs));
++    }
++    for (int i = 0; i < p->s->num_pp; i++) {
++        if (bits & (4 << i)) {
++            mali_core_abort(&p->core[1 + i]);
++            p->core[1 + i].cur_list_addr = 0;
++            mali_pp_regs_reset(p, i);
++            memset(p->pp_mgmt[i], 0, sizeof(p->pp_mgmt[i]));
++            p->pp_rawstat[i] = p->pp_mask[i] = p->pp_status[i] = 0;
++            memset(&p->mmu[1 + i], 0, sizeof(p->mmu[1 + i]));
++        }
++    }
++}
++
+ static void mali_pmu_write(Mali400Priv *p, hwaddr off, uint32_t v)
+ {
+     uint32_t all = mali_pmu_domains(p->s);
+ 
+     switch (off) {
+     case PMU_POWER_UP:
++        mali_domain_reset(p, p->pmu_status & v & all);
+         p->pmu_status &= ~v;
+         p->pmu_rawstat |= 1;
+         break;
+     case PMU_POWER_DOWN:
++        mali_domain_reset(p, ~p->pmu_status & v & all);
+         p->pmu_status |= v & all;
+         /* no completion interrupt once everything is off */
+         if ((p->pmu_status & all) != all) {
+@@ -943,13 +1254,31 @@ static void mali_l2_write(Mali400Priv *p, hwaddr off, uint32_t v)
+ /* ------------------------------------------------------------------ */
+ /* Register window                                                     */
+ 
++/* The PMU power domain a register belongs to (0: always on) */
++static uint32_t mali_addr_domain(Mali400State *s, hwaddr addr)
++{
++    if (addr < MALI_L2_BASE || (addr >= MALI_GPMMU_BASE &&
++                                addr < MALI_PPMMU_BASE(0))) {
++        return 1;
++    } else if (addr < MALI_PMU_BASE) {
++        return 2;
++    } else if (addr < MALI_GPMMU_BASE) {
++        return 0;
++    } else if (addr < MALI_PP_BASE(0)) {
++        return 4 << ((addr - MALI_PPMMU_BASE(0)) >> 12);
++    }
++    return 4 << ((addr - MALI_PP_BASE(0)) >> 13);
++}
++
+ static uint64_t mali400_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     Mali400State *s = opaque;
+     Mali400Priv *p = s->priv;
+     uint64_t v = 0;
+ 
+-    if (addr < MALI_L2_BASE) {
++    if (!mali_domain_on(p, mali_addr_domain(s, addr))) {
++        v = 0;
++    } else if (addr < MALI_L2_BASE) {
+         v = mali_gp_read(p, addr);
+     } else if (addr < MALI_PMU_BASE) {
+         v = mali_l2_read(p, addr - MALI_L2_BASE);
+@@ -981,7 +1310,9 @@ static void mali400_write(void *opaque, hwaddr addr, uint64_t v,
+     Mali400Priv *p = s->priv;
+ 
+     trace_mali400_write(addr, v);
+-    if (addr < MALI_L2_BASE) {
++    if (!mali_domain_on(p, mali_addr_domain(s, addr))) {
++        return;
++    } else if (addr < MALI_L2_BASE) {
+         mali_gp_write(p, addr, v);
+     } else if (addr < MALI_PMU_BASE) {
+         mali_l2_write(p, addr - MALI_L2_BASE, v);
+@@ -1067,6 +1398,18 @@ static void mali400_realize(DeviceState *dev, Error **errp)
+     Mali400State *s = MALI400(dev);
+     Mali400Priv *p;
+ 
++    if (!s->speed || !strcmp(s->speed, "full")) {
++        s->device_speed = false;
++    } else if (!strcmp(s->speed, "device")) {
++        s->device_speed = true;
++    } else {
++        error_setg(errp, "mali400: speed must be \"full\" or \"device\"");
++        return;
++    }
++    if (!s->device_clock_hz) {
++        error_setg(errp, "mali400: device-clock-hz must not be 0");
++        return;
++    }
+     if (s->num_pp < 1 || s->num_pp > MALI400_MAX_PP) {
+         error_setg(errp, "mali400: num-pp must be between 1 and %d",
+                    MALI400_MAX_PP);
+@@ -1104,6 +1447,7 @@ static void mali400_realize(DeviceState *dev, Error **errp)
+         qemu_cond_init(&c->cond);
+         c->done_bh = qemu_bh_new(mali_done_bh, c);
+         c->oom_bh = qemu_bh_new(mali_oom_bh, c);
++        c->hold = timer_new_ns(QEMU_CLOCK_VIRTUAL, mali_hold_expired, c);
+         tname = g_strdup_printf("mali-%s", c->name);
+         qemu_thread_create(&c->thread, tname, mali_core_thread, c,
+                            QEMU_THREAD_JOINABLE);
+@@ -1151,6 +1495,7 @@ static void mali400_unrealize(DeviceState *dev)
+         qemu_mutex_destroy(&c->hlock);
+         qemu_bh_delete(c->done_bh);
+         qemu_bh_delete(c->oom_bh);
++        timer_free(c->hold);
+         qemu_cond_destroy(&c->cond);
+         qemu_mutex_destroy(&c->lock);
+     }
+@@ -1171,6 +1516,7 @@ static void mali400_init(Object *obj)
+         sysbus_init_irq(sbd, &s->irq[i]);
+     }
+     qdev_init_gpio_in_named(DEVICE(obj), mali400_power, "power", 1);
++    s->clk = qdev_init_clock_in(DEVICE(obj), "core", NULL, NULL, 0);
+     s->powered = true;
+ }
+ 
+@@ -1186,6 +1532,14 @@ static const Property mali400_properties[] = {
+      * the hardware's half precision, to tell precision effects from bugs.
+      */
+     DEFINE_PROP_BOOL("pp-fp32", Mali400State, pp_fp32, false),
++    /*
++     * Timing: "full" completes jobs as soon as they are rendered,
++     * "device" as late as a Galaxy S III's GPU would at the clock on the
++     * "core" input (device-clock-hz when nothing drives it).
++     */
++    DEFINE_PROP_STRING("speed", Mali400State, speed),
++    DEFINE_PROP_UINT32("device-clock-hz", Mali400State, device_clock_hz,
++                       440000000),
+     DEFINE_PROP_LINK("dram", Mali400State, dram_mr, TYPE_MEMORY_REGION,
+                      MemoryRegion *),
+ };
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index dfbbd42..9b54493 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -191,7 +191,8 @@ static void gp_load_temp(GPVertexState *vs, int idx, float *dst)
+     }
+ }
+ 
+-static void gp_run_shader(const GPInstr *prog, int n, GPVertexState *vs)
++/* Returns the number of instructions run */
++static int gp_run_shader(const GPInstr *prog, int n, GPVertexState *vs)
+ {
+     GPExec x;
+     int pc = 0, steps = 0;
+@@ -371,6 +372,7 @@ static void gp_run_shader(const GPInstr *prog, int n, GPVertexState *vs)
+         memcpy(x.prev_reg0, x.reg0, sizeof(x.reg0));
+         pc = next;
+     }
++    return steps;
+ }
+ 
+ /* Attribute formats (attribute descriptor word 1, bits 2..10) */
+@@ -531,6 +533,7 @@ static void gp_vs_part(MaliCore *c, MaliMem *m, int part, int nparts,
+     uint32_t v1 = (uint64_t)d->num * (part + 1) / nparts;
+     g_autofree float *temp = NULL;
+     GPVertexState vs;
++    uint64_t instr = 0;
+ 
+     vs.temp_vec4s = d->temp_vec4s;
+     vs.temp_stored = NULL;
+@@ -545,7 +548,7 @@ static void gp_vs_part(MaliCore *c, MaliMem *m, int part, int nparts,
+ 
+     for (uint32_t v = v0; v < v1; v++) {
+         if ((v & 63) == 0 && (mali_core_aborted(c) || m->fault)) {
+-            return;
++            break;
+         }
+         memset(vs.regs, 0, sizeof(vs.regs));
+         memset(vs.attr, 0, sizeof(vs.attr));
+@@ -554,7 +557,7 @@ static void gp_vs_part(MaliCore *c, MaliMem *m, int part, int nparts,
+             gp_fetch_attr(m, d->attr_desc[i][0], d->attr_desc[i][1], v,
+                           vs.attr[i]);
+         }
+-        gp_run_shader(d->prog, d->ninstr, &vs);
++        instr += gp_run_shader(d->prog, d->ninstr, &vs);
+         for (int i = 0; i < st->nr_vary && i < 16; i++) {
+             /* Mali's own driver leaves unused varying slots at address 0 */
+             if (d->vary_desc[i][0]) {
+@@ -563,6 +566,11 @@ static void gp_vs_part(MaliCore *c, MaliMem *m, int part, int nparts,
+             }
+         }
+     }
++    /* for the timing model; parts run in parallel */
++    qatomic_add(&c->work.gp_vs_instr, instr);
++    qatomic_add(&c->work.gp_vertices, (uint64_t)(v1 - v0));
++    qatomic_add(&c->work.gp_attr_extra,
++                (uint64_t)(v1 - v0) * MAX(MIN(st->nr_attr, 16) - 1, 0));
+ }
+ 
+ static bool gp_vs_draw(MaliCore *c, VSState *st, uint32_t num)
+@@ -762,6 +770,10 @@ static bool gp_run_vs(MaliCore *c, uint32_t start, uint32_t end,
+                           "mali400: unknown VS command %08x %08x\n", lo, hi);
+         }
+     }
++    if (guard >= 1000000) {
++        c->mem.hang = true;     /* a command list that never ends */
++        return false;
++    }
+     vst->ndraws = st.ndraws;
+     return true;
+ }
+@@ -832,6 +844,11 @@ static bool plb_emit(PLBU *pl, PLBBlock *b, uint32_t lo, uint32_t hi)
+ 
+         b->started = true;
+         b->ptr = mali_ld32(m, pl->array_addr + idx * 4);
++        /*
++         * Not the spacing of the block array: Mali's own driver does not
++         * lay its blocks out evenly (its lists share memory with the PP
++         * stream), so only the cautious minimum is safe.
++         */
+         b->end = b->ptr + PLB_BLOCK_INITIAL - 8;
+         b->rsw = b->vbase = 0;
+         b->clip_gen = 0;
+@@ -892,6 +909,13 @@ static bool plb_add_prim(PLBU *pl, float fx0, float fx1, float fy0, float fy1,
+     bx1 = ((x1 - 1) >> 4) >> pl->shift_w;
+     by0 = (y0 >> 4) >> pl->shift_h;
+     by1 = ((y1 - 1) >> 4) >> pl->shift_h;
++    {
++        /* small primitives bin for free, large ones by the tile */
++        int tiles = (((x1 - 1) >> 4) - (x0 >> 4) + 1) *
++                    (((y1 - 1) >> 4) - (y0 >> 4) + 1);
++
++        pl->c->work.gp_bin_tiles += MAX(tiles - 4, 0);
++    }
+ 
+     for (int by = by0; by <= by1; by++) {
+         for (int bx = bx0; bx <= bx1; bx++) {
+@@ -952,6 +976,7 @@ static bool plb_triangle(PLBU *pl, uint32_t i0, uint32_t i1, uint32_t i2)
+     plb_vertex(pl, i0, a);
+     plb_vertex(pl, i1, b);
+     plb_vertex(pl, i2, c);
++    pl->c->work.gp_prims++;
+     if (!plb_valid(a) || !plb_valid(b) || !plb_valid(c)) {
+         return true;
+     }
+@@ -963,10 +988,9 @@ static bool plb_triangle(PLBU *pl, uint32_t i0, uint32_t i1, uint32_t i2)
+      * 0x20000 culls clockwise, 0x40000 counter-clockwise triangles.  With
+      * y growing downwards a counter-clockwise triangle has negative area.
+      */
+-    if ((pl->cull & 0x40000) && area < 0.0f) {
+-        return true;
+-    }
+-    if ((pl->cull & 0x20000) && area > 0.0f) {
++    if (((pl->cull & 0x40000) && area < 0.0f) ||
++        ((pl->cull & 0x20000) && area > 0.0f)) {
++        pl->c->work.gp_prims_culled++;
+         return true;
+     }
+     cmd[0] = i1;
+@@ -985,6 +1009,7 @@ static bool plb_rect(PLBU *pl, uint32_t i0, uint32_t i1, uint32_t i2)
+     float a[4], b[4], c[4], d[2];
+     uint32_t cmd[4];
+ 
++    pl->c->work.gp_prims++;
+     plb_vertex(pl, i0, a);
+     plb_vertex(pl, i1, b);
+     plb_vertex(pl, i2, c);
+@@ -1008,6 +1033,7 @@ static bool plb_line(PLBU *pl, uint32_t i0, uint32_t i1)
+     float a[4], b[4], w = pl->prim_size > 0 ? pl->prim_size : 1.0f;
+     uint32_t cmd[4], wb;
+ 
++    pl->c->work.gp_prims++;
+     plb_vertex(pl, i0, a);
+     plb_vertex(pl, i1, b);
+     if (!plb_valid(a) || !plb_valid(b)) {
+@@ -1027,6 +1053,7 @@ static bool plb_point(PLBU *pl, uint32_t idx, uint32_t elem)
+     float a[4], size = pl->prim_size;
+     uint32_t cmd[2], sb;
+ 
++    pl->c->work.gp_prims++;
+     plb_vertex(pl, idx, a);
+     if (!plb_valid(a)) {
+         return true;
+@@ -1387,6 +1414,10 @@ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+                           "mali400: unknown PLBU command %08x %08x\n", lo, hi);
+         }
+     }
++    if (guard >= 4000000) {
++        c->mem.hang = true;     /* a command list that never ends */
++        ok = false;
++    }
+     if (ok) {
+         plb_finish(&pl);
+     }
+diff --git a/hw/misc/mali400_internal.h b/hw/misc/mali400_internal.h
+index e8ed3d0..015b59a 100644
+--- a/hw/misc/mali400_internal.h
++++ b/hw/misc/mali400_internal.h
+@@ -48,16 +48,24 @@
+ #define   GP_IRQ_HANG            (1 << 5)
+ #define   GP_IRQ_FORCE_HANG      (1 << 6)
+ #define   GP_IRQ_WRITE_BOUND     (1 << 9)
++#define   GP_IRQ_AXI_BUS_ERROR   (1 << 11)
+ #define   GP_IRQ_AXI_STOPPED     (1 << 12)
+ #define   GP_IRQ_VS_INVALID      (1 << 13)
+ #define   GP_IRQ_PLB_INVALID     (1 << 14)
+ #define   GP_IRQ_RESET_DONE      (1 << 19)
+ #define GP_WRITE_BOUND_LOW  0x34
++#define GP_PERF_CNT_0_ENABLE 0x3c
++#define GP_PERF_CNT_1_ENABLE 0x40
++#define GP_PERF_CNT_0_SRC   0x44
++#define GP_PERF_CNT_1_SRC   0x48
++#define GP_PERF_CNT_0_VALUE 0x4c
++#define GP_PERF_CNT_1_VALUE 0x50
+ #define GP_PERF_CNT_0_LIMIT 0x54
+ #define GP_STATUS           0x68
+ #define   GP_STATUS_VS_ACTIVE    (1 << 1)
+ #define   GP_STATUS_BUS_STOPPED  (1 << 2)
+ #define   GP_STATUS_PLBU_ACTIVE  (1 << 3)
++#define   GP_STATUS_BUS_ERROR    (1 << 6)
+ #define GP_VERSION          0x6c
+ #define GP_VSCL_START_READ  0x80
+ #define GP_PLBCL_START_READ 0x84
+@@ -86,7 +94,13 @@
+ #define   PP_IRQ_BUS_ERROR       (1 << 4)
+ #define   PP_IRQ_INVALID_PLIST   (1 << 9)
+ #define   PP_IRQ_RESET_DONE      (1 << 12)
++#define PP_PERF_CNT_0_ENABLE 0x1080
++#define PP_PERF_CNT_0_SRC   0x1084
+ #define PP_PERF_CNT_0_LIMIT 0x1088
++#define PP_PERF_CNT_0_VALUE 0x108c
++#define PP_PERF_CNT_1_ENABLE 0x10a0
++#define PP_PERF_CNT_1_SRC   0x10a4
++#define PP_PERF_CNT_1_VALUE 0x10ac
+ #define PP_MGMT_REGS        (0x100 / 4)
+ 
+ /* MMU registers */
+@@ -141,14 +155,68 @@ typedef struct MaliTlbEntry {
+     bool dirty;
+ } MaliTlbEntry;
+ 
++/*
++ * Texture cache stand-in for the timing model: which 64 byte lines and
++ * 1 KiB blocks were read recently, and the cycles the misses cost.
++ */
++#define MALI_TC_LINES 256
++#define MALI_TC_BLOCKS 16
++
++typedef struct MaliTexCache {
++    uint32_t line[MALI_TC_LINES];       /* line address + 1, 0 = empty */
++    uint8_t line_hits[MALI_TC_LINES];
++    bool bilinear;                      /* the fetch being made */
++    uint32_t block[MALI_TC_BLOCKS];     /* recent 1 KiB blocks + 1 */
++    unsigned block_next;
++    uint64_t misses;
++    double cycles;
++} MaliTexCache;
++
++void mali_tcache_touch(MaliTexCache *tc, uint32_t va);
++
++/* A new texel fetch (the texels of one filtered sample) begins */
++static inline void mali_tcache_fetch(MaliTexCache *tc, bool bilinear)
++{
++    if (tc) {
++        tc->bilinear = bilinear;
++    }
++}
++
++/*
++ * Work a job did, for the timing model (counted whether or not the
++ * model is on; the counting is a few additions in loops that do much
++ * more).  The PP side is accumulated in cycles directly.
++ */
++typedef struct MaliWork {
++    double pp_cycles;           /* rasterising, shading, spills */
++    uint64_t pp_wb_bytes;       /* tile writeback */
++    uint64_t pp_tiles;
++    uint64_t pp_quads;          /* quads rasterised */
++    uint64_t pp_frags;          /* fragments rasterised */
++    uint64_t pp_zpass;          /* fragments passing depth and stencil */
++    uint64_t pp_instr;          /* instructions completed, per fragment */
++    uint64_t gp_vertices;
++    uint64_t gp_vs_instr;       /* vertex shader instructions run */
++    uint64_t gp_attr_extra;     /* attribute fetches beyond one a vertex */
++    uint64_t gp_prims;          /* primitives set up */
++    uint64_t gp_prims_culled;
++    uint64_t gp_bin_tiles;      /* tiles primitives were binned into */
++} MaliWork;
++
+ typedef struct MaliMem {
+     AddressSpace *as;
++    MaliTexCache *tcache;   /* timing model: texel reads, or NULL */
+     bool paging;
+     uint32_t dte;
+     /* set when a translation failed; the job must stop */
+     bool fault;
+     bool fault_write;
+     uint32_t fault_addr;
++    /* a read or write the bus refused: the job stops with a bus error */
++    bool bus_error;
++    bool pt_bus_error;      /* ... while walking the page table */
++    /* the job ran away (a shader or list that never ends): it hangs */
++    bool hang;
+     MaliTlbEntry tlb[MALI_TLB_SIZE];
+ } MaliMem;
+ 
+@@ -208,6 +276,8 @@ typedef enum MaliJobResult {
+     MALI_JOB_MMU_FAULT,
+     MALI_JOB_ERROR,
+     MALI_JOB_ABORTED,
++    MALI_JOB_BUS_ERROR,
++    MALI_JOB_HANG,
+ } MaliJobResult;
+ 
+ typedef struct MaliGPJob {
+@@ -269,6 +339,7 @@ struct MaliCore {
+     MaliJobResult result;
+     uint32_t result_irq;    /* rawstat bits to raise on completion */
+     bool fault_write;
++    bool fault_pt_bus;      /* the page table itself could not be read */
+     uint32_t fault_addr;
+     uint32_t cur_list_addr;
+ 
+@@ -278,6 +349,15 @@ struct MaliCore {
+ 
+     MaliMem mem;
+ 
++    /* timing model */
++    MaliWork work;              /* of the job being run, by its thread */
++    MaliTexCache tcache;
++    int64_t post_ns;            /* virtual clock when the job was posted */
++    int64_t busy_until;         /* modelled end of the previous job */
++    bool want_cycles;           /* a counter of active cycles is on */
++    QEMUTimer *hold;            /* holds the result back until then */
++    bool held;
++
+     /* helper pool, see mali_core_parallel() */
+     MaliHelper helper[MALI_HELPERS];
+     QemuMutex hlock;
+@@ -344,7 +424,8 @@ bool mali_gp_wait_heap(MaliCore *c, uint32_t *start, uint32_t *end);
+ 
+ static inline bool mali_core_aborted(MaliCore *c)
+ {
+-    return qatomic_read(&c->generation) != c->running_gen || c->mem.fault;
++    return qatomic_read(&c->generation) != c->running_gen || c->mem.fault ||
++           c->mem.bus_error || c->mem.hang;
+ }
+ 
+ #endif
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 680b99d..9e2b849 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -110,6 +110,7 @@ typedef struct PPProgram {
+     uint32_t addr;
+     int n;
+     PPInstr *in;
++    bool may_kill;          /* has a discard */
+ } PPProgram;
+ 
+ static uint64_t pp_bits(const uint32_t *w, int nwords, int start, int len)
+@@ -348,6 +349,9 @@ static PPProgram *pp_load_program(MaliMem *m, uint32_t addr)
+         PPInstr *in = &p->in[i];
+ 
+         in->b_target_idx = p->n;
++        if ((in->fields & (1 << F_BRANCH)) && in->b_end && in->b_kill) {
++            p->may_kill = true;
++        }
+         if ((in->fields & (1 << F_BRANCH)) && !in->b_end) {
+             uint32_t t = in->off + in->b_target;
+ 
+@@ -672,6 +676,9 @@ static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
+         } else {
+             addr += by * t->stride + bx * 8;
+         }
++        if (m->tcache) {
++            mali_tcache_touch(m->tcache, addr);
++        }
+         mali_read(m, addr, b, 8);
+         pp_etc1_texel(b, x & 3, y & 3, out);
+         return;
+@@ -694,6 +701,10 @@ static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
+     {
+         uint8_t *p = mali_ptr(m, addr, bpp, false);
+ 
++        if (m->tcache) {
++            mali_tcache_touch(m->tcache, addr);
++        }
++
+         if (p) {
+             memcpy(b, p, bpp);
+         } else {
+@@ -867,6 +878,7 @@ static void pp_sample_level(MaliMem *m, const PPTexDesc *t, int level,
+     int w = MAX(t->width >> level, 1u), h = MAX(t->height >> level, 1u);
+     float u, v;
+ 
++    mali_tcache_fetch(m->tcache, !nearest);
+     if (t->unnorm) {
+         u = s / (1 << level);
+         v = tt / (1 << level);
+@@ -1042,6 +1054,10 @@ typedef struct PPQuad {
+     float fragcoord[4][4];
+     float pointcoord[4][2];
+     bool front;
++    int issues, spills;     /* instructions the quad ran, for timing */
++    int lane_instr[4];      /* ... and each of its pixels */
++    int lane_repeat[4];     /* ... of those, again (in loops) */
++    int lane_maxpc[4];
+     int tile_pix[4];        /* pixel index inside the tile buffer */
+     uint32_t vtx[3];
+     int nvtx;               /* 1 for points: flat */
+@@ -1065,9 +1081,19 @@ typedef struct PPState {
+ 
+     int tile_x, tile_y;
+     bool tile_active;
+-    float color[256][4];
+-    uint32_t depth[256];
+-    uint8_t stencil[256];
++    /*
++     * The tile buffer.  color/depth/stencil point at the sample being
++     * worked on; a tile holds one sample until a multisampled draw
++     * touches it, then four (see pp_msaa_expand()).
++     */
++    float (*color)[4];
++    uint32_t *depth;
++    uint8_t *stencil;
++    float color_s[4][256][4];
++    uint32_t depth_s[4][256];
++    uint8_t stencil_s[4][256];
++    float resolved[256][4];
++    bool msaa_tile;
+ 
+     bool fp16_tb;
+     bool flip_fragcoord, flip_derivatives, flip_sprites, flip_dither;
+@@ -1683,8 +1709,15 @@ static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
+                 }
+                 pp_write_vec(q, l, in->c_dest, in->c_mask, v, 0);
+             } else if (!in->c_dest_vec && in->c_src_vec) {
+-                /* atan_pt2: not modelled */
+-                pp_write_scl(q, l, in->c_dest, 0.0f, in->c_mod);
++                /*
++                 * atan, second part: the first part (op 8 or 9) leaves the
++                 * angle in its result, so this passes .x of its vector
++                 * source on (no probe of the real chip covers atan yet)
++                 */
++                float v[4];
++
++                pp_vector(q, in, l, &in->c_vsrc, v);
++                pp_write_scl(q, l, in->c_dest, v[0], in->c_mod);
+             } else {
+                 float a = pp_scalar(q, in, l, &in->c_a), res;
+ 
+@@ -1780,6 +1813,12 @@ static void pp_run_shader(PPState *st, PPQuad *q)
+     PPProgram *p = st->rsw.prog;
+     int guard = 0;
+ 
++    q->issues = q->spills = 0;
++    memset(q->lane_instr, 0, sizeof(q->lane_instr));
++    memset(q->lane_repeat, 0, sizeof(q->lane_repeat));
++    for (int l = 0; l < 4; l++) {
++        q->lane_maxpc[l] = -1;
++    }
+     for (int l = 0; l < 4; l++) {
+         q->pc[l] = 0;
+         q->active[l] = p && p->n > 0;
+@@ -1813,6 +1852,21 @@ static void pp_run_shader(PPState *st, PPQuad *q)
+             lanes[l] = q->active[l] && q->pc[l] == pc;
+         }
+         pp_exec_instr(st, q, in, lanes);
++        q->issues++;
++        for (int l = 0; l < 4; l++) {
++            if (lanes[l]) {
++                q->lane_instr[l]++;
++                if (pc <= q->lane_maxpc[l]) {
++                    q->lane_repeat[l]++;
++                } else {
++                    q->lane_maxpc[l] = pc;
++                }
++            }
++        }
++        if (((in->fields & (1 << F_UNIFORM)) && in->u_source == 3) ||
++            ((in->fields & (1 << F_TEMP_WRITE)) && !in->t_fb_read)) {
++            q->spills++;
++        }
+ 
+         for (int l = 0; l < 4; l++) {
+             int next = pc + 1;
+@@ -1847,7 +1901,9 @@ static void pp_run_shader(PPState *st, PPQuad *q)
+         }
+     }
+     if (guard >= 100000) {
++        /* on the chip such a shader never ends: the job hangs */
+         trace_mali400_pp_shader_runaway(p->addr, p->n);
++        st->m->hang = true;
+     }
+ }
+ 
+@@ -2092,6 +2148,7 @@ static void pp_output_fragment(PPState *st, PPQuad *q, int l, int px, int py,
+         return;
+     }
+     zpass = pp_compare(zfunc, z, st->depth[i]);
++    st->c->work.pp_zpass += zpass;
+     if (!zpass) {
+         st->stencil[i] = (s & ~wmask) |
+                          (pp_stencil_op((sten >> 6) & 7, s, sref) & wmask);
+@@ -2234,13 +2291,58 @@ typedef bool (*PPCoverFn)(void *opaque, float x, float y);
+ typedef void (*PPSetupFn)(void *opaque, PPQuad *q, int l, float x, float y,
+                           float *z);
+ 
++static void pp_select_sample(PPState *st, int smp)
++{
++    st->color = st->color_s[smp];
++    st->depth = st->depth_s[smp];
++    st->stencil = st->stencil_s[smp];
++}
++
++/* The first multisampled draw in a tile: every sample starts as the pixel */
++static void pp_msaa_expand(PPState *st)
++{
++    for (int smp = 1; smp < 4; smp++) {
++        memcpy(st->color_s[smp], st->color_s[0], sizeof(st->color_s[0]));
++        memcpy(st->depth_s[smp], st->depth_s[0], sizeof(st->depth_s[0]));
++        memcpy(st->stencil_s[smp], st->stencil_s[0],
++               sizeof(st->stencil_s[0]));
++    }
++    st->msaa_tile = true;
++}
++
++/* 4x sample positions in 1/16 pixel: a rotated grid */
++static const uint8_t pp_sample_pos[4][2] = {
++    { 6, 2 }, { 14, 6 }, { 2, 10 }, { 10, 14 },
++};
++
++/*
++ * Early stencil rejection: a fragment failing the stencil test gets the
++ * stencil-fail operation and is not shaded.  True when it was rejected.
++ */
++static bool pp_early_stencil(PPState *st, PPQuad *q, int i)
++{
++    PPRsw *r = &st->rsw;
++    uint32_t sten = r->w[q->front ? 5 : 6];
++    int sref = (sten >> 16) & 0xff, smask = (sten >> 24) & 0xff;
++    int wmask = (r->w[7] >> (q->front ? 0 : 8)) & 0xff;
++    uint8_t sv = st->stencil[i];
++
++    if (pp_compare(sten & 7, sref & smask, sv & smask)) {
++        return false;
++    }
++    st->stencil[i] = (sv & ~wmask) |
++                     (pp_stencil_op((sten >> 3) & 7, sv, sref) & wmask);
++    return true;
++}
++
+ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+                           PPCoverFn cover, PPSetupFn setup, void *opaque,
+                           PPQuad *q, float zslope)
+ {
+     PPRsw *r = &st->rsw;
+     int tx0 = st->tile_x * 16, ty0 = st->tile_y * 16;
+-    bool early_z;
++    bool early_z, msaa, no_shading, early_stencil;
++    int sample_mask;
+     float zoff;
+ 
+     x0 = MAX(MAX(x0, tx0), st->clip[0]);
+@@ -2260,14 +2362,32 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+     }
+ 
+     /* testing depth before shading gives the same result in these cases */
++    /* RSW word 8: multisampling (bits 3-6) and the sample mask (12-15) */
++    msaa = rsw_bits(r, 8, 3, 4) != 0;
++    sample_mask = rsw_bits(r, 8, 12, 4);
++    if (!sample_mask) {
++        sample_mask = 0xf;
++    }
++    if (msaa && !st->msaa_tile) {
++        pp_msaa_expand(st);
++    }
++    /* the stencil test comes before shading when nothing can tell */
++    early_stencil = (r->w[5] & 7) != 7 && !(r->w[3] & (7 << 10)) &&
++                    rsw_bits(r, 8, 0, 3) == 7 &&
++                    !(r->prog && r->prog->may_kill);
++    no_shading = !rsw_bits(r, 2, 28, 4) && !(r->w[3] & (7 << 10)) &&
++                 rsw_bits(r, 8, 0, 3) == 7 &&
++                 !(r->prog && r->prog->may_kill);
+     early_z = (r->w[13] & (1 << 9)) && !(r->w[3] & (1 << 11)) &&
+               rsw_bits(r, 8, 0, 3) == 7 &&
+               (r->w[5] & 0xff8) == 0 && (r->w[6] & 0xff8) == 0;
+ 
+     for (int qy = y0 & ~1; qy < y1; qy += 2) {
+         for (int qx = x0 & ~1; qx < x1; qx += 2) {
+-            uint32_t z24[4];
++            uint32_t z24[4], zs24[4][4];
++            int smask[4] = { 0, 0, 0, 0 };
+             bool any = false;
++            int rast = 0;
+ 
+             pp_quad_coords(st, q, qx, qy);
+             for (int l = 0; l < 4; l++) {
+@@ -2291,6 +2411,53 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+                 }
+                 z = MIN(MAX(z, 0.0f), 1.0f);
+                 z24[l] = (uint32_t)(z * 16777215.0f + 0.5f);
++                if (msaa) {
++                    /*
++                     * Coverage and depth at the four sample positions;
++                     * the shader still runs once, at the centre.
++                     */
++                    bool in = px >= x0 && px < x1 && py >= y0 && py < y1;
++                    int i = (py - ty0) * 16 + (px - tx0);
++
++                    for (int sm = 0; sm < 4 && in; sm++) {
++                        float sx = px + pp_sample_pos[sm][0] / 16.0f;
++                        float sy = py + pp_sample_pos[sm][1] / 16.0f, zs;
++
++                        if (!(sample_mask & (1 << sm)) ||
++                            !cover(opaque, sx, sy)) {
++                            continue;
++                        }
++                        setup(opaque, q, l, sx, sy, &zs);
++                        zs += zoff;
++                        if ((!(r->w[3] & (1 << 4)) &&
++                             zs < rsw_bits(r, 4, 0, 16) / 65535.0f) ||
++                            (!(r->w[3] & (1 << 5)) &&
++                             zs > rsw_bits(r, 4, 16, 16) / 65535.0f)) {
++                            continue;
++                        }
++                        zs = MIN(MAX(zs, 0.0f), 1.0f);
++                        zs24[l][sm] = (uint32_t)(zs * 16777215.0f + 0.5f);
++                        rast++;
++                        if (early_z && !pp_compare(rsw_bits(r, 3, 1, 3),
++                                                   zs24[l][sm],
++                                                   st->depth_s[sm][i])) {
++                            continue;
++                        }
++                        smask[l] |= 1 << sm;
++                    }
++                    setup(opaque, q, l, fx, fy, &z);    /* back to centre */
++                    q->fragcoord[l][2] = z + zoff;
++                    q->covered[l] = smask[l] != 0;
++                    any |= q->covered[l];
++                    continue;
++                }
++                rast += q->covered[l];
++                if (q->covered[l] && early_stencil && !st->msaa_tile &&
++                    pp_early_stencil(st, q, (py - ty0) * 16 + (px - tx0))) {
++                    q->covered[l] = false;
++                    rast--;
++                    st->c->work.pp_cycles += 0.2;   /* as measured */
++                }
+                 if (q->covered[l] && early_z) {
+                     int i = (py - ty0) * 16 + (px - tx0);
+ 
+@@ -2301,17 +2468,66 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+                 }
+                 any |= q->covered[l];
+             }
++            st->c->work.pp_frags += rast;
++            st->c->work.pp_quads += rast != 0;
+             if (!any) {
++                /* rasterised, then rejected by early depth: a cycle each */
++                st->c->work.pp_cycles += rast;
+                 continue;
+             }
+-            pp_run_shader(st, q);
++            if (no_shading) {
++                /*
++                 * Nothing the shader computes is used (colour masked
++                 * off, no discard, alpha test or depth output): the
++                 * chip runs none of it, the rasteriser's cycle remains.
++                 */
++                memset(q->killed, 0, sizeof(q->killed));
++                st->c->work.pp_cycles += rast;
++            } else {
++                double most = 0;
++
++                pp_run_shader(st, q);
++                for (int l = 0; l < 4; l++) {
++                    int fresh = q->lane_instr[l] - q->lane_repeat[l];
++
++                    /*
++                     * A pixel takes 1.18 cycles an instruction in
++                     * straight-line code and 1.0 in loops (measured), at
++                     * least one; the pixels of a quad run in step, so a
++                     * quad waits for its slowest.
++                     */
++                    most = MAX(most, 1.18 * fresh - 0.18 + q->lane_repeat[l]);
++                    if (q->covered[l]) {
++                        st->c->work.pp_instr += q->lane_instr[l];
++                    }
++                }
++                /* spilled temporaries stall for 4-7 cycles */
++                st->c->work.pp_cycles += 4 * MAX(1.0, most) +
++                                         4 * 5.5 * q->spills;
++            }
+             for (int l = 0; l < 4; l++) {
+                 st->n_frag += q->covered[l];
+                 st->n_killed += q->covered[l] && q->killed[l];
+-                if (q->covered[l] && !q->killed[l]) {
++                if (!q->covered[l] || q->killed[l]) {
++                    continue;
++                }
++                if (!st->msaa_tile) {
+                     pp_output_fragment(st, q, l, qx + (l & 1) - tx0,
+                                        qy + (l >> 1) - ty0, z24[l], false);
++                    continue;
+                 }
++                /* each covered sample is tested and blended on its own */
++                for (int sm = 0; sm < 4; sm++) {
++                    if (msaa ? !(smask[l] & (1 << sm)) :
++                               !(sample_mask & (1 << sm))) {
++                        continue;
++                    }
++                    pp_select_sample(st, sm);
++                    pp_output_fragment(st, q, l, qx + (l & 1) - tx0,
++                                       qy + (l >> 1) - ty0,
++                                       msaa ? zs24[l][sm] : z24[l], false);
++                }
++                pp_select_sample(st, 0);
+             }
+         }
+     }
+@@ -2629,11 +2845,14 @@ static void pp_tile_begin(PPState *st, int tx, int ty)
+             clear[c] = ((f[6] >> (8 * c)) & 0xff) / 255.0f;
+         }
+     }
++    st->msaa_tile = false;
++    pp_select_sample(st, 0);
+     for (int i = 0; i < 256; i++) {
+         memcpy(st->color[i], clear, 16);
+         st->depth[i] = cz;
+         st->stencil[i] = cs;
+     }
++    st->c->work.pp_tiles++;
+     st->tile_x = tx;
+     st->tile_y = ty;
+     st->tile_active = true;
+@@ -2750,6 +2969,22 @@ static void pp_tile_writeback(PPState *st)
+                 continue;
+             }
+             base = wb[1] + sample * wb[8];
++            if (st->msaa_tile && (mrt & (mrt - 1))) {
++                /* a buffer for each sample */
++                pp_select_sample(st, sample);
++            } else if (st->msaa_tile) {
++                /* one buffer: the samples are averaged on the way out */
++                pp_select_sample(st, 0);
++                for (int i = 0; i < 256; i++) {
++                    for (int ch = 0; ch < 4; ch++) {
++                        st->resolved[i][ch] = (st->color_s[0][i][ch] +
++                                               st->color_s[1][i][ch] +
++                                               st->color_s[2][i][ch] +
++                                               st->color_s[3][i][ch]) / 4;
++                    }
++                }
++                st->color = st->resolved;
++            }
+             if (st->wb_tiled[u]) {
+                 uint32_t trow = pitch * 256 * bpp;
+                 uint32_t addr = base + st->tile_y * trow +
+@@ -2762,6 +2997,7 @@ static void pp_tile_writeback(PPState *st)
+                                       buf + pp_uinterleave(x, y) * bpp);
+                     }
+                 }
++                st->c->work.pp_wb_bytes += 256 * bpp;
+                 if (!mali_write(st->m, addr, buf, 256 * bpp)) {
+                     qemu_log_mask(LOG_GUEST_ERROR, "mali400: pp%d tiled "
+                                   "writeback of tile %d,%d to 0x%08x faulted "
+@@ -2789,12 +3025,14 @@ static void pp_tile_writeback(PPState *st)
+                     for (int x = 0; x < n; x++) {
+                         pp_pack_pixel(st, wb, y * 16 + x, buf + x * bpp);
+                     }
++                    st->c->work.pp_wb_bytes += n * bpp;
+                     mali_write(st->m, base + py * stride + px0 * bpp, buf,
+                                n * bpp);
+                 }
+             }
+         }
+     }
++    pp_select_sample(st, 0);
+ }
+ 
+ static void pp_tile_end(PPState *st)
+@@ -2887,6 +3125,7 @@ static bool pp_run_list(PPState *st, PPQuad *q, uint32_t addr,
+             return false;
+         }
+     }
++    st->m->hang = true;         /* a list that never ends */
+     return false;
+ }
+ 
+@@ -2900,6 +3139,7 @@ void mali_pp_run(MaliCore *c)
+     bool ok = true;
+ 
+     st->c = c;
++    pp_select_sample(st, 0);
+     st->m = &c->mem;
+     st->job = job;
+     st->progs = g_hash_table_new_full(NULL, NULL, NULL, pp_free_program);
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 27f18a7..0c4e28b 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -484,6 +484,7 @@ mali400_pp_stats(int pp, uint64_t tris, uint64_t frags, uint64_t killed) "pp%d %
+ mali400_pp_tile(int pp, int tx, int ty) "pp%d tile %d,%d"
+ mali400_pp_jump(uint32_t from, uint32_t to) "polygon list jump at 0x%08x to 0x%08x"
+ mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
++mali400_job_time(const char *core, uint64_t cycles, uint64_t mhz, int64_t model_us, int64_t taken_us) "%s %" PRIu64 " cycles at %" PRIu64 " MHz: %" PRId64 " us modelled, %" PRId64 " us taken"
+ 
+ # an30259a.c
+ an30259a_write(uint8_t reg, uint8_t val) "register 0x%02x <- 0x%02x"
+diff --git a/include/hw/misc/mali400.h b/include/hw/misc/mali400.h
+index b5e86ae..6a163f4 100644
+--- a/include/hw/misc/mali400.h
++++ b/include/hw/misc/mali400.h
+@@ -19,6 +19,12 @@
+  *  - "dram" link property: the memory region the GPU masters into
+  *    (defaults to system memory)
+  *  - "num-pp" (1..4), "gp-version", "pp-version", "l2-size" properties
++ *  - clock input "core": the GPU clock (the Exynos 4412's SCLK_G3D); the
++ *    timing model runs the cores at its rate, or at "device-clock-hz"
++ *    when nothing drives it
++ *  - "speed" property: "full" (default) finishes jobs as soon as they are
++ *    rendered; "device" holds each job back until the virtual clock has
++ *    advanced by what it would take the real chip (see mali400.c)
+  *  - GPIO input "power" (default high): when low the cores are clock
+  *    gated, register writes still land but no job makes progress.
+  */
+@@ -27,6 +33,7 @@
+ #define HW_MISC_MALI400_H
+ 
+ #include "hw/core/sysbus.h"
++#include "hw/core/clock.h"
+ #include "qom/object.h"
+ 
+ #define TYPE_MALI400 "mali400"
+@@ -70,6 +77,10 @@ struct Mali400State {
+     uint32_t l2_size_reg;
+     bool pp_fp32;           /* debug: PP registers at single precision */
+     bool powered;
++    char *speed;            /* "full" or "device" */
++    bool device_speed;
++    uint32_t device_clock_hz;
++    Clock *clk;
+ 
+     /* Opaque model state, see mali400_internal.h */
+     void *priv;

@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:31:53 +0100
+Subject: [PATCH] hw/dma: Add a register model of the Qualcomm BAM v1.3
+
+BAMs (bus access managers) are Qualcomm's DMA engines between
+peripherals or memory and descriptor FIFOs.  Add the register file of a
+v1.3 BAM (pipe registers at 0x80 n, global registers from 0xf80): the
+revision, number of pipes and execution environments, a software reset
+that completes at once, everything else keeping what is written.  It
+moves no data: it is for BAMs that only need to be found and set up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/dma/Kconfig            |   3 +
+ hw/dma/meson.build        |   1 +
+ hw/dma/qcom_bam.c         | 126 ++++++++++++++++++++++++++++++++++++++
+ include/hw/dma/qcom_bam.h |  32 ++++++++++
+ 4 files changed, 162 insertions(+)
+ create mode 100644 hw/dma/qcom_bam.c
+ create mode 100644 include/hw/dma/qcom_bam.h
+
+diff --git a/hw/dma/Kconfig b/hw/dma/Kconfig
+index 98fbb1b..b09edf5 100644
+--- a/hw/dma/Kconfig
++++ b/hw/dma/Kconfig
+@@ -30,3 +30,6 @@ config SIFIVE_PDMA
+ config XLNX_CSU_DMA
+     bool
+     select REGISTER
++
++config QCOM_BAM
++    bool
+diff --git a/hw/dma/meson.build b/hw/dma/meson.build
+index 1cecebd..1cd15ec 100644
+--- a/hw/dma/meson.build
++++ b/hw/dma/meson.build
+@@ -13,3 +13,4 @@ system_ss.add(when: 'CONFIG_OMAP3', if_true: files('omap3_sdma.c'))
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_dma.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PDMA', if_true: files('sifive_pdma.c'))
+ system_ss.add(when: 'CONFIG_XLNX_CSU_DMA', if_true: files('xlnx_csu_dma.c'))
++system_ss.add(when: 'CONFIG_QCOM_BAM', if_true: files('qcom_bam.c'))
+diff --git a/hw/dma/qcom_bam.c b/hw/dma/qcom_bam.c
+new file mode 100644
+index 0000000..a7ce89e
+--- /dev/null
++++ b/hw/dma/qcom_bam.c
+@@ -0,0 +1,126 @@
++/*
++ * Qualcomm BAM (bus access manager) DMA engine, v1.3
++ *
++ * BAMs move data between peripherals (or memory) and descriptor FIFOs in
++ * memory, one pipe per direction.  This model has the register file of a
++ * v1.3 BAM as Linux sees it: the revision and the number of pipes and
++ * execution environments, a software reset that completes at once, and
++ * the global and per-pipe registers keeping what is written.  No data is
++ * moved and no interrupts are raised: a BAM that peripherals of the board
++ * do not use only needs to be found and initialised.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/dma/qcom_bam.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++
++/* v1.3 layout: pipe controls at 0x80 n, global registers from 0xf80 */
++#define BAM_CTRL            0xf80
++#define BAM_CTRL_SW_RST     BIT(0)
++#define BAM_REVISION        0xf84
++#define BAM_NUM_PIPES       0xfbc
++
++static uint64_t qcom_bam_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomBamState *s = opaque;
++
++    switch (offset) {
++    case BAM_REVISION:
++        return s->revision | (s->num_ees << 8);
++    case BAM_NUM_PIPES:
++        return s->num_pipes;
++    default:
++        return s->regs[offset / 4];
++    }
++}
++
++static void qcom_bam_write(void *opaque, hwaddr offset, uint64_t value,
++                           unsigned size)
++{
++    QcomBamState *s = opaque;
++
++    if (offset == BAM_CTRL) {
++        value &= ~BAM_CTRL_SW_RST;      /* resets complete at once */
++    }
++    s->regs[offset / 4] = value;
++}
++
++static const MemoryRegionOps qcom_bam_ops = {
++    .read = qcom_bam_read,
++    .write = qcom_bam_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_bam_reset(DeviceState *dev)
++{
++    QcomBamState *s = QCOM_BAM(dev);
++
++    memset(s->regs, 0, s->size);
++}
++
++static void qcom_bam_realize(DeviceState *dev, Error **errp)
++{
++    QcomBamState *s = QCOM_BAM(dev);
++
++    if (!s->num_pipes || s->size < 0x1000 + 0x40 * s->num_pipes) {
++        error_setg(errp, "size too small for %u pipes", s->num_pipes);
++        return;
++    }
++    s->num_regs = s->size / 4;
++    s->regs = g_new0(uint32_t, s->num_regs);
++    memory_region_init_io(&s->iomem, OBJECT(s), &qcom_bam_ops, s,
++                          TYPE_QCOM_BAM, s->size);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++}
++
++static const VMStateDescription vmstate_qcom_bam = {
++    .name = TYPE_QCOM_BAM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_VARRAY_UINT32(regs, QcomBamState, num_regs, 0,
++                              vmstate_info_uint32, uint32_t),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property qcom_bam_properties[] = {
++    DEFINE_PROP_UINT32("num-pipes", QcomBamState, num_pipes, 4),
++    DEFINE_PROP_UINT32("num-ees", QcomBamState, num_ees, 4),
++    DEFINE_PROP_UINT32("revision", QcomBamState, revision, 0x13),
++    DEFINE_PROP_UINT32("size", QcomBamState, size, 0x2000),
++};
++
++static void qcom_bam_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = qcom_bam_realize;
++    device_class_set_legacy_reset(dc, qcom_bam_reset);
++    dc->vmsd = &vmstate_qcom_bam;
++    device_class_set_props(dc, qcom_bam_properties);
++}
++
++static const TypeInfo qcom_bam_info = {
++    .name = TYPE_QCOM_BAM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomBamState),
++    .class_init = qcom_bam_class_init,
++};
++
++static void qcom_bam_register_types(void)
++{
++    type_register_static(&qcom_bam_info);
++}
++
++type_init(qcom_bam_register_types)
+diff --git a/include/hw/dma/qcom_bam.h b/include/hw/dma/qcom_bam.h
+new file mode 100644
+index 0000000..089698b
+--- /dev/null
++++ b/include/hw/dma/qcom_bam.h
+@@ -0,0 +1,32 @@
++/*
++ * Qualcomm BAM (bus access manager) DMA engine, v1.3
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_DMA_QCOM_BAM_H
++#define HW_DMA_QCOM_BAM_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_BAM "qcom-bam"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomBamState, QCOM_BAM)
++
++struct QcomBamState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    uint32_t num_pipes;
++    uint32_t num_ees;
++    uint32_t revision;
++    uint32_t size;
++    uint32_t num_regs;
++    uint32_t *regs;
++};
++
++#endif /* HW_DMA_QCOM_BAM_H */

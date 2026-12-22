@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:59:23 +0100
+Subject: [PATCH] hw/arm/exynos4_boards: Add the i9300 fuel gauge
+
+The Galaxy S III's MAX17047 sits on the GPIO bit-banged bus i2c-10
+(gpf1-5 data, gpf1-4 clock) with its alert on gpx2-3.  With it and the
+MAX77693 charger, Linux (and Android's healthd) see a fully charged
+battery and the mains charger offline.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig          | 1 +
+ hw/arm/exynos4_boards.c | 8 ++++++++
+ 2 files changed, 9 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index b1c2a66..1f2e127 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -62,6 +62,7 @@ config EXYNOS4
+     select BITBANG_I2C
+     select MAX77686
+     select MAX77693
++    select MAX17047
+     select PL310 # cache controller
+     select UNIMP
+     select PTIMER
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index c002858..4cc8924 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -223,6 +223,8 @@ typedef struct I9300GpioI2C {
+ 
+ /* i2c-9: MAX77693 (charger, MUIC, haptic) */
+ static const I9300GpioI2C i9300_i2c_if_pmic = { 1, "gpm2", 0, 1 };
++/* i2c-10: MAX17047 fuel gauge */
++static const I9300GpioI2C i9300_i2c_fuel = { 0, "gpf1", 5, 4 };
+ 
+ typedef struct I9300MachineState {
+     MachineState parent_obj;
+@@ -302,6 +304,12 @@ static void i9300_init(MachineState *machine)
+     i2c_slave_create_simple(bus, "max77693-muic", 0x25);
+     i2c_slave_create_simple(bus, "max77693-haptic", 0x48);
+ 
++    /* Fuel gauge; its alert is gpx2-3 */
++    bus = i9300_gpio_i2c(soc, &i9300_i2c_fuel);
++    dev = DEVICE(i2c_slave_create_simple(bus, "max17047", 0x36));
++    qdev_connect_gpio_out_named(dev, "alert", 0,
++                                exynos4412_gpio_in(soc, 1, "gpx2", 3));
++
+     /* microSD slot; card detect on gpx3-4, active low */
+     di = drive_get(IF_SD, 0, 0);
+     if (di) {

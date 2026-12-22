@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:50:09 +0100
+Subject: [PATCH] hw/sd/sdcard: Give the eMMC sleep state a mode
+
+sd_mode() asserts for any state it does not list, and the eMMC sleep
+state (CMD5 with the sleep bit) is not listed: the first command a host
+sends to a sleeping eMMC aborts QEMU.  Qualcomm's msm_sdcc driver in
+Linux 3.4 puts the eMMC to sleep when it idles.  Like the standby state
+it is entered from, sleep belongs to the data transfer mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/sd/sd.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index 2c667d3..e734146 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -360,6 +360,7 @@ static enum SDCardModes sd_mode(SDState *sd)
+     case sd_receivingdata_state:
+     case sd_programming_state:
+     case sd_disconnect_state:
++    case sd_sleep_state:
+         return sd_data_transfer_mode;
+     default:
+         g_assert_not_reached();

@@ -1,0 +1,325 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:52:51 +0100
+Subject: [PATCH] hw/misc: Add Qualcomm Krait subsystem clock and power control
+
+Each Krait core has an application processor clock controller (ACC)
+with its power switches and an auxiliary clock mux, and a SAW2 power
+manager for its voltage rail; a core reaches its own pair through a
+banked window, and all are at per-core addresses too.
+
+Linux starts a secondary core by stepping CPU_PWR_CTL through clamp and
+reset release to CORE_PWRD_UP; that raises a GPIO output for the core,
+for the SoC to start it where the secure firmware would.  All other
+registers keep what is written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig                 |   3 +
+ hw/misc/meson.build             |   1 +
+ hw/misc/qcom_kpss_acc.c         | 217 ++++++++++++++++++++++++++++++++
+ include/hw/misc/qcom_kpss_acc.h |  47 +++++++
+ 4 files changed, 268 insertions(+)
+ create mode 100644 hw/misc/qcom_kpss_acc.c
+ create mode 100644 include/hw/misc/qcom_kpss_acc.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 63644fd..124445f 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -289,3 +289,6 @@ config MAX17047
+ 
+ config MALI400
+     bool
++
++config QCOM_KPSS
++    bool
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 28dcfd9..8185f31 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -63,6 +63,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3-sysctrl.
+ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-sid.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-ccu.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-dramc.c'))
++system_ss.add(when: 'CONFIG_QCOM_KPSS', if_true: files('qcom_kpss_acc.c'))
+ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+diff --git a/hw/misc/qcom_kpss_acc.c b/hw/misc/qcom_kpss_acc.c
+new file mode 100644
+index 0000000..a87055a
+--- /dev/null
++++ b/hw/misc/qcom_kpss_acc.c
+@@ -0,0 +1,217 @@
++/*
++ * Qualcomm Krait processor subsystem (KPSS) clock and power control
++ *
++ * Every Krait core has an application processor clock controller (ACC),
++ * holding its power switches and an auxiliary clock mux, and a subsystem
++ * power manager (SAW2) driving its voltage rail.  Each core reaches its
++ * own pair through a banked window; all are also at per-core addresses.
++ *
++ * Linux brings a secondary core up by switching on its rail in the SAW,
++ * then stepping CPU_PWR_CTL in the ACC through clamp and reset release to
++ * CORE_PWRD_UP.  The last step raises this device's output for the core;
++ * the SoC then starts the core where the secure monitor would send it.
++ * All other registers keep what is written.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/qcom_kpss_acc.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/cpu.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++
++#define APCS_CPU_PWR_CTL    0x04
++#define PWR_CTL_CLAMP       BIT(0)
++#define PWR_CTL_COREPOR_RST BIT(5)
++#define PWR_CTL_CORE_PWRD_UP BIT(7)
++
++/* What the boot loader leaves for the boot core: running */
++#define PWR_CTL_RUNNING     PWR_CTL_CORE_PWRD_UP
++
++static bool kpss_core_running(uint32_t pwr_ctl)
++{
++    return (pwr_ctl & PWR_CTL_CORE_PWRD_UP) &&
++           !(pwr_ctl & (PWR_CTL_CLAMP | PWR_CTL_COREPOR_RST));
++}
++
++static uint64_t kpss_ctl_read(QcomKpssAccState *s, int cpu, bool saw,
++                              hwaddr offset)
++{
++    if (offset >= QCOM_KPSS_ACC_NREGS * 4) {
++        return 0;
++    }
++    return saw ? s->saw[cpu][offset / 4] : s->acc[cpu][offset / 4];
++}
++
++static void kpss_ctl_write(QcomKpssAccState *s, int cpu, bool saw,
++                           hwaddr offset, uint32_t val)
++{
++    if (offset >= QCOM_KPSS_ACC_NREGS * 4) {
++        return;
++    }
++    if (saw) {
++        s->saw[cpu][offset / 4] = val;
++        return;
++    }
++    if (offset == APCS_CPU_PWR_CTL) {
++        bool was = kpss_core_running(s->acc[cpu][offset / 4]);
++        bool now = kpss_core_running(val);
++
++        s->acc[cpu][offset / 4] = val;
++        if (was != now) {
++            qemu_set_irq(s->power_on[cpu], now);
++        }
++        return;
++    }
++    s->acc[cpu][offset / 4] = val;
++}
++
++static int kpss_acc_current_cpu(QcomKpssAccState *s)
++{
++    if (current_cpu && current_cpu->cpu_index < s->num_cpu) {
++        return current_cpu->cpu_index;
++    }
++    return 0;
++}
++
++static uint64_t kpss_private_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomKpssCpuCtl *c = opaque;
++
++    return kpss_ctl_read(c->parent, kpss_acc_current_cpu(c->parent), c->saw,
++                         offset);
++}
++
++static void kpss_private_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned size)
++{
++    QcomKpssCpuCtl *c = opaque;
++
++    kpss_ctl_write(c->parent, kpss_acc_current_cpu(c->parent), c->saw, offset,
++                   value);
++}
++
++static uint64_t kpss_cpu_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomKpssCpuCtl *c = opaque;
++
++    return kpss_ctl_read(c->parent, c->cpu, c->saw, offset);
++}
++
++static void kpss_cpu_write(void *opaque, hwaddr offset, uint64_t value,
++                           unsigned size)
++{
++    QcomKpssCpuCtl *c = opaque;
++
++    kpss_ctl_write(c->parent, c->cpu, c->saw, offset, value);
++}
++
++static const MemoryRegionOps kpss_private_ops = {
++    .read = kpss_private_read,
++    .write = kpss_private_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static const MemoryRegionOps kpss_cpu_ops = {
++    .read = kpss_cpu_read,
++    .write = kpss_cpu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void kpss_acc_reset(DeviceState *dev)
++{
++    QcomKpssAccState *s = QCOM_KPSS_ACC(dev);
++
++    memset(s->acc, 0, sizeof(s->acc));
++    memset(s->saw, 0, sizeof(s->saw));
++    s->acc[0][APCS_CPU_PWR_CTL / 4] = PWR_CTL_RUNNING;
++}
++
++static void kpss_acc_realize(DeviceState *dev, Error **errp)
++{
++    QcomKpssAccState *s = QCOM_KPSS_ACC(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    int i;
++
++    if (!s->num_cpu || s->num_cpu > QCOM_KPSS_ACC_MAX_CPUS) {
++        error_setg(errp, "num-cpu must be between 1 and %d",
++                   QCOM_KPSS_ACC_MAX_CPUS);
++        return;
++    }
++
++    /* the banked windows use ctl[0][*] only for its saw flag */
++    s->ctl[0][0] = (QcomKpssCpuCtl) { s, 0, false };
++    s->ctl[0][1] = (QcomKpssCpuCtl) { s, 0, true };
++    memory_region_init_io(&s->private_acc, OBJECT(s), &kpss_private_ops,
++                          &s->ctl[0][0], "kpss-acc", 0x1000);
++    memory_region_init_io(&s->private_saw, OBJECT(s), &kpss_private_ops,
++                          &s->ctl[0][1], "kpss-saw", 0x1000);
++    sysbus_init_mmio(sbd, &s->private_acc);
++    sysbus_init_mmio(sbd, &s->private_saw);
++
++    for (i = 0; i < s->num_cpu; i++) {
++        g_autofree char *acc = g_strdup_printf("kpss-acc.cpu%d", i);
++        g_autofree char *saw = g_strdup_printf("kpss-saw.cpu%d", i);
++
++        s->ctl[i][0] = (QcomKpssCpuCtl) { s, i, false };
++        s->ctl[i][1] = (QcomKpssCpuCtl) { s, i, true };
++        memory_region_init_io(&s->acc_mem[i], OBJECT(s), &kpss_cpu_ops,
++                              &s->ctl[i][0], acc, 0x1000);
++        memory_region_init_io(&s->saw_mem[i], OBJECT(s), &kpss_cpu_ops,
++                              &s->ctl[i][1], saw, 0x1000);
++        sysbus_init_mmio(sbd, &s->acc_mem[i]);
++        sysbus_init_mmio(sbd, &s->saw_mem[i]);
++    }
++    qdev_init_gpio_out(dev, s->power_on, s->num_cpu);
++}
++
++static const VMStateDescription vmstate_kpss_acc = {
++    .name = TYPE_QCOM_KPSS_ACC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_2DARRAY(acc, QcomKpssAccState, QCOM_KPSS_ACC_MAX_CPUS,
++                               QCOM_KPSS_ACC_NREGS),
++        VMSTATE_UINT32_2DARRAY(saw, QcomKpssAccState, QCOM_KPSS_ACC_MAX_CPUS,
++                               QCOM_KPSS_ACC_NREGS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property kpss_acc_properties[] = {
++    DEFINE_PROP_UINT32("num-cpu", QcomKpssAccState, num_cpu, 1),
++};
++
++static void kpss_acc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = kpss_acc_realize;
++    device_class_set_legacy_reset(dc, kpss_acc_reset);
++    dc->vmsd = &vmstate_kpss_acc;
++    device_class_set_props(dc, kpss_acc_properties);
++}
++
++static const TypeInfo kpss_acc_info = {
++    .name = TYPE_QCOM_KPSS_ACC,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomKpssAccState),
++    .class_init = kpss_acc_class_init,
++};
++
++static void kpss_acc_register_types(void)
++{
++    type_register_static(&kpss_acc_info);
++}
++
++type_init(kpss_acc_register_types)
+diff --git a/include/hw/misc/qcom_kpss_acc.h b/include/hw/misc/qcom_kpss_acc.h
+new file mode 100644
+index 0000000..b0c34c8
+--- /dev/null
++++ b/include/hw/misc/qcom_kpss_acc.h
+@@ -0,0 +1,47 @@
++/*
++ * Qualcomm Krait processor subsystem (KPSS) clock and power control
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_QCOM_KPSS_ACC_H
++#define HW_MISC_QCOM_KPSS_ACC_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_KPSS_ACC "qcom-kpss-acc"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomKpssAccState, QCOM_KPSS_ACC)
++
++#define QCOM_KPSS_ACC_MAX_CPUS  4
++#define QCOM_KPSS_ACC_NREGS     (0x100 / 4)
++
++typedef struct QcomKpssCpuCtl {
++    struct QcomKpssAccState *parent;
++    int cpu;
++    bool saw;
++} QcomKpssCpuCtl;
++
++/*
++ * MMIO regions: 0 = banked ACC, 1 = banked SAW (the accessing core's),
++ * then for each core n: 2 + 2n = its ACC, 3 + 2n = its SAW.
++ * GPIO outputs: one per core, raised when Linux powers the core up.
++ */
++struct QcomKpssAccState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion private_acc;
++    MemoryRegion private_saw;
++    MemoryRegion acc_mem[QCOM_KPSS_ACC_MAX_CPUS];
++    MemoryRegion saw_mem[QCOM_KPSS_ACC_MAX_CPUS];
++    QcomKpssCpuCtl ctl[QCOM_KPSS_ACC_MAX_CPUS][2];
++    qemu_irq power_on[QCOM_KPSS_ACC_MAX_CPUS];
++
++    uint32_t num_cpu;
++    uint32_t acc[QCOM_KPSS_ACC_MAX_CPUS][QCOM_KPSS_ACC_NREGS];
++    uint32_t saw[QCOM_KPSS_ACC_MAX_CPUS][QCOM_KPSS_ACC_NREGS];
++};
++
++#endif /* HW_MISC_QCOM_KPSS_ACC_H */

@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:45 +0100
+Subject: [PATCH] hw/usb/hcd-ehci: Integrated transaction translator
+ (TDI/ChipIdea)
+
+TDI-derived host controllers, ChipIdea among them, serve full and low
+speed devices on their root ports through an integrated transaction
+translator instead of companion controllers.  Linux tells them apart
+(ehci_is_TDI) and reads the speed of the device from PORTSC's PSPD
+field.  With integrated_tt set in the sysbus class, ports take devices
+of all speeds, are enabled after reset whatever the speed, report it in
+PSPD and keep the TDI bits PTS, STS, PTW, PFSC and PHCD.  Transfers to
+full and low speed devices then come as ordinary queue heads, which
+EHCI runs as it does for high speed ones.
+
+Add qcom-ehci-usb, the host part of Qualcomm's ChipIdea controllers:
+capabilities at 0x100, operational registers at 0x140, one port.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/usb/hcd-ehci-sysbus.c   | 19 +++++++++++++++++++
+ hw/usb/hcd-ehci.c          | 25 +++++++++++++++++++++----
+ hw/usb/hcd-ehci.h          |  3 +++
+ include/hw/usb/ehci-regs.h |  5 +++++
+ 4 files changed, 48 insertions(+), 4 deletions(-)
+
+diff --git a/hw/usb/hcd-ehci-sysbus.c b/hw/usb/hcd-ehci-sysbus.c
+index 7f7c7f8..ae21688 100644
+--- a/hw/usb/hcd-ehci-sysbus.c
++++ b/hw/usb/hcd-ehci-sysbus.c
+@@ -66,6 +66,7 @@ static void ehci_sysbus_init(Object *obj)
+     s->opregbase = sec->opregbase;
+     s->portscbase = sec->portscbase;
+     s->portnr = sec->portnr;
++    s->integrated_tt = sec->integrated_tt;
+     s->as = &address_space_memory;
+ 
+     usb_ehci_init(s, DEVICE(obj));
+@@ -147,6 +148,19 @@ static void ehci_tegra2_class_init(ObjectClass *oc, const void *data)
+     set_bit(DEVICE_CATEGORY_USB, dc->categories);
+ }
+ 
++/* Qualcomm's ChipIdea (TDI) host controllers, one port with a TT */
++static void ehci_qcom_class_init(ObjectClass *oc, const void *data)
++{
++    SysBusEHCIClass *sec = SYS_BUS_EHCI_CLASS(oc);
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    sec->capsbase = 0x100;
++    sec->opregbase = 0x140;
++    sec->portnr = 1;
++    sec->integrated_tt = true;
++    set_bit(DEVICE_CATEGORY_USB, dc->categories);
++}
++
+ static void ehci_ppc4xx_init(Object *o)
+ {
+     EHCISysBusState *s = SYS_BUS_EHCI(o);
+@@ -243,6 +257,11 @@ static const TypeInfo ehci_sysbus_types[] = {
+         .class_init    = ehci_sysbus_class_init,
+         .class_size    = sizeof(SysBusEHCIClass),
+     },
++    {
++        .name          = TYPE_QCOM_EHCI,
++        .parent        = TYPE_SYS_BUS_EHCI,
++        .class_init    = ehci_qcom_class_init,
++    },
+     {
+         .name          = TYPE_PLATFORM_EHCI,
+         .parent        = TYPE_SYS_BUS_EHCI,
+diff --git a/hw/usb/hcd-ehci.c b/hw/usb/hcd-ehci.c
+index 28a60e4..0c081f2 100644
+--- a/hw/usb/hcd-ehci.c
++++ b/hw/usb/hcd-ehci.c
+@@ -937,6 +937,20 @@ static uint64_t ehci_port_read(void *ptr, hwaddr addr,
+     uint32_t val;
+ 
+     val = s->portsc[addr >> 2];
++    if (s->integrated_tt) {
++        /*
++         * TDI (ChipIdea) controllers report the speed of the device on
++         * the port in PSPD, as their integrated TT serves full and low
++         * speed devices without a companion.
++         */
++        USBDevice *dev = s->ports[addr >> 2].dev;
++
++        val &= ~PORTSC_TDI_PSPD;
++        if (dev && dev->attached) {
++            val |= dev->speed == USB_SPEED_HIGH ? PORTSC_TDI_PSPD_HIGH :
++                   dev->speed == USB_SPEED_LOW ? PORTSC_TDI_PSPD_LOW : 0;
++        }
++    }
+     trace_usb_ehci_portsc_read(addr + s->portscbase, addr >> 2, val);
+     return val;
+ }
+@@ -988,7 +1002,7 @@ static void ehci_port_write(void *ptr, hwaddr addr,
+     /* POWNER is masked out by RO_MASK as it is RO when we've no companion */
+     handle_port_owner_write(s, port, val);
+     /* And finally apply RO_MASK */
+-    val &= PORTSC_RO_MASK;
++    val &= PORTSC_RO_MASK | (s->integrated_tt ? PORTSC_TDI_RW_MASK : 0);
+ 
+     if ((val & PORTSC_PRESET) && !(*portsc & PORTSC_PRESET)) {
+         trace_usb_ehci_port_reset(port, 1);
+@@ -1005,7 +1019,8 @@ static void ehci_port_write(void *ptr, hwaddr addr,
+          *  Table 2.16 Set the enable bit(and enable bit change) to indicate
+          *  to SW that this port has a high speed device attached
+          */
+-        if (dev && dev->attached && (dev->speedmask & USB_SPEED_MASK_HIGH)) {
++        if (dev && dev->attached &&
++            ((dev->speedmask & USB_SPEED_MASK_HIGH) || s->integrated_tt)) {
+             val |= PORTSC_PED;
+         }
+     }
+@@ -1018,7 +1033,7 @@ static void ehci_port_write(void *ptr, hwaddr addr,
+         val &= ~PORTSC_SUSPEND;
+     }
+ 
+-    *portsc &= ~PORTSC_RO_MASK;
++    *portsc &= ~(PORTSC_RO_MASK | (s->integrated_tt ? PORTSC_TDI_RW_MASK : 0));
+     *portsc |= val;
+     trace_usb_ehci_portsc_change(addr + s->portscbase, addr >> 2, *portsc, old);
+ }
+@@ -2534,7 +2549,9 @@ void usb_ehci_realize(EHCIState *s, DeviceState *dev, Error **errp)
+                 &ehci_bus_ops_companion : &ehci_bus_ops_standalone, dev);
+     for (i = 0; i < s->portnr; i++) {
+         usb_register_port(&s->bus, &s->ports[i], s, i, &ehci_port_ops,
+-                          USB_SPEED_MASK_HIGH);
++                          USB_SPEED_MASK_HIGH |
++                          (s->integrated_tt ? USB_SPEED_MASK_FULL |
++                                              USB_SPEED_MASK_LOW : 0));
+         s->ports[i].dev = 0;
+     }
+ 
+diff --git a/hw/usb/hcd-ehci.h b/hw/usb/hcd-ehci.h
+index d038ee1..269911d 100644
+--- a/hw/usb/hcd-ehci.h
++++ b/hw/usb/hcd-ehci.h
+@@ -249,6 +249,7 @@ struct EHCIState {
+     MemoryRegion mem_ports;
+     int companion_count;
+     bool companion_enable;
++    bool integrated_tt;     /* TDI/ChipIdea: full and low speed on the root */
+     uint16_t capsbase;
+     uint16_t opregbase;
+     uint16_t portscbase;
+@@ -338,6 +339,7 @@ struct EHCIPCIState {
+ #define TYPE_TEGRA2_EHCI "tegra2-ehci-usb"
+ #define TYPE_PPC4xx_EHCI "ppc4xx-ehci-usb"
+ #define TYPE_FUSBH200_EHCI "fusbh200-ehci-usb"
++#define TYPE_QCOM_EHCI "qcom-ehci-usb"
+ 
+ OBJECT_DECLARE_TYPE(EHCISysBusState, SysBusEHCIClass, SYS_BUS_EHCI)
+ 
+@@ -358,6 +360,7 @@ struct SysBusEHCIClass {
+     uint16_t opregbase;
+     uint16_t portscbase;
+     uint16_t portnr;
++    bool integrated_tt;
+ };
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(FUSBH200EHCIState, FUSBH200_EHCI)
+diff --git a/include/hw/usb/ehci-regs.h b/include/hw/usb/ehci-regs.h
+index 3e91b8e..c3f51e4 100644
+--- a/include/hw/usb/ehci-regs.h
++++ b/include/hw/usb/ehci-regs.h
+@@ -58,6 +58,11 @@
+  */
+ #define PORTSC_RO_MASK       0x007001c0
+ #define PORTSC_RWC_MASK      0x0000002a
++/* TDI (ChipIdea) extensions: PTS, STS, PTW, PFSC, PHCD; speed in PSPD */
++#define PORTSC_TDI_RW_MASK   0xf1800000
++#define PORTSC_TDI_PSPD      (3u << 26)
++#define PORTSC_TDI_PSPD_LOW  (1u << 26)
++#define PORTSC_TDI_PSPD_HIGH (2u << 26)
+ #define PORTSC_WKOC_E        (1 << 22)    // Wake on Over Current Enable
+ #define PORTSC_WKDS_E        (1 << 21)    // Wake on Disconnect Enable
+ #define PORTSC_WKCN_E        (1 << 20)    // Wake on Connect Enable

@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:49:25 +0100
+Subject: [PATCH] hw/misc/mali400: Tiled and linear writeback, and where the
+ R/B swap applies
+
+A GLES2 probe set run on a real Galaxy S III and on the emulated one,
+with the same libMali, showed two writeback rules wrong:
+
+- The layout 2 rule (pitch above 256 means linear) failed for small
+  linear targets: Mali's driver renders a 128-pixel-wide pbuffer with
+  layout 2 and pitch 64, i.e. bytes / 8.  Its tiled targets use layout 2
+  with the pitch in 16-pixel tiles (4, 36, 45, 120 seen), like Lima, and
+  nothing else in the job differs.  Take layout 2 as linear when the
+  pitch, read as bytes / 8, spans the widest row of tiles the PP stream
+  draws.  The clip to register 17 is gone too: the driver leaves it at 1
+  for pbuffers.  Linear rows whose memory is not mapped are skipped.
+
+- Colours read back from linear targets came out with red and blue
+  swapped, while tiled FBO targets matched.  The red/blue swap only acts
+  on tiled data: the writeback swap flag for tiled targets, the texture
+  descriptor's swap bit for tiled textures; linear data is always
+  B, G, R, A.  With that, the frame buffer SurfaceFlinger renders reaches
+  the display controller in its native order, and the board no longer
+  needs a reversed RGB order to show correct colours.
+
+Both rules are inferred from what the driver reads back on the real
+chip, not documented.  Lima's tiled render targets and textures behave
+as before; a Lima R8G8B8A8 linear target would now be stored B-first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 72 ++++++++++++++++++++++++++++----------------
+ 1 file changed, 46 insertions(+), 26 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 81d79b7..8de4c62 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -806,7 +806,8 @@ static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
+     default:
+         break;
+     }
+-    if (t->swap_rb) {
++    /* the swap acts on tiled textures only: linear ones are B, G, R, A */
++    if (t->swap_rb && t->tiled) {
+         float tmp = r;
+ 
+         r = bl;
+@@ -1047,6 +1048,7 @@ typedef struct PPQuad {
+ 
+ typedef struct PPState {
+     uint64_t n_tri, n_frag, n_killed;   /* statistics for tracing */
++    bool wb_tiled[3];       /* layout 2 target holds 16x16 tiles */
+     MaliCore *c;
+     MaliMem *m;
+     MaliPPJob *job;
+@@ -2574,7 +2576,9 @@ static uint32_t unn(float v, int bits)
+ static void pp_pack_pixel(PPState *st, const uint32_t *wb, int i, uint8_t *out)
+ {
+     uint32_t fmt = wb[2];
+-    bool swap = wb[6] & 4;
++    int u = (wb - st->job->wb[0]) / PP_WB_REGS;
++    /* likewise the swap flag only acts when the target holds tiles */
++    bool swap = (wb[6] & 4) && st->wb_tiled[u];
+     float c[4];
+ 
+     memcpy(c, st->color[i], 16);
+@@ -2639,21 +2643,10 @@ static void pp_pack_pixel(PPState *st, const uint32_t *wb, int i, uint8_t *out)
+ static void pp_tile_writeback(PPState *st)
+ {
+     uint32_t *f = st->job->frame;
+-    /*
+-     * Linear writes stop at the frame height (register 17 holds it, in half
+-     * pixels when fragment coordinates are scaled) and at the pitch.  The
+-     * width and height registers 10 and 11 are no guide: Mali's own driver
+-     * leaves them at 0 or at a previous job's values.
+-     */
+-    int fb_h = (f[17] & 0xffff) + 1;
+-
+-    if (f[21] & (1 << 2)) {
+-        fb_h = (fb_h + 1) / 2;
+-    }
+ 
+     for (int u = 0; u < 3; u++) {
+         const uint32_t *wb = st->job->wb[u];
+-        uint32_t type = wb[0], fmt = wb[2], layout = wb[4], pitch = wb[5];
++        uint32_t type = wb[0], fmt = wb[2], pitch = wb[5];
+         int bpp = pp_pixel_bpp(fmt);
+         uint32_t mrt = wb[7] ? wb[7] : 1;
+ 
+@@ -2667,17 +2660,10 @@ static void pp_tile_writeback(PPState *st)
+                 continue;
+             }
+             base = wb[1] + sample * wb[8];
+-            /*
+-             * Layout 2 is 16x16 u-interleaved tiles with the pitch in tiles,
+-             * as Lima uses it.  Mali's own driver also sets layout 2 for
+-             * linear targets such as window surfaces, with the pitch in
+-             * 8-byte units as for layout 0 (inferred from what reads the
+-             * results back).  A tiled pitch is at most 256 tiles, the
+-             * 4096-pixel limit, so a larger one can only be linear.
+-             */
+-            if (layout == 2 && pitch <= 256) {
+-                uint32_t addr = base + (st->tile_y * pitch + st->tile_x) *
+-                                256 * bpp;
++            if (st->wb_tiled[u]) {
++                uint32_t trow = pitch * 256 * bpp;
++                uint32_t addr = base + st->tile_y * trow +
++                                st->tile_x * 256 * bpp;
+                 uint8_t buf[256 * 8];
+ 
+                 for (int y = 0; y < 16; y++) {
+@@ -2704,7 +2690,10 @@ static void pp_tile_writeback(PPState *st)
+                     int n = MIN(16, (int)(stride / bpp) - px0);
+                     uint8_t buf[16 * 8];
+ 
+-                    if (py >= fb_h || n <= 0) {
++                    if (n <= 0 ||
++                        !mali_va_mapped(st->m, base + py * stride +
++                                        (px0 + n) * bpp - 1, true)) {
++                        /* past the end of the buffer: nothing to write */
+                         continue;
+                     }
+                     for (int x = 0; x < n; x++) {
+@@ -2846,6 +2835,37 @@ void mali_pp_run(MaliCore *c)
+         st->origin_y = (job->frame[21] & (1 << 2)) ? oy / 2 : oy;
+     }
+ 
++    /*
++     * Writeback layout 2 is 16x16 u-interleaved tiles with the pitch in
++     * tiles, as Lima uses it and as Mali's own driver uses it for its tiled
++     * textures.  Mali's driver also sets layout 2 for linear targets
++     * (window surfaces, pbuffers) with the pitch in 8-byte units, as for
++     * layout 0, and no other register differs.  Take layout 2 as linear
++     * when that pitch, read as bytes, holds the widest row of tiles the
++     * stream draws; a tiled pitch counts 16-pixel tiles and is far smaller.
++     * This is inferred from what the driver reads back on a real S III,
++     * not documented.
++     */
++    {
++        int max_tx = 0;
++
++        for (uint32_t a = addr, n = 0; n < 65536; n++, a += 8) {
++            uint32_t hi = mali_ld32(st->m, a + 4);
++
++            if ((hi >> 24) == 0xb8) {
++                max_tx = MAX(max_tx, hi & 0xff);
++            } else if ((hi >> 24) == 0xbc || st->m->fault) {
++                break;
++            }
++        }
++        for (int u = 0; u < 3; u++) {
++            const uint32_t *wb = job->wb[u];
++            uint32_t bpp = pp_pixel_bpp(wb[2]);
++
++            st->wb_tiled[u] = wb[4] == 2 &&
++                              wb[5] * 8 < (uint32_t)(max_tx + 1) * 16 * bpp;
++        }
++    }
+     while (ok && guard++ < 1000000) {
+         uint32_t lo = mali_ld32(st->m, addr);
+         uint32_t hi = mali_ld32(st->m, addr + 4);

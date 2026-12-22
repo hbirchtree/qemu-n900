@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:39:38 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: PS_HOLD restarts or turns off the system
+
+Linux 3.4 restarts by setting the PM8921's PON_CTRL_1 to reset on
+PS_HOLD and lowering PS_HOLD in the TLMM (0x820); it powers off the same
+way with reset not selected.  Until now nothing happened and a panic
+ended in "Reboot failed -- System halted".
+
+The TLMM drives a "ps-hold" output, which the PM8921 takes and turns
+into a system reset or shutdown request.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c       |  2 ++
+ hw/gpio/qcom_tlmm.c         |  8 +++++++-
+ hw/misc/qcom_pm8xxx.c       | 22 ++++++++++++++++++++++
+ include/hw/gpio/qcom_tlmm.h |  4 ++++
+ 4 files changed, 35 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 6f36b51..a7a04ec 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -665,6 +665,8 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+         qdev_get_gpio_in(DEVICE(&s->tlmm), APQ8064_GPIO_PM8921_IRQ)));
+     qdev_connect_gpio_out(DEVICE(&s->pm8821), 0, qemu_irq_invert(
+         qdev_get_gpio_in(DEVICE(&s->tlmm), APQ8064_GPIO_PM8821_IRQ)));
++    qdev_connect_gpio_out_named(DEVICE(&s->tlmm), "ps-hold", 0,
++        qdev_get_gpio_in_named(DEVICE(&s->pm8921), "ps-hold", 0));
+     object_property_set_link(OBJECT(&s->ssbi), "pmic", OBJECT(&s->pm8921),
+                              &error_abort);
+     object_property_set_link(OBJECT(&s->ssbi2), "pmic", OBJECT(&s->pm8821),
+diff --git a/hw/gpio/qcom_tlmm.c b/hw/gpio/qcom_tlmm.c
+index 8c59f29..c7d8683 100644
+--- a/hw/gpio/qcom_tlmm.c
++++ b/hw/gpio/qcom_tlmm.c
+@@ -6,7 +6,8 @@
+  * (function, pull, drive strength, output enable), input/output level,
+  * interrupt configuration and interrupt status; its interrupt routing
+  * is at 0x400 + 4 n.  Interrupts of all GPIOs are summarised on one
+- * line to the GIC.
++ * line to the GIC.  The PS_HOLD register drives the pin of that name,
++ * which tells the PMIC that the SoC wants to stay on.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+  *
+@@ -133,6 +134,9 @@ static void tlmm_write(void *opaque, hwaddr offset, uint64_t value,
+     if (offset < GPIO_BASE ||
+         offset >= GPIO_BASE + s->num_gpios * GPIO_STRIDE) {
+         s->regs[offset / 4] = value;
++        if (offset == QCOM_TLMM_PS_HOLD) {
++            qemu_set_irq(s->ps_hold, value & 1);
++        }
+         return;
+     }
+ 
+@@ -186,6 +190,7 @@ static void tlmm_reset(DeviceState *dev)
+     /* external input levels are left alone: they belong to other devices */
+     memset(s->regs, 0, sizeof(s->regs));
+     memset(s->out_level, 0, sizeof(s->out_level));
++    s->regs[QCOM_TLMM_PS_HOLD / 4] = 1;    /* the boot loader raised it */
+     qemu_set_irq(s->summary_irq, 0);
+ }
+ 
+@@ -204,6 +209,7 @@ static void tlmm_realize(DeviceState *dev, Error **errp)
+     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->summary_irq);
+     qdev_init_gpio_in(dev, tlmm_gpio_in, s->num_gpios);
+     qdev_init_gpio_out(dev, s->out, s->num_gpios);
++    qdev_init_gpio_out_named(dev, &s->ps_hold, "ps-hold", 1);
+ }
+ 
+ static const VMStateDescription vmstate_tlmm = {
+diff --git a/hw/misc/qcom_pm8xxx.c b/hw/misc/qcom_pm8xxx.c
+index 4e4e4cc..7d374ae 100644
+--- a/hw/misc/qcom_pm8xxx.c
++++ b/hw/misc/qcom_pm8xxx.c
+@@ -15,6 +15,8 @@
+  *    as real-time status of their interrupts (0xc0 + n);
+  *  - the PM8921 power key (press and release interrupts 50 and 51);
+  *  - the PM8921 RTC, counting seconds on the host clock;
++ *  - PS_HOLD from the SoC: when it goes low the PM8921 restarts the
++ *    system or turns it off, as PON_CTRL_1 says;
+  *  - the PM8921 XOADC: conversions finish at once with plausible readings
+  *    (a charged battery, room temperature, no charger).
+  * Regulators are controlled through the RPM and are not modelled here.
+@@ -34,6 +36,7 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qemu/timer.h"
++#include "system/runstate.h"
+ #include "system/system.h"
+ 
+ #define REG_HWREV           0x002
+@@ -453,6 +456,24 @@ static void pm8xxx_pwrkey_in(void *opaque, int n, int level)
+     pm8xxx_set_rt(s, PM8921_IRQ_PWRKEY_RELEASE, !level);
+ }
+ 
++/* PON_CTRL_1: what the PMIC does when PS_HOLD drops */
++#define REG_PON_CTRL_1          0x01c
++#define PON_CTRL_1_WD_EN_RESET  0x08
++
++static void pm8xxx_ps_hold_in(void *opaque, int n, int level)
++{
++    QcomPm8xxxState *s = opaque;
++
++    if (level) {
++        return;
++    }
++    if (s->regs[REG_PON_CTRL_1] & PON_CTRL_1_WD_EN_RESET) {
++        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++    } else {
++        qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++    }
++}
++
+ static void pm8xxx_reset(DeviceState *dev)
+ {
+     QcomPm8xxxState *s = QCOM_PM8XXX(dev);
+@@ -485,6 +506,7 @@ static void pm8xxx_realize(DeviceState *dev, Error **errp)
+     if (s->has_irq_ctrl) {
+         qdev_init_gpio_in_named(dev, pm8xxx_gpio_in, "gpio", PM8921_NUM_GPIOS);
+         qdev_init_gpio_in_named(dev, pm8xxx_pwrkey_in, "pwrkey", 1);
++        qdev_init_gpio_in_named(dev, pm8xxx_ps_hold_in, "ps-hold", 1);
+     }
+ }
+ 
+diff --git a/include/hw/gpio/qcom_tlmm.h b/include/hw/gpio/qcom_tlmm.h
+index 4faf0f4..25193d1 100644
+--- a/include/hw/gpio/qcom_tlmm.h
++++ b/include/hw/gpio/qcom_tlmm.h
+@@ -17,11 +17,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomTlmmState, QCOM_TLMM)
+ 
+ #define QCOM_TLMM_MAX_GPIOS 256
+ #define QCOM_TLMM_SIZE      0x4000
++#define QCOM_TLMM_PS_HOLD   0x820   /* the SoC's PS_HOLD output to the PMIC */
+ 
+ /*
+  * GPIO inputs 0..n-1: levels driven onto the pins from outside.
+  * GPIO outputs 0..n-1: pin levels while Linux drives them as outputs.
+  * IRQ 0: the summary interrupt.
++ * Named output "ps-hold": the PS_HOLD pin; Linux lowers it to have the
++ * PMIC reset or power off the system.
+  */
+ struct QcomTlmmState {
+     SysBusDevice parent_obj;
+@@ -29,6 +32,7 @@ struct QcomTlmmState {
+     MemoryRegion iomem;
+     qemu_irq summary_irq;
+     qemu_irq out[QCOM_TLMM_MAX_GPIOS];
++    qemu_irq ps_hold;
+ 
+     uint32_t num_gpios;
+     uint32_t regs[QCOM_TLMM_SIZE / 4];

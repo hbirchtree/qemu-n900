@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:52:53 +0100
+Subject: [PATCH] hw/misc/qcom_kpss_acc: SAW2 voltage control and the L2 SAW
+
+Linux 3.4's SPM driver sets the Krait core voltages through the SAW2
+power managers: it checks the ID register for a PMIC arbiter, writes the
+level to VCTL and waits for the status register to report the level as
+sent, else acpuclock-krait BUG()s.  Report SAW2 v1.1 with a PMIC arbiter,
+and the VCTL level as sent at once.  Add the L2 cache's SAW (0x02012000
+on APQ8064) as one more region.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c           |  2 ++
+ hw/misc/qcom_kpss_acc.c         | 33 ++++++++++++++++++++++++++++++---
+ include/hw/misc/qcom_kpss_acc.h |  9 +++++----
+ 3 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 2bf9e87..e1ce5af 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -45,6 +45,7 @@
+ #define APQ8064_GIC_DIST        0x02000000
+ #define APQ8064_GIC_CPU         0x02002000
+ #define APQ8064_APCS_GCC        0x02011000
++#define APQ8064_SAW_L2          0x02012000
+ 
+ #define APQ8064_RPM_MSG_RAM     0x00108000
+ #define APQ8064_SSBI_PM8921     0x00500000
+@@ -456,6 +457,7 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+         sysbus_mmio_map(sbd, 2 + 2 * i, APQ8064_KPSS_CPU(i));
+         sysbus_mmio_map(sbd, 3 + 2 * i, APQ8064_KPSS_CPU(i) + 0x1000);
+     }
++    sysbus_mmio_map(sbd, 2 + 2 * APQ8064_NCPUS, APQ8064_SAW_L2);
+     qdev_init_gpio_in_named(dev, apq8064_cpu_power, "cpu-power",
+                             APQ8064_NCPUS);
+     for (i = 0; i < APQ8064_NCPUS; i++) {
+diff --git a/hw/misc/qcom_kpss_acc.c b/hw/misc/qcom_kpss_acc.c
+index a87055a..9effa73 100644
+--- a/hw/misc/qcom_kpss_acc.c
++++ b/hw/misc/qcom_kpss_acc.c
+@@ -10,7 +10,9 @@
+  * then stepping CPU_PWR_CTL in the ACC through clamp and reset release to
+  * CORE_PWRD_UP.  The last step raises this device's output for the core;
+  * the SoC then starts the core where the secure monitor would send it.
+- * All other registers keep what is written.
++ * The SAW2s (v1.1, also one for the L2 cache) report a PMIC arbiter and
++ * send the voltage level written to VCTL at once.  All other registers
++ * keep what is written.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+  *
+@@ -27,6 +29,13 @@
+ #include "qemu/module.h"
+ 
+ #define APCS_CPU_PWR_CTL    0x04
++
++/* SAW2 v1.1 */
++#define SAW2_ID             0x04
++#define SAW2_ID_PMIC_ARB    BIT(18)
++#define SAW2_ID_V1_1        0x11
++#define SAW2_STS1           0x10
++#define SAW2_VCTL           0x14
+ #define PWR_CTL_CLAMP       BIT(0)
+ #define PWR_CTL_COREPOR_RST BIT(5)
+ #define PWR_CTL_CORE_PWRD_UP BIT(7)
+@@ -46,7 +55,17 @@ static uint64_t kpss_ctl_read(QcomKpssAccState *s, int cpu, bool saw,
+     if (offset >= QCOM_KPSS_ACC_NREGS * 4) {
+         return 0;
+     }
+-    return saw ? s->saw[cpu][offset / 4] : s->acc[cpu][offset / 4];
++    if (saw) {
++        switch (offset) {
++        case SAW2_ID:
++            return SAW2_ID_PMIC_ARB | SAW2_ID_V1_1;
++        case SAW2_STS1:
++            /* the PMIC data last sent: the voltage level set at once */
++            return s->saw[cpu][SAW2_VCTL / 4] & 0xff;
++        }
++        return s->saw[cpu][offset / 4];
++    }
++    return s->acc[cpu][offset / 4];
+ }
+ 
+ static void kpss_ctl_write(QcomKpssAccState *s, int cpu, bool saw,
+@@ -172,6 +191,13 @@ static void kpss_acc_realize(DeviceState *dev, Error **errp)
+         sysbus_init_mmio(sbd, &s->acc_mem[i]);
+         sysbus_init_mmio(sbd, &s->saw_mem[i]);
+     }
++    /* the L2 cache's SAW */
++    s->ctl[QCOM_KPSS_ACC_MAX_CPUS][1] =
++        (QcomKpssCpuCtl) { s, QCOM_KPSS_ACC_MAX_CPUS, true };
++    memory_region_init_io(&s->saw_mem[QCOM_KPSS_ACC_MAX_CPUS], OBJECT(s),
++                          &kpss_cpu_ops, &s->ctl[QCOM_KPSS_ACC_MAX_CPUS][1],
++                          "kpss-saw.l2", 0x1000);
++    sysbus_init_mmio(sbd, &s->saw_mem[QCOM_KPSS_ACC_MAX_CPUS]);
+     qdev_init_gpio_out(dev, s->power_on, s->num_cpu);
+ }
+ 
+@@ -182,7 +208,8 @@ static const VMStateDescription vmstate_kpss_acc = {
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32_2DARRAY(acc, QcomKpssAccState, QCOM_KPSS_ACC_MAX_CPUS,
+                                QCOM_KPSS_ACC_NREGS),
+-        VMSTATE_UINT32_2DARRAY(saw, QcomKpssAccState, QCOM_KPSS_ACC_MAX_CPUS,
++        VMSTATE_UINT32_2DARRAY(saw, QcomKpssAccState,
++                               QCOM_KPSS_ACC_MAX_CPUS + 1,
+                                QCOM_KPSS_ACC_NREGS),
+         VMSTATE_END_OF_LIST()
+     }
+diff --git a/include/hw/misc/qcom_kpss_acc.h b/include/hw/misc/qcom_kpss_acc.h
+index b0c34c8..38efb9e 100644
+--- a/include/hw/misc/qcom_kpss_acc.h
++++ b/include/hw/misc/qcom_kpss_acc.h
+@@ -26,7 +26,8 @@ typedef struct QcomKpssCpuCtl {
+ 
+ /*
+  * MMIO regions: 0 = banked ACC, 1 = banked SAW (the accessing core's),
+- * then for each core n: 2 + 2n = its ACC, 3 + 2n = its SAW.
++ * then for each core n: 2 + 2n = its ACC, 3 + 2n = its SAW, and last the
++ * L2 cache's SAW.
+  * GPIO outputs: one per core, raised when Linux powers the core up.
+  */
+ struct QcomKpssAccState {
+@@ -35,13 +36,13 @@ struct QcomKpssAccState {
+     MemoryRegion private_acc;
+     MemoryRegion private_saw;
+     MemoryRegion acc_mem[QCOM_KPSS_ACC_MAX_CPUS];
+-    MemoryRegion saw_mem[QCOM_KPSS_ACC_MAX_CPUS];
+-    QcomKpssCpuCtl ctl[QCOM_KPSS_ACC_MAX_CPUS][2];
++    MemoryRegion saw_mem[QCOM_KPSS_ACC_MAX_CPUS + 1];
++    QcomKpssCpuCtl ctl[QCOM_KPSS_ACC_MAX_CPUS + 1][2];
+     qemu_irq power_on[QCOM_KPSS_ACC_MAX_CPUS];
+ 
+     uint32_t num_cpu;
+     uint32_t acc[QCOM_KPSS_ACC_MAX_CPUS][QCOM_KPSS_ACC_NREGS];
+-    uint32_t saw[QCOM_KPSS_ACC_MAX_CPUS][QCOM_KPSS_ACC_NREGS];
++    uint32_t saw[QCOM_KPSS_ACC_MAX_CPUS + 1][QCOM_KPSS_ACC_NREGS];
+ };
+ 
+ #endif /* HW_MISC_QCOM_KPSS_ACC_H */

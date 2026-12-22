@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:47:13 +0100
+Subject: [PATCH] hw/misc: Add the Exynos4412 general purpose ADC
+
+The Galaxy S III reads its battery thermistor and battery presence
+through the SoC's 12-bit ADC (channels 1 and 2), and Samsung's battery
+driver hits a BUG() in plat-samsung's adc.c when conversions never
+finish, rebooting the phone a few seconds into Android.
+
+Model the ADC as far as the conversion goes: writing ENABLE_START
+samples the channel in ADCMUX, the result lands in ADCDAT0 10 us later
+with the end-of-conversion flag and interrupt, ADCCLRINT clears it.
+Channel values are properties; they default to 864, which a real S III
+reports for its battery thermistor at about 31 degrees C.  Map it at
+0x126c0000 on combiner group 10 bit 3.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c      |   6 ++
+ hw/misc/exynos4412_adc.c | 225 +++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build      |   3 +-
+ hw/misc/trace-events     |   3 +
+ 4 files changed, 236 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/exynos4412_adc.c
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 1846532..f05064c 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -61,6 +61,7 @@
+ #define EXYNOS4412_SDHCI_ADDR(n)        (0x12510000 + 0x10000 * (n))
+ #define EXYNOS4412_MSHC_ADDR            0x12550000
+ #define EXYNOS4412_EHCI_ADDR            0x12580000
++#define EXYNOS4412_ADC_ADDR             0x126c0000
+ #define EXYNOS4412_PDMA0_ADDR           0x12680000
+ #define EXYNOS4412_PDMA1_ADDR           0x12690000
+ #define EXYNOS4412_MDMA_ADDR            0x12850000
+@@ -107,6 +108,7 @@ static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
+     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 107, 108, 48, 42,
+ };
+ #define COMBINER_GPIO_AUDIO 10      /* pinctrl 2, bit 0 */
++#define COMBINER_ADC        10      /* bit 3 */
+ #define COMBINER_FIMD0      11      /* bits 0-2: fifo, vsync, lcd_sys */
+ #define COMBINER_MCT        12      /* bits 5-7: global comparators 1-3 */
+ #define COMBINER_SYSMMU     5       /* bit 2: FIMD0's System MMU */
+@@ -667,6 +669,10 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+         return;
+     }
+ 
++    /* General purpose ADC (battery thermistor and friends) */
++    sysbus_create_simple("exynos4412.adc", EXYNOS4412_ADC_ADDR,
++                         exynos4412_combiner_irq(s, COMBINER_ADC, 3));
++
+     /* USB host */
+     sysbus_create_simple(TYPE_EXYNOS4210_EHCI, EXYNOS4412_EHCI_ADDR,
+                          exynos4412_spi(s, SPI_USB_HOST));
+diff --git a/hw/misc/exynos4412_adc.c b/hw/misc/exynos4412_adc.c
+new file mode 100644
+index 0000000..124a6b3
+--- /dev/null
++++ b/hw/misc/exynos4412_adc.c
+@@ -0,0 +1,225 @@
++/*
++ * Samsung Exynos4 general purpose ADC (12-bit, multiplexed channels)
++ *
++ * A conversion starts when ENABLE_START is written: the channel selected
++ * in ADCMUX is sampled, the result lands in ADCDAT0 and the conversion
++ * end flag and interrupt follow 10 us later.  Writing ADCCLRINT clears
++ * the interrupt.  Channel values are properties; by default every channel
++ * reads 864, the battery thermistor reading of a Galaxy S III at about
++ * 30 degrees C.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_EXYNOS4412_ADC "exynos4412.adc"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412AdcState, EXYNOS4412_ADC)
++
++#define ADC_NUM_CH      16
++
++#define ADCCON          0x00
++#define ADCTSC          0x04
++#define ADCDLY          0x08
++#define ADCDAT0         0x0c
++#define ADCDAT1         0x10
++#define ADCUPDN         0x14
++#define ADCCLRINT       0x18
++#define ADCMUX          0x1c
++#define ADCCLRINTPNDNUP 0x20
++
++#define ADCCON_ENABLE_START BIT(0)
++#define ADCCON_ECFLG        BIT(15)
++
++#define ADC_CONV_NS     (10 * SCALE_US)
++
++struct Exynos4412AdcState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *timer;
++
++    uint32_t con, tsc, dly, dat0, dat1, updn, mux;
++    uint32_t value[ADC_NUM_CH];
++};
++
++static void exynos4412_adc_done(void *opaque)
++{
++    Exynos4412AdcState *s = opaque;
++    unsigned ch = s->mux & (ADC_NUM_CH - 1);
++
++    s->dat0 = s->value[ch] & 0xfff;
++    s->dat1 = 0;
++    s->con |= ADCCON_ECFLG;
++    trace_exynos4412_adc_sample(ch, s->dat0);
++    qemu_irq_raise(s->irq);
++}
++
++static uint64_t exynos4412_adc_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    Exynos4412AdcState *s = opaque;
++
++    switch (offset) {
++    case ADCCON:
++        return s->con;
++    case ADCTSC:
++        return s->tsc;
++    case ADCDLY:
++        return s->dly;
++    case ADCDAT0:
++        return s->dat0;
++    case ADCDAT1:
++        return s->dat1;
++    case ADCUPDN:
++        return s->updn;
++    case ADCMUX:
++        return s->mux;
++    default:
++        return 0;
++    }
++}
++
++static void exynos4412_adc_write(void *opaque, hwaddr offset,
++                                 uint64_t val, unsigned size)
++{
++    Exynos4412AdcState *s = opaque;
++
++    switch (offset) {
++    case ADCCON:
++        s->con = (val & ~(ADCCON_ENABLE_START | ADCCON_ECFLG)) |
++                 (s->con & ADCCON_ECFLG);
++        if (val & ADCCON_ENABLE_START) {
++            s->con &= ~ADCCON_ECFLG;
++            timer_mod(s->timer,
++                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ADC_CONV_NS);
++        }
++        break;
++    case ADCTSC:
++        s->tsc = val;
++        break;
++    case ADCDLY:
++        s->dly = val;
++        break;
++    case ADCUPDN:
++        s->updn = val;
++        break;
++    case ADCCLRINT:
++    case ADCCLRINTPNDNUP:
++        qemu_irq_lower(s->irq);
++        break;
++    case ADCMUX:
++        s->mux = val;
++        break;
++    default:
++        break;
++    }
++}
++
++static const MemoryRegionOps exynos4412_adc_ops = {
++    .read = exynos4412_adc_read,
++    .write = exynos4412_adc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4412_adc_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4412AdcState *s = EXYNOS4412_ADC(obj);
++
++    timer_del(s->timer);
++    s->con = 0x3fc4;
++    s->tsc = 0x58;
++    s->dly = 0xff;
++    s->dat0 = s->dat1 = s->updn = s->mux = 0;
++}
++
++static void exynos4412_adc_reset_exit(Object *obj, ResetType type)
++{
++    qemu_irq_lower(EXYNOS4412_ADC(obj)->irq);
++}
++
++static void exynos4412_adc_init(Object *obj)
++{
++    Exynos4412AdcState *s = EXYNOS4412_ADC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos4412_adc_ops, s,
++                          TYPE_EXYNOS4412_ADC, 0x100);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, exynos4412_adc_done, s);
++}
++
++static void exynos4412_adc_finalize(Object *obj)
++{
++    timer_free(EXYNOS4412_ADC(obj)->timer);
++}
++
++static const VMStateDescription exynos4412_adc_vmstate = {
++    .name = TYPE_EXYNOS4412_ADC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(con, Exynos4412AdcState),
++        VMSTATE_UINT32(tsc, Exynos4412AdcState),
++        VMSTATE_UINT32(dly, Exynos4412AdcState),
++        VMSTATE_UINT32(dat0, Exynos4412AdcState),
++        VMSTATE_UINT32(dat1, Exynos4412AdcState),
++        VMSTATE_UINT32(updn, Exynos4412AdcState),
++        VMSTATE_UINT32(mux, Exynos4412AdcState),
++        VMSTATE_TIMER_PTR(timer, Exynos4412AdcState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++#define ADC_CH_PROP(n) \
++    DEFINE_PROP_UINT32("ch" #n, Exynos4412AdcState, value[n], 864)
++
++static const Property exynos4412_adc_properties[] = {
++    ADC_CH_PROP(0), ADC_CH_PROP(1), ADC_CH_PROP(2), ADC_CH_PROP(3),
++    ADC_CH_PROP(4), ADC_CH_PROP(5), ADC_CH_PROP(6), ADC_CH_PROP(7),
++    ADC_CH_PROP(8), ADC_CH_PROP(9), ADC_CH_PROP(10), ADC_CH_PROP(11),
++    ADC_CH_PROP(12), ADC_CH_PROP(13), ADC_CH_PROP(14), ADC_CH_PROP(15),
++};
++
++static void exynos4412_adc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Exynos4 ADC";
++    dc->vmsd = &exynos4412_adc_vmstate;
++    rc->phases.hold = exynos4412_adc_reset_hold;
++    rc->phases.exit = exynos4412_adc_reset_exit;
++    device_class_set_props(dc, exynos4412_adc_properties);
++}
++
++static const TypeInfo exynos4412_adc_info = {
++    .name          = TYPE_EXYNOS4412_ADC,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412AdcState),
++    .instance_init = exynos4412_adc_init,
++    .instance_finalize = exynos4412_adc_finalize,
++    .class_init    = exynos4412_adc_class_init,
++};
++
++static void exynos4412_adc_register(void)
++{
++    type_register_static(&exynos4412_adc_info);
++}
++
++type_init(exynos4412_adc_register)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 887a1d7..a5f2eb2 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -67,7 +67,8 @@ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+-  'exynos4412_pmu.c', 'exynos4412_cmu.c', 'exynos4412_dmc.c'))
++  'exynos4412_pmu.c', 'exynos4412_cmu.c', 'exynos4412_dmc.c',
++  'exynos4412_adc.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 1fa02e1..97f6d05 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -478,3 +478,6 @@ mali400_pp_wb(int pp, int unit, uint32_t type, uint32_t addr, uint32_t fmt, uint
+ mali400_pp_rsw(uint32_t addr, uint32_t shader, uint32_t w2, uint32_t w3, uint32_t w8, uint32_t w13) "rsw 0x%08x shader 0x%08x blend 0x%08x depth 0x%08x w8 0x%08x w13 0x%08x"
+ mali400_pp_tex(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, int tiled, uint32_t mip0, uint32_t mip1, int min_lod16, int max_lod16, int bias16) "tex 0x%08x format 0x%x %ux%u tiled %d mip0 0x%08x mip1 0x%08x lod*16 %d..%d bias*16 %d"
+ mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
++
++# exynos4412_adc.c
++exynos4412_adc_sample(unsigned ch, uint32_t val) "channel %u -> %u"

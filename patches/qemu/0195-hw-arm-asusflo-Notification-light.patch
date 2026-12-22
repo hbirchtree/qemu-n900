@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:29:53 +0100
+Subject: [PATCH] hw/arm/asusflo: Notification light
+
+The Nexus 7's white notification light is PM8921 LED driver 1, which
+Linux 3.4 feeds from LPG bank 5 to make it breathe.  Expose it as the
+machine property "light", the colour at the moment it is read as
+#rrggbb, as the N900 does for viewers that poll it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c | 19 +++++++++++++++++++
+ 1 file changed, 19 insertions(+)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index 2fc99db..6b5c161 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -145,6 +145,22 @@ static const QemuInputHandler asusflo_key_handler = {
+     .event = asusflo_key_event,
+ };
+ 
++/*
++ * The white notification light: PM8921 low current LED driver 1, fed by
++ * LPG bank 5 in Linux 3.4 (breathing when it blinks).  As "#rrggbb", like
++ * the N900's, for viewers that poll it.
++ */
++#define ASUSFLO_LED         1
++
++static char *asusflo_get_light(Object *obj, Error **errp)
++{
++    AsusfloMachineState *ms = ASUSFLO_MACHINE(obj);
++    uint8_t v = ms->soc ? qcom_pm8xxx_led_level(&ms->soc->pm8921,
++                                                ASUSFLO_LED) : 0;
++
++    return g_strdup_printf("#%02x%02x%02x", v, v, v);
++}
++
+ static bool asusflo_get_charger(Object *obj, Error **errp)
+ {
+     return ASUSFLO_MACHINE(obj)->usb_charger;
+@@ -263,6 +279,9 @@ static void asusflo_machine_class_init(ObjectClass *oc, const void *data)
+     mc->default_ram_id = "asusflo.ram";
+     mc->ignore_memory_transaction_failures = false;
+ 
++    object_class_property_add_str(oc, "light", asusflo_get_light, NULL);
++    object_class_property_set_description(oc, "light",
++        "The notification light's colour now, as #rrggbb");
+     object_class_property_add_bool(oc, "charger", asusflo_get_charger,
+                                    asusflo_set_charger);
+     object_class_property_set_description(oc, "charger",

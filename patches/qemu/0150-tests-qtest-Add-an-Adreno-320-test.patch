@@ -1,0 +1,245 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:39:14 +0100
+Subject: [PATCH] tests/qtest: Add an Adreno 320 test
+
+Runs ring buffers through the command processor on virt,adreno320=on:
+register and memory writes, a CACHE_FLUSH_TS timestamp with its
+interrupt, and a draw with vertex fetch, an ir3 fragment shader loaded by
+CP_LOAD_STATE and a rectangle written to memory in GMEM bypass mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ tests/qtest/adreno320-test.c | 208 +++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build      |   2 +
+ 2 files changed, 210 insertions(+)
+ create mode 100644 tests/qtest/adreno320-test.c
+
+diff --git a/tests/qtest/adreno320-test.c b/tests/qtest/adreno320-test.c
+new file mode 100644
+index 0000000..f6f4de2
+--- /dev/null
++++ b/tests/qtest/adreno320-test.c
+@@ -0,0 +1,208 @@
++/*
++ * QTest for the Qualcomm Adreno 320 GPU model on the virt machine
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Runs a ring buffer through the command processor: register writes,
++ * memory writes, a timestamp with an interrupt, and a small draw (vertex
++ * fetch, an ir3 fragment shader, a rectangle written to memory in GMEM
++ * bypass mode).
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++
++#define GPU_BASE    0x09140000ULL
++#define REG(r)      (GPU_BASE + (r) * 4)
++
++#define RAM         0x40000000ULL
++#define RING        (RAM + 0x100000)
++#define DATA        (RAM + 0x200000)
++#define VBUF        (RAM + 0x210000)
++#define FB          (RAM + 0x220000)
++
++/* registers */
++#define RBBM_INT_CLEAR_CMD  0x0061
++#define RBBM_INT_0_MASK     0x0063
++#define RBBM_INT_0_STATUS   0x0064
++#define RBBM_STATUS         0x0030
++#define CP_RB_BASE          0x01c0
++#define CP_RB_CNTL          0x01c1
++#define CP_RB_RPTR          0x01c4
++#define CP_RB_WPTR          0x01c5
++#define CP_ME_CNTL          0x01f6
++#define CP_SCRATCH_REG2     0x057a
++
++#define PKT0(reg, n)        (((n) - 1) << 16 | (reg))
++#define PKT3(op, n)         (0xc0000000u | ((n) - 1) << 16 | (op) << 8)
++
++static uint32_t ring[256];
++static int nring;
++
++static QTestState *start(void)
++{
++    QTestState *qts = qtest_init("-machine virt,adreno320=on");
++
++    /* a 4 KiB ring (BUFSZ: log2 of 8 byte units), started */
++    qtest_writel(qts, REG(CP_RB_CNTL), 9 | (1u << 27));
++    qtest_writel(qts, REG(CP_RB_BASE), RING);
++    qtest_writel(qts, REG(CP_ME_CNTL), 0);
++    nring = 0;
++    return qts;
++}
++
++static void emit(uint32_t v)
++{
++    ring[nring++] = v;
++}
++
++static void kick(QTestState *qts)
++{
++    for (int i = 0; i < nring; i++) {
++        qtest_writel(qts, RING + 4 * i, ring[i]);
++    }
++    qtest_writel(qts, REG(CP_RB_WPTR), nring);
++    for (int i = 0; i < 200000; i++) {
++        if (qtest_readl(qts, REG(CP_RB_RPTR)) == (uint32_t)nring &&
++            !(qtest_readl(qts, REG(RBBM_STATUS)) & 0x80000000u)) {
++            return;
++        }
++        g_usleep(10);
++    }
++    g_assert_cmpuint(qtest_readl(qts, REG(CP_RB_RPTR)), ==, nring);
++}
++
++static void test_cp(void)
++{
++    QTestState *qts = start();
++
++    qtest_writel(qts, REG(RBBM_INT_0_MASK), 1u << 20);  /* CACHE_FLUSH_TS */
++    emit(PKT0(CP_SCRATCH_REG2, 1));
++    emit(0x1234);
++    emit(PKT3(0x3d, 3));                                /* CP_MEM_WRITE */
++    emit(DATA);
++    emit(0xdeadbeef);
++    emit(0xcafef00d);
++    emit(PKT3(0x46, 3));                                /* CP_EVENT_WRITE */
++    emit(0x04 | (1u << 31));                            /* CACHE_FLUSH_TS */
++    emit(DATA + 0x10);
++    emit(42);
++    emit(0x80000000);                                   /* type 2 nop */
++    kick(qts);
++
++    g_assert_cmphex(qtest_readl(qts, REG(CP_SCRATCH_REG2)), ==, 0x1234);
++    g_assert_cmphex(qtest_readl(qts, DATA), ==, 0xdeadbeef);
++    g_assert_cmphex(qtest_readl(qts, DATA + 4), ==, 0xcafef00d);
++    g_assert_cmpuint(qtest_readl(qts, DATA + 0x10), ==, 42);
++    for (int i = 0; i < 100000; i++) {
++        if (qtest_readl(qts, REG(RBBM_INT_0_STATUS))) {
++            break;
++        }
++        g_usleep(10);
++    }
++    g_assert_cmphex(qtest_readl(qts, REG(RBBM_INT_0_STATUS)), ==, 1u << 20);
++    qtest_writel(qts, REG(RBBM_INT_CLEAR_CMD), 1u << 20);
++    g_assert_cmphex(qtest_readl(qts, REG(RBBM_INT_0_STATUS)), ==, 0);
++    qtest_quit(qts);
++}
++
++static void reg(uint32_t r, uint32_t v)
++{
++    emit(PKT0(r, 1));
++    emit(v);
++}
++
++static void test_draw(void)
++{
++    QTestState *qts = start();
++    const float verts[8] = { 8, 8, 0, 1, 24, 16, 0, 1 };
++    const float color[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
++
++    for (int i = 0; i < 8; i++) {
++        uint32_t u;
++        memcpy(&u, &verts[i], 4);
++        qtest_writel(qts, VBUF + 4 * i, u);
++    }
++    qtest_memset(qts, FB, 0, 64 * 64 * 4);
++
++    /* shaders: VS "end" (position fetched into r0), FS "(rpt3)mov r0.x,
++     * (r)c0.x; end" */
++    emit(PKT3(0x30, 2 + 8));                    /* CP_LOAD_STATE VS */
++    emit((0 << 16) | (4 << 19) | (1 << 22));
++    emit(0);
++    emit(0x00000000); emit(0x03000000);         /* end */
++    for (int i = 0; i < 3; i++) {
++        emit(0); emit(0);                       /* nop */
++    }
++    emit(PKT3(0x30, 2 + 8));                    /* CP_LOAD_STATE FS */
++    emit((0 << 16) | (6 << 19) | (1 << 22));
++    emit(0);
++    emit(0x00000000); emit(0x20244b00);         /* (rpt3)mov.f32f32 */
++    emit(0x00000000); emit(0x03000000);         /* end */
++    emit(0); emit(0);
++    emit(0); emit(0);
++    emit(PKT3(0x30, 2 + 4));                    /* FS constants: c0 */
++    emit((0 << 16) | (6 << 19) | (2 << 22));
++    emit(1);
++    for (int i = 0; i < 4; i++) {
++        uint32_t u;
++        memcpy(&u, &color[i], 4);
++        emit(u);
++    }
++
++    reg(0x22c4, 1u << 1);                       /* SP_VS_CTRL_REG0: buffer */
++    reg(0x22df, 1);                             /* SP_VS_LENGTH_REG */
++    reg(0x22e0, 1u << 1);                       /* SP_FS_CTRL_REG0 */
++    reg(0x22ff, 1);                             /* SP_FS_LENGTH_REG */
++    reg(0x22c6, 0xfc << 8);                     /* SP_VS_PARAM_REG */
++    reg(0x2240, 4 | (1 << 22) | (1u << 27));    /* VFD_CONTROL_0 */
++    reg(0x2241, (0xfc << 16) | (0xfcu << 24));  /* VFD_CONTROL_1 */
++    reg(0x2246, 15 | (16 << 7));                /* VFD_FETCH_INSTR_0(0) */
++    reg(0x2247, VBUF);                          /* VFD_FETCH_INSTR_1(0) */
++    reg(0x2266, 0xf | (3 << 6) | (16 << 24) | (1u << 29));
++    reg(0x2245, 0);                             /* VFD_INDEX_OFFSET */
++    /* window coordinates straight from the shader */
++    reg(0x2040, (1 << 16) | (1 << 20) | (1 << 21));
++    reg(0x2079, 0);                             /* window scissor */
++    reg(0x207a, 63 | (63 << 16));
++    reg(0x2074, 0);                             /* screen scissor */
++    reg(0x2075, 63 | (63 << 16));
++    reg(0x2200, 0);
++    reg(0x2201, 0xfcfc0000);                    /* HLSQ: no frag coord */
++    reg(0x2202, 0xfc << 2);                     /* no facing */
++    reg(0x2203, 0xfcfcfcfc);                    /* no barycentrics */
++    reg(0x20c0, 1 << 7);                        /* RB_MODE_CONTROL: bypass */
++    reg(0x20c1, 0);                             /* RB_RENDER_CONTROL */
++    reg(0x2100, 0);                             /* no depth */
++    reg(0x2104, 0);                             /* no stencil */
++    reg(0x20c4, (0xfu << 24) | (12 << 8));      /* RB_MRT_CONTROL(0) */
++    reg(0x20c5, 8 | ((256 >> 5) << 17));        /* RGBA8, 256 byte pitch */
++    reg(0x20c6, (FB >> 5) << 4);                /* RB_MRT_BUF_BASE(0) */
++    reg(0x22f0, 0);                             /* SP_FS_MRT_REG(0): r0 */
++    emit(PKT3(0x22, 3));                        /* CP_DRAW_INDX */
++    emit(0);
++    emit(8 | (2 << 6));                         /* RECTLIST, auto index */
++    emit(2);
++    kick(qts);
++
++    /* inside the rectangle: (255, 128, 64, 255) */
++    g_assert_cmphex(qtest_readl(qts, FB + (10 * 64 + 10) * 4), ==,
++                    0xff4080ff);
++    g_assert_cmphex(qtest_readl(qts, FB + (15 * 64 + 23) * 4), ==,
++                    0xff4080ff);
++    /* outside */
++    g_assert_cmphex(qtest_readl(qts, FB + (7 * 64 + 10) * 4), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, FB + (10 * 64 + 24) * 4), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, FB + (16 * 64 + 10) * 4), ==, 0);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++    qtest_add_func("/adreno320/cp", test_cp);
++    qtest_add_func("/adreno320/draw", test_draw);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 4119968..78ea3f7 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -276,6 +276,8 @@ qtests_aarch64 = \
+    ['iommu-smmuv3-test'] : []) + \
+   (config_all_devices.has_key('CONFIG_MALI400') and
+    config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['mali400-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_ADRENO3XX') and
++   config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['adreno320-test'] : []) + \
+   qtests_cxl +                                                                                  \
+   ['arm-cpu-features',
+    'numa-test',

@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:40:00 +0100
+Subject: [PATCH] hw/misc: Add Maxim MAX77686 PMIC
+
+The MAX77686 is the main PMIC of Exynos4412 phones and boards.  Model
+its two I2C clients: the PMIC at 0x09 as a register file with the
+interrupt registers (status clears on read, an active-low interrupt
+output) so that Linux's regulator, clock and interrupt drivers probe, and
+the real-time clock at 0x06, which keeps time relative to the host clock,
+latching it into the time registers on a read-buffer update and taking
+it from them on a write update.  RTC alarms are not modelled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig      |   4 +
+ hw/misc/max77686.c   | 329 +++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build  |   1 +
+ hw/misc/trace-events |   4 +
+ 4 files changed, 338 insertions(+)
+ create mode 100644 hw/misc/max77686.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index d75756a..aeaf875 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -262,3 +262,7 @@ config TWL4030
+     depends on I2C
+ 
+ source macio/Kconfig
++
++config MAX77686
++    bool
++    depends on I2C
+diff --git a/hw/misc/max77686.c b/hw/misc/max77686.c
+new file mode 100644
+index 0000000..93d70af
+--- /dev/null
++++ b/hw/misc/max77686.c
+@@ -0,0 +1,329 @@
++/*
++ * Maxim MAX77686 power management IC
++ *
++ * The PMIC answers on two I2C addresses: 0x09 for the regulators,
++ * interrupts and 32 kHz clocks, 0x06 for the real-time clock.  The
++ * regulators are a plain register file; there is nothing to power.  The
++ * RTC keeps time relative to the host clock, latching it into the time
++ * registers on a read-buffer update and taking it from them on a write
++ * update.  Alarms are not modelled.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "system/rtc.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_MAX77686       "max77686"
++#define TYPE_MAX77686_RTC   "max77686-rtc"
++
++OBJECT_DECLARE_SIMPLE_TYPE(Max77686State, MAX77686)
++OBJECT_DECLARE_SIMPLE_TYPE(Max77686RtcState, MAX77686_RTC)
++
++#define MAX77686_NREGS      0x80
++
++/* PMIC registers */
++#define REG_DEVICE_ID       0x00
++#define REG_INTSRC          0x01
++#define REG_INT1            0x02
++#define REG_INT2            0x03
++#define REG_INT1MSK         0x04
++#define REG_INT2MSK         0x05
++#define REG_32KHZ           0x7f
++
++/* RTC registers */
++#define RTC_INTM            0x01
++#define RTC_CONTROL         0x03
++#define RTC_UPDATE0         0x04
++#define RTC_SEC             0x07
++#define RTC_MIN             0x08
++#define RTC_HOUR            0x09
++#define RTC_WEEKDAY         0x0a
++#define RTC_MONTH           0x0b
++#define RTC_YEAR            0x0c
++#define RTC_MONTHDAY        0x0d
++#define RTC_UDR             BIT(0)
++#define RTC_RBUDR           BIT(4)
++
++typedef struct Max77686Regs {
++    uint8_t reg[MAX77686_NREGS];
++    uint8_t ptr;
++    bool addr_phase;
++} Max77686Regs;
++
++struct Max77686State {
++    I2CSlave parent_obj;
++
++    Max77686Regs r;
++    qemu_irq irq;
++};
++
++struct Max77686RtcState {
++    I2CSlave parent_obj;
++
++    Max77686Regs r;
++    int64_t offset;     /* seconds from the host clock */
++};
++
++static int max77686_regs_event(Max77686Regs *r, enum i2c_event event)
++{
++    if (event == I2C_START_SEND) {
++        r->addr_phase = true;
++    }
++    return 0;
++}
++
++static uint8_t max77686_regs_recv(Max77686Regs *r)
++{
++    uint8_t val = r->reg[r->ptr % MAX77686_NREGS];
++
++    r->ptr++;
++    return val;
++}
++
++/*
++ * Returns the register a data byte is for, or -1 for the address byte;
++ * the caller stores the data.
++ */
++static int max77686_regs_send(Max77686Regs *r, uint8_t data)
++{
++    if (r->addr_phase) {
++        r->addr_phase = false;
++        r->ptr = data;
++        return -1;
++    }
++    return r->ptr++ % MAX77686_NREGS;
++}
++
++static const VMStateDescription vmstate_max77686_regs = {
++    .name = "max77686-regs",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8_ARRAY(reg, Max77686Regs, MAX77686_NREGS),
++        VMSTATE_UINT8(ptr, Max77686Regs),
++        VMSTATE_BOOL(addr_phase, Max77686Regs),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++/* PMIC */
++
++static void max77686_update_irq(Max77686State *s)
++{
++    bool pending = (s->r.reg[REG_INT1] & ~s->r.reg[REG_INT1MSK]) ||
++                   (s->r.reg[REG_INT2] & ~s->r.reg[REG_INT2MSK]);
++
++    /* IRQ is an active-low open-drain line */
++    qemu_set_irq(s->irq, !pending);
++}
++
++static int max77686_event(I2CSlave *i2c, enum i2c_event event)
++{
++    return max77686_regs_event(&MAX77686(i2c)->r, event);
++}
++
++static uint8_t max77686_recv(I2CSlave *i2c)
++{
++    Max77686State *s = MAX77686(i2c);
++    uint8_t reg = s->r.ptr % MAX77686_NREGS;
++    uint8_t val = max77686_regs_recv(&s->r);
++
++    /* Interrupt status clears on read */
++    if (reg == REG_INT1 || reg == REG_INT2) {
++        s->r.reg[reg] = 0;
++        max77686_update_irq(s);
++    }
++    trace_max77686_read(reg, val);
++    return val;
++}
++
++static int max77686_send(I2CSlave *i2c, uint8_t data)
++{
++    Max77686State *s = MAX77686(i2c);
++    int reg = max77686_regs_send(&s->r, data);
++
++    if (reg >= 0) {
++        trace_max77686_write(reg, data);
++        if (reg != REG_DEVICE_ID && reg != REG_INTSRC &&
++            reg != REG_INT1 && reg != REG_INT2) {
++            s->r.reg[reg] = data;
++        }
++        max77686_update_irq(s);
++    }
++    return 0;
++}
++
++static void max77686_reset_hold(Object *obj, ResetType type)
++{
++    Max77686State *s = MAX77686(obj);
++
++    memset(&s->r, 0, sizeof(s->r));
++    s->r.reg[REG_DEVICE_ID] = 0x91;
++    s->r.reg[REG_INT1MSK] = 0xff;
++    s->r.reg[REG_INT2MSK] = 0xff;
++    s->r.reg[REG_32KHZ] = 0x07;
++}
++
++static void max77686_reset_exit(Object *obj, ResetType type)
++{
++    max77686_update_irq(MAX77686(obj));
++}
++
++static void max77686_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &MAX77686(obj)->irq, "irq", 1);
++}
++
++static const VMStateDescription vmstate_max77686 = {
++    .name = TYPE_MAX77686,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Max77686State),
++        VMSTATE_STRUCT(r, Max77686State, 1, vmstate_max77686_regs,
++                       Max77686Regs),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void max77686_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Maxim MAX77686 PMIC";
++    dc->vmsd = &vmstate_max77686;
++    k->event = max77686_event;
++    k->recv = max77686_recv;
++    k->send = max77686_send;
++    rc->phases.hold = max77686_reset_hold;
++    rc->phases.exit = max77686_reset_exit;
++}
++
++/* RTC */
++
++static void max77686_rtc_latch(Max77686RtcState *s)
++{
++    struct tm tm;
++
++    qemu_get_timedate(&tm, s->offset);
++    s->r.reg[RTC_SEC] = tm.tm_sec;
++    s->r.reg[RTC_MIN] = tm.tm_min;
++    s->r.reg[RTC_HOUR] = tm.tm_hour;
++    s->r.reg[RTC_WEEKDAY] = 1 << tm.tm_wday;
++    s->r.reg[RTC_MONTHDAY] = tm.tm_mday;
++    s->r.reg[RTC_MONTH] = tm.tm_mon + 1;
++    s->r.reg[RTC_YEAR] = tm.tm_year >= 100 ? tm.tm_year - 100 : 0;
++}
++
++static void max77686_rtc_set(Max77686RtcState *s)
++{
++    struct tm tm = {
++        .tm_sec = s->r.reg[RTC_SEC] & 0x7f,
++        .tm_min = s->r.reg[RTC_MIN] & 0x7f,
++        .tm_hour = s->r.reg[RTC_HOUR] & 0x1f,
++        .tm_mday = s->r.reg[RTC_MONTHDAY] & 0x1f,
++        .tm_mon = (s->r.reg[RTC_MONTH] & 0x0f) - 1,
++        .tm_year = (s->r.reg[RTC_YEAR] & 0x7f) + 100,
++    };
++
++    s->offset = qemu_timedate_diff(&tm);
++}
++
++static int max77686_rtc_event(I2CSlave *i2c, enum i2c_event event)
++{
++    return max77686_regs_event(&MAX77686_RTC(i2c)->r, event);
++}
++
++static uint8_t max77686_rtc_recv(I2CSlave *i2c)
++{
++    Max77686RtcState *s = MAX77686_RTC(i2c);
++
++    return max77686_regs_recv(&s->r);
++}
++
++static int max77686_rtc_send(I2CSlave *i2c, uint8_t data)
++{
++    Max77686RtcState *s = MAX77686_RTC(i2c);
++    int reg = max77686_regs_send(&s->r, data);
++
++    if (reg >= 0) {
++        s->r.reg[reg] = data;
++    }
++    if (reg == RTC_UPDATE0) {
++        if (data & RTC_RBUDR) {
++            max77686_rtc_latch(s);
++        }
++        if (data & RTC_UDR) {
++            max77686_rtc_set(s);
++        }
++        /* The update bits clear themselves */
++        s->r.reg[RTC_UPDATE0] &= ~(RTC_RBUDR | RTC_UDR);
++    }
++    return 0;
++}
++
++static void max77686_rtc_reset_hold(Object *obj, ResetType type)
++{
++    Max77686RtcState *s = MAX77686_RTC(obj);
++
++    memset(&s->r, 0, sizeof(s->r));
++    s->r.reg[RTC_INTM] = 0x3f;
++    s->r.reg[RTC_CONTROL] = 0x02;   /* binary, 24 hour */
++    max77686_rtc_latch(s);
++}
++
++static const VMStateDescription vmstate_max77686_rtc = {
++    .name = TYPE_MAX77686_RTC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Max77686RtcState),
++        VMSTATE_STRUCT(r, Max77686RtcState, 1, vmstate_max77686_regs,
++                       Max77686Regs),
++        VMSTATE_INT64(offset, Max77686RtcState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void max77686_rtc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Maxim MAX77686 PMIC real-time clock";
++    dc->vmsd = &vmstate_max77686_rtc;
++    k->event = max77686_rtc_event;
++    k->recv = max77686_rtc_recv;
++    k->send = max77686_rtc_send;
++    rc->phases.hold = max77686_rtc_reset_hold;
++}
++
++static const TypeInfo max77686_types[] = {
++    {
++        .name          = TYPE_MAX77686,
++        .parent        = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Max77686State),
++        .instance_init = max77686_init,
++        .class_init    = max77686_class_init,
++    }, {
++        .name          = TYPE_MAX77686_RTC,
++        .parent        = TYPE_I2C_SLAVE,
++        .instance_size = sizeof(Max77686RtcState),
++        .class_init    = max77686_rtc_class_init,
++    },
++};
++
++DEFINE_TYPES(max77686_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 5e969ee..f68da0a 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -65,6 +65,7 @@ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+   'exynos4412_pmu.c', 'exynos4412_cmu.c'))
++system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 7c89505..50269dd 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -450,3 +450,7 @@ exynos4412_pmu_write(uint64_t offset, uint64_t val) "0x%04" PRIx64 " <- 0x%08" P
+ # exynos4412_cmu.c
+ exynos4412_cmu_read(uint64_t offset, uint32_t val) "0x%05" PRIx64 " -> 0x%08" PRIx32
+ exynos4412_cmu_write(uint64_t offset, uint64_t val) "0x%05" PRIx64 " <- 0x%08" PRIx64
++
++# max77686.c
++max77686_read(uint8_t reg, uint8_t val) "reg 0x%02x -> 0x%02x"
++max77686_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"

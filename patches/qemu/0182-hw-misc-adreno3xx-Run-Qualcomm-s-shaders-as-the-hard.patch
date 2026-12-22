@@ -1,0 +1,292 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:01:49 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Run Qualcomm's shaders as the hardware
+ does
+
+Qualcomm's shader compiler relies on details Mesa never exercises:
+
+ - A repeated instruction reads all its sources before any of its
+   results land: (rpt3)mad.f16 hr0.x, hr0.x, (r)hr0.y, (r)hc1.x
+   multiplies every component by the old hr0.x.
+ - (r) on bary.f's immediate location steps it per repetition, like a
+   register: (rpt1)bary.f r0.z, (r)0, r0.x reads varyings 0 and 1.
+ - Texture results land at dst + component; the write mask skips
+   registers rather than packing the components (sam (w)hr0.x writes
+   hr0.w).  This is also how Mesa allocates them.
+ - sel.f16/sel.f32 test the sign of the condition: the compiler feeds
+   them 0 for true and -1 for false.
+ - The driver leaves all fragment shader input register ids at r0.x
+   and reads ij from r0.x: the inputs are written ij last, and ij only
+   when the vertex shader has varyings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c     | 45 ++++++++++++--------
+ hw/misc/adreno3xx_internal.h |  7 ++++
+ hw/misc/adreno3xx_ir3.c      | 81 +++++++++++++++++++++++++++---------
+ 3 files changed, 96 insertions(+), 37 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 6892e3d..50ec3da 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -91,6 +91,7 @@ typedef struct A3xxJob {
+     const Ir3Program *fs;
+     uint8_t flat[A3XX_MAX_VARY];
+     int ij_persp, ij_linear, ij_persp_c, ij_linear_c;
++    bool fs_ij;                     /* the FS gets ij (there are varyings) */
+     int coord_xy, coord_zw, face;
+     bool frag_z;
+     int z_regid;
+@@ -1275,32 +1276,41 @@ static void shade_quad(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+ 
+         zq[k] = v0->win[2] + a1 * (v1->win[2] - v0->win[2]) +
+                 a2 * (v2->win[2] - v0->win[2]);
+-        if (j->ij_persp != REGID_NONE) {
+-            tk->r[j->ij_persp] = a3xx_fui(p1);
+-            tk->r[(j->ij_persp + 1) & 255] = a3xx_fui(p2);
++        /*
++         * Qualcomm's driver leaves every input register id at 0 (r0.x)
++         * and reads the pixel's ij from r0.x: so the inputs land in this
++         * order, ij last, and ij only when there are varyings.  (Mesa
++         * gives each input its own register or 0xfc for none.)
++         */
++        if (j->face != REGID_NONE) {
++            tk->h[j->face] = t->front ? 0 : 0xffff;
+         }
+-        if (j->ij_persp_c != REGID_NONE) {
+-            tk->r[j->ij_persp_c] = a3xx_fui(p1);
+-            tk->r[(j->ij_persp_c + 1) & 255] = a3xx_fui(p2);
++        if (j->coord_zw != REGID_NONE) {
++            tk->r[j->coord_zw] = a3xx_fui(zq[k]);
++            tk->r[(j->coord_zw + 1) & 255] = a3xx_fui(iw);
+         }
+-        if (j->ij_linear != REGID_NONE) {
+-            tk->r[j->ij_linear] = a3xx_fui(a1);
+-            tk->r[(j->ij_linear + 1) & 255] = a3xx_fui(a2);
++        if (j->coord_xy != REGID_NONE) {
++            tk->r[j->coord_xy] = x * 16 + 8;
++            tk->r[(j->coord_xy + 1) & 255] = y * 16 + 8;
++        }
++        if (!j->fs_ij) {
++            continue;
+         }
+         if (j->ij_linear_c != REGID_NONE) {
+             tk->r[j->ij_linear_c] = a3xx_fui(a1);
+             tk->r[(j->ij_linear_c + 1) & 255] = a3xx_fui(a2);
+         }
+-        if (j->coord_xy != REGID_NONE) {
+-            tk->r[j->coord_xy] = x * 16 + 8;
+-            tk->r[(j->coord_xy + 1) & 255] = y * 16 + 8;
++        if (j->ij_linear != REGID_NONE) {
++            tk->r[j->ij_linear] = a3xx_fui(a1);
++            tk->r[(j->ij_linear + 1) & 255] = a3xx_fui(a2);
+         }
+-        if (j->coord_zw != REGID_NONE) {
+-            tk->r[j->coord_zw] = a3xx_fui(zq[k]);
+-            tk->r[(j->coord_zw + 1) & 255] = a3xx_fui(iw);
++        if (j->ij_persp_c != REGID_NONE) {
++            tk->r[j->ij_persp_c] = a3xx_fui(p1);
++            tk->r[(j->ij_persp_c + 1) & 255] = a3xx_fui(p2);
+         }
+-        if (j->face != REGID_NONE) {
+-            tk->h[j->face] = t->front ? 0 : 0xffff;
++        if (j->ij_persp != REGID_NONE) {
++            tk->r[j->ij_persp] = a3xx_fui(p1);
++            tk->r[(j->ij_persp + 1) & 255] = a3xx_fui(p2);
+         }
+     }
+     if (j->poly_offset) {
+@@ -1604,6 +1614,7 @@ static void setup_fs_state(A3xxGpu *g, A3xxJob *j)
+     j->ij_linear = (c3 >> 8) & 0xff;
+     j->ij_persp_c = (c3 >> 16) & 0xff;
+     j->ij_linear_c = (c3 >> 24) & 0xff;
++    j->fs_ij = (R(g, REG_SP_VS_PARAM_REG) >> 20) & 0x1f;    /* varyings */
+     j->coord_xy = (c1 >> 16) & 0xff;
+     j->coord_zw = (c1 >> 24) & 0xff;
+     j->face = (c2 >> 2) & 0xff;
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index e6b1bbe..74665a1 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -469,6 +469,13 @@ typedef struct Ir3Thread {
+     int32_t pc;
+     bool done;
+     bool killed;
++    /* results of a repeated instruction, written after all its reads */
++    int npend;
++    struct {
++        int16_t idx;
++        bool half;
++        uint32_t v;
++    } pend[4];
+ } Ir3Thread;
+ 
+ struct A3xxGpu;
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 4826743..fdb3456 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -953,7 +953,7 @@ static int32_t src_i(Ir3Env *env, Ir3Thread *t, const Ir3Src *s, int rpt,
+     return i;
+ }
+ 
+-static void dst_write(Ir3Thread *t, int idx, bool half, uint32_t v)
++static void dst_commit(Ir3Thread *t, int idx, bool half, uint32_t v)
+ {
+     if (idx == REGID_A0) {
+         t->a0 = (int16_t)v;
+@@ -971,6 +971,46 @@ static void dst_write(Ir3Thread *t, int idx, bool half, uint32_t v)
+     }
+ }
+ 
++static void dst_write(Ir3Thread *t, int idx, bool half, uint32_t v)
++{
++    if (t->npend >= 0) {
++        /* inside a repeat: hold the result back */
++        if (t->npend < ARRAY_SIZE(t->pend)) {
++            t->pend[t->npend].idx = idx;
++            t->pend[t->npend].half = half;
++            t->pend[t->npend].v = v;
++            t->npend++;
++        }
++        return;
++    }
++    dst_commit(t, idx, half, v);
++}
++
++/*
++ * A repeated instruction reads all its sources before any of its results
++ * land: Qualcomm's compiler relies on that, e.g. in
++ *   (rpt3)mad.f16 hr0.x, hr0.x, (r)hr0.y, (r)hc1.x
++ * every repetition multiplies by the old hr0.x.  (Mesa never lets a
++ * repetition read what an earlier one wrote, so either order suits it.)
++ */
++static void exec_repeated(Ir3Env *env, Ir3Thread *t, const Ir3Op *op,
++                          void (*fn)(Ir3Env *, Ir3Thread *, const Ir3Op *,
++                                     int))
++{
++    if (!op->repeat) {
++        fn(env, t, op, 0);
++        return;
++    }
++    t->npend = 0;
++    for (int r = 0; r <= op->repeat; r++) {
++        fn(env, t, op, r);
++    }
++    for (int i = 0; i < t->npend; i++) {
++        dst_commit(t, t->pend[i].idx, t->pend[i].half, t->pend[i].v);
++    }
++    t->npend = -1;
++}
++
+ static void dst_f(Ir3Thread *t, int idx, bool half, bool sat, float f)
+ {
+     if (sat) {
+@@ -1361,9 +1401,14 @@ static void exec_cat3(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+         dst_f(t, d, h, op->sat, src_f(env, t, a, rpt) * src_f(env, t, b, rpt) +
+               src_f(env, t, c, rpt));
+         return;
+-    case 12: case 13: {     /* sel.f16/f32: b ? a : c */
++    case 12: case 13: {     /* sel.f16/f32: b >= 0 ? a : c */
++        /*
++         * A sign test, not a zero test: Qualcomm's compiler turns a
++         * condition into 0 (true) or -1 (false) for sel.f.  Mesa only
++         * emits sel.b.
++         */
+         float cond = src_f(env, t, b, rpt);
+-        const Ir3Src *s = cond != 0.0f ? a : c;
++        const Ir3Src *s = cond >= 0.0f ? a : c;
+ 
+         dst_f(t, d, h, op->sat, src_f(env, t, s, rpt));
+         return;
+@@ -1455,6 +1500,11 @@ static void exec_bary(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+     float i, j, v;
+     int vl;
+ 
++    /* (r) on an immediate location steps it too (bary.f only) */
++    if (op->src[0].kind == IR3_SRC_IMMED && (op->src[0].flags & IR3_SF_R)) {
++        loc += rpt;
++    }
++
+     if (!pr) {
+         dst_f(t, op->dst + rpt, op->dst_half, false, 0.0f);
+         return;
+@@ -1489,11 +1539,10 @@ static int32_t coord_i(Ir3Thread *t, int idx, bool full)
+     return full ? (int32_t)t->r[idx] : (int16_t)t->h[idx];
+ }
+ 
++/* component c goes to register dst + c; wrmask skips, it does not pack */
+ static void tex_write(Ir3Thread *t, const Ir3Op *op, const uint32_t *v,
+                       bool is_int)
+ {
+-    int k = 0;
+-
+     for (int c = 0; c < 4; c++) {
+         if (!(op->wrmask & (1 << c))) {
+             continue;
+@@ -1501,11 +1550,10 @@ static void tex_write(Ir3Thread *t, const Ir3Op *op, const uint32_t *v,
+         if (op->dst_half) {
+             uint32_t x = is_int ? (v[c] & 0xffff) :
+                          a3xx_f32_to_f16(a3xx_uif(v[c]));
+-            dst_write(t, op->dst + k, true, x);
++            dst_write(t, op->dst + c, true, x);
+         } else {
+-            dst_write(t, op->dst + k, false, v[c]);
++            dst_write(t, op->dst + c, false, v[c]);
+         }
+-        k++;
+     }
+ }
+ 
+@@ -1759,6 +1807,7 @@ void ir3_run(Ir3Env *env, const Ir3Program *prog, Ir3Thread *th, int n)
+         th[i].pc = 0;
+         th[i].done = false;
+         th[i].killed = false;
++        th[i].npend = -1;
+     }
+ 
+     for (;;) {
+@@ -1884,36 +1933,28 @@ void ir3_run(Ir3Env *env, const Ir3Program *prog, Ir3Thread *th, int n)
+         case 1:
+             for (int i = 0; i < n; i++) {
+                 if (mask[i]) {
+-                    for (int r = 0; r <= op->repeat; r++) {
+-                        exec_cat1(env, &th[i], op, r);
+-                    }
++                    exec_repeated(env, &th[i], op, exec_cat1);
+                 }
+             }
+             break;
+         case 2:
+             for (int i = 0; i < n; i++) {
+                 if (mask[i]) {
+-                    for (int r = 0; r <= op->repeat; r++) {
+-                        exec_cat2(env, &th[i], op, r);
+-                    }
++                    exec_repeated(env, &th[i], op, exec_cat2);
+                 }
+             }
+             break;
+         case 3:
+             for (int i = 0; i < n; i++) {
+                 if (mask[i]) {
+-                    for (int r = 0; r <= op->repeat; r++) {
+-                        exec_cat3(env, &th[i], op, r);
+-                    }
++                    exec_repeated(env, &th[i], op, exec_cat3);
+                 }
+             }
+             break;
+         case 4:
+             for (int i = 0; i < n; i++) {
+                 if (mask[i]) {
+-                    for (int r = 0; r <= op->repeat; r++) {
+-                        exec_cat4(env, &th[i], op, r);
+-                    }
++                    exec_repeated(env, &th[i], op, exec_cat4);
+                 }
+             }
+             break;

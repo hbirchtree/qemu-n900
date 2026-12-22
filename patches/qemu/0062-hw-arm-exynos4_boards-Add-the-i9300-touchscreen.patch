@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:28:21 +0100
+Subject: [PATCH] hw/arm/exynos4_boards: Add the i9300 touchscreen
+
+The mainline device tree of the Galaxy S III describes a MELFAS MMS114
+compatible touchscreen at 0x48 on I2C 3 with its interrupt on gpm2-3.
+Add it, so the pointer in QEMU's window works as a finger on the
+screen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig          | 1 +
+ hw/arm/exynos4_boards.c | 5 +++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 3c7b300..d9c3511 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -65,6 +65,7 @@ config EXYNOS4
+     select MAX77693
+     select MAX17047
+     select MALI400
++    select MMS114
+     select PL310 # cache controller
+     select UNIMP
+     select PTIMER
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index bbf92d8..7ff90aa 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -297,6 +297,11 @@ static void i9300_init(MachineState *machine)
+     i2c_slave_create_simple(soc->i2c[I9300_PMIC_I2C_BUS], "max77686-rtc",
+                             I9300_PMIC_RTC_I2C_ADDR);
+ 
++    /* Touchscreen on I2C 3, interrupt on gpm2-3 (falling edge) */
++    dev = DEVICE(i2c_slave_create_simple(soc->i2c[3], "mms114", 0x48));
++    qdev_connect_gpio_out_named(dev, "irq", 0,
++                                exynos4412_gpio_in(soc, 1, "gpm2", 3));
++
+     /* Charger PMIC with the micro-USB switch; interrupt on gpx1-5 */
+     bus = i9300_gpio_i2c(soc, &i9300_i2c_if_pmic);
+     dev = DEVICE(i2c_slave_create_simple(bus, "max77693", 0x66));

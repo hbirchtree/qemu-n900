@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:39:38 +0100
+Subject: [PATCH] hw/timer/qcom_kpss_timer: The watchdog bites
+
+The watchdog counts on the 32 kHz sleep clock from its last reset while
+enabled and restarts the system at the bite time.  Linux 3.4 pets it
+every 10 s (bite after 17 s) and falls back to it when PS_HOLD did not
+restart the system; mainline restarts through it.  The bark goes to the
+secure world, which is not modelled.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst        |  2 ++
+ hw/timer/qcom_kpss_timer.c         | 49 +++++++++++++++++++++++++++---
+ include/hw/timer/qcom_kpss_timer.h |  4 ++-
+ 3 files changed, 50 insertions(+), 5 deletions(-)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 842eb5a..6c0f634 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -48,6 +48,8 @@ Supported devices
+   notification light, whose colour at the moment is the machine property
+   ``light`` (``#rrggbb``)
+ * The pseudo random number generator
++* Restart and power off: PS_HOLD, which has the PM8921 restart or turn
++  off the system as Linux configured it, and the Krait watchdog's bite
+ * GSBI6 and GSBI7 UART DM serial ports
+ * IOMMUs of the multimedia cores (MSM IOMMU v1)
+ * MDP4 display processor with the DSI controller, PLL and PHY, showing
+diff --git a/hw/timer/qcom_kpss_timer.c b/hw/timer/qcom_kpss_timer.c
+index 226dd59..0d2a000 100644
+--- a/hw/timer/qcom_kpss_timer.c
++++ b/hw/timer/qcom_kpss_timer.c
+@@ -7,7 +7,10 @@
+  * banked window; all of them are also visible at per-core addresses.
+  * A timer counts up while enabled and raises its per-core interrupt
+  * (a PPI) when the count reaches the match value, optionally clearing
+- * the count to run periodically.
++ * the count to run periodically.  The watchdog counts on the sleep clock
++ * from its last reset and, while enabled, restarts the system when it
++ * reaches the bite time (its bark goes to the secure world, which is not
++ * modelled).
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+  *
+@@ -23,6 +26,7 @@
+ #include "qapi/error.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
++#include "system/runstate.h"
+ 
+ #define TMR_MATCH           0x0
+ #define TMR_COUNT           0x4
+@@ -37,6 +41,10 @@
+ #define DGT_CLK_CTL         0x34
+ #define WDT_BASE            0x38
+ #define WDT_END             0x5c
++#define WDT_RST             0x38
++#define WDT_EN              0x40
++#define WDT_BITE_TIME       0x5c
++#define WDT_REG(t, r)       ((t)->wdt[((r) - WDT_BASE) / 4])
+ #define TMR_STS             0x88
+ 
+ static uint64_t kpss_counter_now(QcomKpssCounter *c, int64_t now)
+@@ -107,6 +115,23 @@ static QcomKpssCounter *kpss_counter_at(QcomKpssCpuTimers *t, hwaddr offset,
+     return NULL;
+ }
+ 
++static void kpss_wdt_schedule(QcomKpssTimerState *s, QcomKpssCpuTimers *t)
++{
++    if (!(WDT_REG(t, WDT_EN) & 1) || !s->gpt_freq) {
++        timer_del(t->wdt_timer);
++        return;
++    }
++    timer_mod(t->wdt_timer, t->wdt_base_ns +
++              muldiv64(WDT_REG(t, WDT_BITE_TIME), NANOSECONDS_PER_SECOND,
++                       s->gpt_freq));
++}
++
++static void kpss_wdt_bite(void *opaque)
++{
++    qemu_log_mask(LOG_GUEST_ERROR, "qcom-kpss-timer: watchdog bite\n");
++    qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++}
++
+ static uint64_t kpss_timer_read_cpu(QcomKpssTimerState *s, int cpu,
+                                     hwaddr offset)
+ {
+@@ -181,7 +206,18 @@ static void kpss_timer_write_cpu(QcomKpssTimerState *s, int cpu,
+         return;
+     }
+     if (offset >= WDT_BASE && offset <= WDT_END) {
+-        t->wdt[(offset - WDT_BASE) / 4] = val;
++        if (offset == WDT_RST) {
++            if (val & 1) {
++                t->wdt_base_ns = now;
++            }
++        } else if (offset == WDT_EN && (val & 1) &&
++                   !(WDT_REG(t, WDT_EN) & 1)) {
++            t->wdt_base_ns = now;   /* starts counting when enabled */
++            WDT_REG(t, WDT_EN) = val;
++        } else {
++            t->wdt[(offset - WDT_BASE) / 4] = val;
++        }
++        kpss_wdt_schedule(s, t);
+         return;
+     }
+     qemu_log_mask(LOG_UNIMP, "%s: unimplemented write at 0x%" HWADDR_PRIx
+@@ -256,6 +292,8 @@ static void kpss_timer_reset(DeviceState *dev)
+ 
+         t->dgt_clk_ctl = 0;
+         memset(t->wdt, 0, sizeof(t->wdt));
++        timer_del(t->wdt_timer);
++        t->wdt_base_ns = 0;
+         for (j = 0; j < KPSS_NUM_COUNTERS; j++) {
+             QcomKpssCounter *c = &t->counter[j];
+ 
+@@ -297,6 +335,7 @@ static void kpss_timer_realize(DeviceState *dev, Error **errp)
+                                     c);
+             sysbus_init_irq(sbd, &t->irq[j]);
+         }
++        t->wdt_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, kpss_wdt_bite, t);
+         memory_region_init_io(&s->cpu_mem[i], OBJECT(s), &kpss_timer_cpu_ops,
+                               t, name, 0x100);
+         sysbus_init_mmio(sbd, &s->cpu_mem[i]);
+@@ -320,13 +359,15 @@ static const VMStateDescription vmstate_kpss_counter = {
+ 
+ static const VMStateDescription vmstate_kpss_cpu_timers = {
+     .name = "qcom-kpss-timer/cpu",
+-    .version_id = 1,
+-    .minimum_version_id = 1,
++    .version_id = 2,
++    .minimum_version_id = 2,
+     .fields = (const VMStateField[]) {
+         VMSTATE_STRUCT_ARRAY(counter, QcomKpssCpuTimers, KPSS_NUM_COUNTERS, 1,
+                              vmstate_kpss_counter, QcomKpssCounter),
+         VMSTATE_UINT32(dgt_clk_ctl, QcomKpssCpuTimers),
+         VMSTATE_UINT32_ARRAY(wdt, QcomKpssCpuTimers, 10),
++        VMSTATE_TIMER_PTR(wdt_timer, QcomKpssCpuTimers),
++        VMSTATE_INT64(wdt_base_ns, QcomKpssCpuTimers),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+diff --git a/include/hw/timer/qcom_kpss_timer.h b/include/hw/timer/qcom_kpss_timer.h
+index 36b451c..19255f9 100644
+--- a/include/hw/timer/qcom_kpss_timer.h
++++ b/include/hw/timer/qcom_kpss_timer.h
+@@ -40,7 +40,9 @@ typedef struct QcomKpssCounter {
+ typedef struct QcomKpssCpuTimers {
+     QcomKpssCounter counter[KPSS_NUM_COUNTERS];
+     uint32_t dgt_clk_ctl;
+-    uint32_t wdt[10];       /* watchdog registers, kept but not acted on */
++    uint32_t wdt[10];       /* watchdog registers */
++    QEMUTimer *wdt_timer;   /* the bite */
++    int64_t wdt_base_ns;    /* QEMU_CLOCK_VIRTUAL when last reset */
+     qemu_irq irq[KPSS_NUM_COUNTERS];
+ } QcomKpssCpuTimers;
+ 

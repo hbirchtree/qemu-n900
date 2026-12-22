@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:39:38 +0100
+Subject: [PATCH] hw/display/exynos4210_fimd: Don't abort on an unmapped frame
+ buffer
+
+A window base the guest points somewhere memory_region_find() finds no
+region for, such as an IOMMU address, hit an assertion.  Log it as a
+guest error and leave the window blank like the other failure paths do.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_fimd.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/hw/display/exynos4210_fimd.c b/hw/display/exynos4210_fimd.c
+index 6c062a2..a1129e2 100644
+--- a/hw/display/exynos4210_fimd.c
++++ b/hw/display/exynos4210_fimd.c
+@@ -1101,7 +1101,13 @@ static void fimd_update_memory_section(Exynos4210fimdState *s, unsigned win)
+     }
+ 
+     w->mem_section = memory_region_find(s->fbmem, fb_start_addr, w->fb_len);
+-    assert(w->mem_section.mr);
++    if (!w->mem_section.mr) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "FIMD: window %u framebuffer at 0x%08" HWADDR_PRIx
++                      " is not mapped\n",
++                      win, fb_start_addr);
++        goto error_return;
++    }
+     assert(w->mem_section.offset_within_address_space == fb_start_addr);
+     DPRINT_TRACE("Window %u framebuffer changed: address=0x%08x, len=0x%x\n",
+             win, fb_start_addr, w->fb_len);

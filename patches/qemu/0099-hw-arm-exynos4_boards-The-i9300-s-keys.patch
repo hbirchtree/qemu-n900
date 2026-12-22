@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:44:25 +0100
+Subject: [PATCH] hw/arm/exynos4_boards: The i9300's keys
+
+The Galaxy S III's power, volume and home keys are gpio-keys, active low:
+power on gpx2-7, volume up on gpx2-2, volume down on gpx3-3 and home on
+gpx0-1.  Drive them from QEMU's "power", "volumeup", "volumedown" and
+"home" keys, so that "sendkey power" in the monitor (or the QMP
+equivalent) wakes Android's screen.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4_boards.c | 49 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index 0bfff52..fc0b241 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -38,6 +38,7 @@
+ #include "hw/sd/sd.h"
+ #include "system/blockdev.h"
+ #include "hw/net/lan9118.h"
++#include "ui/input.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/irq.h"
+@@ -227,10 +228,29 @@ static const I9300GpioI2C i9300_i2c_if_pmic = { 1, "gpm2", 0, 1 };
+ /* i2c-10: MAX17047 fuel gauge */
+ static const I9300GpioI2C i9300_i2c_fuel = { 0, "gpf1", 5, 4 };
+ 
++/*
++ * The phone's keys are gpio-keys, active low: power on gpx2-7, volume up
++ * on gpx2-2, volume down on gpx3-3 and the home key on gpx0-1.  QEMU's
++ * "power", "volumeup", "volumedown" and "home" keys press them, e.g.
++ * "sendkey power" in the monitor.
++ */
++static const struct {
++    QKeyCode qcode;
++    const char *bank;
++    int pin;
++} i9300_keys[] = {
++    { Q_KEY_CODE_POWER, "gpx2", 7 },
++    { Q_KEY_CODE_VOLUMEUP, "gpx2", 2 },
++    { Q_KEY_CODE_VOLUMEDOWN, "gpx3", 3 },
++    { Q_KEY_CODE_HOME, "gpx0", 1 },
++};
++
+ typedef struct I9300MachineState {
+     MachineState parent_obj;
+ 
+     Exynos4412State soc;
++    qemu_irq key[ARRAY_SIZE(i9300_keys)];
++    QemuInputHandlerState *key_handler;
+     MemoryRegion dram;
+     struct arm_boot_info binfo;
+ } I9300MachineState;
+@@ -269,6 +289,25 @@ static I2CBus *i9300_gpio_i2c(Exynos4412State *soc, const I9300GpioI2C *bus)
+     return I2C_BUS(qdev_get_child_bus(dev, "i2c"));
+ }
+ 
++static void i9300_key_event(DeviceState *dev, QemuConsole *src,
++                            QemuInputEvent *evt)
++{
++    I9300MachineState *s = (I9300MachineState *)dev;
++    int qcode = qemu_input_linux_to_qcode(evt->key.key);
++
++    for (int i = 0; i < ARRAY_SIZE(i9300_keys); i++) {
++        if (i9300_keys[i].qcode == qcode) {
++            qemu_set_irq(s->key[i], !evt->key.down);
++        }
++    }
++}
++
++static const QemuInputHandler i9300_key_handler = {
++    .name = "i9300 keys",
++    .mask = INPUT_EVENT_MASK_KEY,
++    .event = i9300_key_event,
++};
++
+ static void i9300_init(MachineState *machine)
+ {
+     I9300MachineState *s = I9300_MACHINE(machine);
+@@ -316,6 +355,16 @@ static void i9300_init(MachineState *machine)
+     qdev_connect_gpio_out_named(dev, "alert", 0,
+                                 exynos4412_gpio_in(soc, 1, "gpx2", 3));
+ 
++    /* Keys, released */
++    for (int i = 0; i < ARRAY_SIZE(i9300_keys); i++) {
++        s->key[i] = exynos4412_gpio_in(soc, 1, i9300_keys[i].bank,
++                                       i9300_keys[i].pin);
++        qemu_set_irq(s->key[i], 1);
++    }
++    s->key_handler = qemu_input_handler_register((DeviceState *)s,
++                                                 &i9300_key_handler);
++    qemu_input_handler_activate(s->key_handler);
++
+     /* microSD slot; card detect on gpx3-4, active low */
+     di = drive_get(IF_SD, 0, 0);
+     if (di) {

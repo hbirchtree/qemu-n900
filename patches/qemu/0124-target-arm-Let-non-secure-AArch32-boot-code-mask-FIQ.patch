@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:52:21 +0100
+Subject: [PATCH] target/arm: Let non-secure AArch32 boot code mask FIQs and
+ aborts
+
+When QEMU starts an AArch32 guest in the non-secure world of a CPU with
+EL3, it sets SCR.NS but leaves SCR.FW and SCR.AW clear, so the guest
+cannot change CPSR.F or CPSR.A: Linux's attempts are ignored (and logged
+as guest errors).  Boot firmware for 32-bit Linux sets both bits, as
+does the TrustZone firmware on Qualcomm phones; do the same.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ target/arm/cpu.c | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 787e4dc..f137a77 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -778,6 +778,13 @@ void arm_emulate_firmware_reset(CPUState *cpustate, int target_el)
+ 
+         /* Put CPU into non-secure state */
+         env->cp15.scr_el3 |= SCR_NS;
++        if (!env->aarch64) {
++            /*
++             * Let the non-secure world mask FIQs and asynchronous aborts,
++             * as boot firmware does for an AArch32 Linux
++             */
++            env->cp15.scr_el3 |= SCR_FW | SCR_AW;
++        }
+         /* Set NSACR.{CP11,CP10} so NS can access the FPU */
+         env->cp15.nsacr |= R_NSACR_CP10_MASK | R_NSACR_CP11_MASK;
+     }

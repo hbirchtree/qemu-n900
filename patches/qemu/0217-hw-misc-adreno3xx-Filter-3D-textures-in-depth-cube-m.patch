@@ -1,0 +1,189 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:12:53 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Filter 3D textures in depth, cube maps
+ seamlessly
+
+3D textures with linear filtering blend two slices (6 bit weight, the
+slice coordinate scaled like the others and wrapped with WRAP_R); the
+model sampled the nearest slice.  Cube maps filter across faces as ES 3
+requires (unless TEX_SAMP_0 bit 24 turns it off): taps beyond a face's
+edge come from the neighbouring face, and taps beyond a corner are the
+mean of the three texels around it.  Against a Nexus 7: tex3d 248 -> 36
+differences (all by 1), cube_linear 60 -> 27 (by 1), cube_edges 146 ->
+40 (the rest near corners).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_tex.c | 127 +++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 119 insertions(+), 8 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 8b8c940..e486b84 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1473,6 +1473,67 @@ typedef struct SampState {
+     int samp;
+ } SampState;
+ 
++static int cube_face(const float *c, float *s, float *t, float *ma);
++
++/*
++ * Seamless cube filtering (ES 3; TEX_SAMP_0 bit 24 turns it off): a tap
++ * outside the face comes from the face next to it, through the direction
++ * of the texel's centre; a tap outside a corner is the mean of the three
++ * texels around it.
++ */
++static bool cube_tap(Ir3Env *env, const TexView *v, int l, int x, int y,
++                     int face, float out[4], uint32_t iout[4])
++{
++    int w = minify(v->width, l), h = minify(v->height, l);
++    bool xo = x < 0 || x >= w, yo = y < 0 || y >= h;
++    float sc, tc, dir[3], s, t, ma;
++    int f;
++
++    if (!xo && !yo) {
++        return false;
++    }
++    if (xo && yo) {
++        int cx = MIN(MAX(x, 0), w - 1), cy = MIN(MAX(y, 0), h - 1);
++        float a[4], b[4];
++        uint32_t ia[4];
++
++        fetch(env, v, l, cx, cy, face, out, iout);
++        cube_tap(env, v, l, x, cy, face, a, ia);
++        cube_tap(env, v, l, cx, y, face, b, ia);
++        for (int c = 0; c < 4; c++) {
++            out[c] = (out[c] + a[c] + b[c]) / 3;
++            iout[c] = a3xx_fui(out[c]);
++        }
++        return true;
++    }
++    sc = (x + 0.5f) / w * 2 - 1;
++    tc = (y + 0.5f) / h * 2 - 1;
++    switch (face) {
++    case 0:
++        dir[0] = 1; dir[1] = -tc; dir[2] = -sc;
++        break;
++    case 1:
++        dir[0] = -1; dir[1] = -tc; dir[2] = sc;
++        break;
++    case 2:
++        dir[0] = sc; dir[1] = 1; dir[2] = tc;
++        break;
++    case 3:
++        dir[0] = sc; dir[1] = -1; dir[2] = -tc;
++        break;
++    case 4:
++        dir[0] = sc; dir[1] = -tc; dir[2] = 1;
++        break;
++    default:
++        dir[0] = -sc; dir[1] = -tc; dir[2] = -1;
++        break;
++    }
++    f = cube_face(dir, &s, &t, &ma);
++    fetch(env, v, l, MIN(MAX((int)floorf(s * w), 0), w - 1),
++          MIN(MAX((int)floorf(t * h), 0), h - 1), f, out, iout);
++    return true;
++}
++
+ static void texel_wrapped(Ir3Env *env, const TexView *v, const SampState *ss,
+                           int l, int x, int y, int z, float out[4],
+                           uint32_t iout[4])
+@@ -1480,6 +1541,11 @@ static void texel_wrapped(Ir3Env *env, const TexView *v, const SampState *ss,
+     int w = minify(v->width, l), h = minify(v->height, l);
+     int ws = (ss->s0 >> 6) & 7, wt = (ss->s0 >> 9) & 7;
+ 
++    if (v->type == 2 && !(ss->s0 & (1u << 24)) &&
++        cube_tap(env, v, l, x, y, z, out, iout)) {
++        return;
++    }
++
+     x = wrap_coord(x, w, ws);
+     y = v->type == 0 ? 0 : wrap_coord(y, h, wt);
+     if (x < 0 || y < 0) {
+@@ -1683,6 +1749,50 @@ static void sample_level(Ir3Env *env, const TexView *v, const SampState *ss,
+     }
+ }
+ 
++/*
++ * A level of a 3D texture: linear filtering blends two slices (with a
++ * 6 bit weight, like the other axes); the slice coordinate scales by the
++ * base depth over 2^level and wraps with WRAP_R.  Other textures sample
++ * their layer or face z.
++ */
++static void sample_level_r(Ir3Env *env, const TexView *v,
++                           const SampState *ss, int l, float s, float t,
++                           float r, int z, bool linear, const int *offs,
++                           bool shadow, float ref, uint32_t cfunc, int gather,
++                           float out[4], uint32_t iout[4])
++{
++    int d, wr, z0, k;
++    float fz, r0[4], r1[4];
++    uint32_t i1[4];
++
++    if (v->type != 3) {
++        sample_level(env, v, ss, l, s, t, z, linear, offs, shadow, ref,
++                     cfunc, gather, out, iout);
++        return;
++    }
++    d = minify(MAX(v->depth, 1), l);
++    wr = (ss->s0 >> 12) & 7;
++    fz = r * ldexpf(MAX(v->depth, 1), -l);
++    if (!linear) {
++        z = wrap_coord((int)floorf(fz) + offs[2], d, wr == 3 ? 1 : wr);
++        sample_level(env, v, ss, l, s, t, z, linear, offs, shadow, ref,
++                     cfunc, gather, out, iout);
++        return;
++    }
++    fz -= 0.5f;
++    z0 = (int)floorf(fz);
++    k = (int)((fz - z0) * 64);
++    sample_level(env, v, ss, l, s, t,
++                 wrap_coord(z0 + offs[2], d, wr == 3 ? 1 : wr), linear,
++                 offs, shadow, ref, cfunc, gather, r0, iout);
++    sample_level(env, v, ss, l, s, t,
++                 wrap_coord(z0 + 1 + offs[2], d, wr == 3 ? 1 : wr), linear,
++                 offs, shadow, ref, cfunc, gather, r1, i1);
++    for (int c = 0; c < 4; c++) {
++        out[c] = r0[c] + (r1[c] - r0[c]) * (k / 64.0f);
++    }
++}
++
+ static int cube_face(const float *c, float *s, float *t, float *ma)
+ {
+     float x = c[0], y = c[1], z = c[2];
+@@ -1815,12 +1925,13 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+         if (v.levels > 1 && lambda > 0) {
+             l = mip_lin ? 0 : (int)floorf(lambda + 0.5f);
+         }
+-        sample_level(env, &v, &ss, MIN(l, v.levels - 1), s, t, z, lin, offs,
+-                     shadow, shadow_ref, cfunc, gather, res, ires);
++        sample_level_r(env, &v, &ss, MIN(l, v.levels - 1), s, t, coord[2],
++                       z, lin, offs, shadow, shadow_ref, cfunc, gather, res,
++                       ires);
+     } else if (!mip_lin) {
+         int l = MIN((int)floorf(lambda + 0.5f), v.levels - 1);
+-        sample_level(env, &v, &ss, l, s, t, z, min_lin, offs, shadow,
+-                     shadow_ref, cfunc, gather, res, ires);
++        sample_level_r(env, &v, &ss, l, s, t, coord[2], z, min_lin, offs,
++                       shadow, shadow_ref, cfunc, gather, res, ires);
+     } else {
+         int l0 = MIN((int)floorf(lambda), v.levels - 1);
+         int l1 = MIN(l0 + 1, v.levels - 1);
+@@ -1828,10 +1939,10 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+         float r0[4], r1[4];
+         uint32_t i0[4], i1[4];
+ 
+-        sample_level(env, &v, &ss, l0, s, t, z, min_lin, offs, shadow,
+-                     shadow_ref, cfunc, gather, r0, i0);
+-        sample_level(env, &v, &ss, l1, s, t, z, min_lin, offs, shadow,
+-                     shadow_ref, cfunc, gather, r1, i1);
++        sample_level_r(env, &v, &ss, l0, s, t, coord[2], z, min_lin, offs,
++                       shadow, shadow_ref, cfunc, gather, r0, i0);
++        sample_level_r(env, &v, &ss, l1, s, t, coord[2], z, min_lin, offs,
++                       shadow, shadow_ref, cfunc, gather, r1, i1);
+         for (int c = 0; c < 4; c++) {
+             if (filter_8bit(&v) && !shadow) {
+                 res[c] = lerp_f16(r0[c] * 255, r1[c] * 255, f) / 255;

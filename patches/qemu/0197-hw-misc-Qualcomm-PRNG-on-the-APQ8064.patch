@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:11:43 +0100
+Subject: [PATCH] hw/misc: Qualcomm PRNG, on the APQ8064
+
+The APQ8064's pseudo random number generator at 0x1a500000: a FIFO of
+random words (from QEMU's guest random source, so -seed applies) whose
+status always reports data.  Android 4.4's init fills the kernel's
+entropy pool from /dev/hw_random first thing; with no PRNG the read
+never ended and init went no further.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig        |   1 +
+ hw/arm/qcom-apq8064.c |   4 ++
+ hw/misc/Kconfig       |   3 +
+ hw/misc/meson.build   |   1 +
+ hw/misc/qcom_prng.c   | 130 ++++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 139 insertions(+)
+ create mode 100644 hw/misc/qcom_prng.c
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6c86cc3..b1831ec 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -376,6 +376,7 @@ config QCOM_APQ8064
+     select QCOM_BAM
+     select QCOM_HSUSB
+     select QCOM_QUP_I2C
++    select QCOM_PRNG
+     select BQ27541
+     select SMB345
+ 
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 3dd4607..6f36b51 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -81,6 +81,7 @@
+ #define APQ8064_SPI_SDCC1_BAM   98
+ #define APQ8064_USB1            0x12500000
+ #define APQ8064_GSBI1_QUP       0x12460000
++#define APQ8064_PRNG            0x1a500000
+ #define APQ8064_SPI_GSBI1_QUP   194
+ #define APQ8064_SPI_USB1        100
+ #define APQ8064_SPI_GPU         80
+@@ -693,6 +694,9 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->sdcc1), 0,
+                        apq8064_spi(s, APQ8064_SPI_SDCC1));
+ 
++    /* the random number generator (Android 4.4's init reads it) */
++    sysbus_create_simple("qcom-prng", APQ8064_PRNG, NULL);
++
+     /* GSBI1's QUP as an I2C controller (the board's devices go on it) */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->qup1), errp)) {
+         return;
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 10bbd86..cd88669 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -299,6 +299,9 @@ config QCOM_APQ8064_CLK
+ config QCOM_RPM
+     bool
+ 
++config QCOM_PRNG
++    bool
++
+ config BQ27541
+     bool
+     depends on I2C
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index aac6412..00f8757 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -198,3 +198,4 @@ system_ss.add(when: 'CONFIG_SBSA_REF', if_true: files('sbsa_ec.c'))
+ system_ss.add(when: 'CONFIG_LASI', if_true: files('lasi.c'))
+ system_ss.add(when: 'CONFIG_BQ27541', if_true: files('bq27541.c'))
+ system_ss.add(when: 'CONFIG_SMB345', if_true: files('smb345.c'))
++system_ss.add(when: 'CONFIG_QCOM_PRNG', if_true: files('qcom_prng.c'))
+diff --git a/hw/misc/qcom_prng.c b/hw/misc/qcom_prng.c
+new file mode 100644
+index 0000000..732c141
+--- /dev/null
++++ b/hw/misc/qcom_prng.c
+@@ -0,0 +1,130 @@
++/*
++ * Qualcomm pseudo random number generator (PRNG)
++ *
++ * A FIFO of random words with a "data available" status bit, behind an
++ * enable bit and LFSR configuration that Linux sets up.  The data come
++ * from QEMU's guest random source, so -seed makes them repeatable.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qemu/guest-random.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_PRNG "qcom-prng"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomPrngState, QCOM_PRNG)
++
++#define PRNG_DATA_OUT       0x000
++#define PRNG_STATUS         0x004
++#define PRNG_STATUS_DATA    BIT(0)
++#define PRNG_LFSR_CFG       0x100
++#define PRNG_CONFIG         0x104
++#define PRNG_SIZE           0x200
++
++struct QcomPrngState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t lfsr_cfg;
++    uint32_t config;
++};
++
++static uint64_t qcom_prng_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomPrngState *s = opaque;
++    uint32_t v;
++
++    switch (offset) {
++    case PRNG_DATA_OUT:
++        qemu_guest_getrandom_nofail(&v, sizeof(v));
++        return v;
++    case PRNG_STATUS:
++        return PRNG_STATUS_DATA;
++    case PRNG_LFSR_CFG:
++        return s->lfsr_cfg;
++    case PRNG_CONFIG:
++        return s->config;
++    default:
++        return 0;
++    }
++}
++
++static void qcom_prng_write(void *opaque, hwaddr offset, uint64_t value,
++                            unsigned size)
++{
++    QcomPrngState *s = opaque;
++
++    switch (offset) {
++    case PRNG_LFSR_CFG:
++        s->lfsr_cfg = value;
++        break;
++    case PRNG_CONFIG:
++        s->config = value;
++        break;
++    }
++}
++
++static const MemoryRegionOps qcom_prng_ops = {
++    .read = qcom_prng_read,
++    .write = qcom_prng_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_prng_reset(DeviceState *dev)
++{
++    QcomPrngState *s = QCOM_PRNG(dev);
++
++    s->lfsr_cfg = 0;
++    s->config = 0;
++}
++
++static void qcom_prng_init(Object *obj)
++{
++    QcomPrngState *s = QCOM_PRNG(obj);
++
++    memory_region_init_io(&s->iomem, obj, &qcom_prng_ops, s, TYPE_QCOM_PRNG,
++                          PRNG_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static const VMStateDescription vmstate_qcom_prng = {
++    .name = TYPE_QCOM_PRNG,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(lfsr_cfg, QcomPrngState),
++        VMSTATE_UINT32(config, QcomPrngState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void qcom_prng_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, qcom_prng_reset);
++    dc->vmsd = &vmstate_qcom_prng;
++}
++
++static const TypeInfo qcom_prng_info = {
++    .name = TYPE_QCOM_PRNG,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomPrngState),
++    .instance_init = qcom_prng_init,
++    .class_init = qcom_prng_class_init,
++};
++
++static void qcom_prng_register_types(void)
++{
++    type_register_static(&qcom_prng_info);
++}
++
++type_init(qcom_prng_register_types)

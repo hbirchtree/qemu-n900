@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:42:37 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Reserve the Adreno 320 GPU slot
+
+Name the GPU's register range (0x04300000, 128 KiB) and its interrupt
+(SPI 80) and describe what a GPU model connects to: the GFX3D IOMMU for
+its memory accesses, MMCC branches for its clocks and the MMCC GFX3D
+footswitch output for its power.  Until there is a model, the range is
+an unimplemented device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index b224fe2..f235009 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -52,7 +52,9 @@
+ #define APQ8064_QFPROM          0x00700000
+ #define APQ8064_GCC             0x00900000
+ #define APQ8064_MMCC            0x04000000
+-#define APQ8064_DSI              0x04700000
++#define APQ8064_GPU             0x04300000
++#define APQ8064_GPU_SIZE        0x20000
++#define APQ8064_DSI             0x04700000
+ #define APQ8064_MDP             0x05100000
+ #define APQ8064_MMSS_SFPB       0x05700000
+ #define APQ8064_SPS_SIC         0x12100000
+@@ -71,6 +73,7 @@
+ #define APQ8064_SPI_RPM_WAKEUP  22
+ #define APQ8064_SPI_TLMM        16
+ #define APQ8064_SPI_SDCC1       104
++#define APQ8064_SPI_GPU         80
+ #define APQ8064_SPI_MDP         75
+ #define APQ8064_SPI_DSI         82
+ 
+@@ -562,6 +565,16 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->dsi), 0,
+                        apq8064_spi(s, APQ8064_SPI_DSI));
+ 
++    /*
++     * GPU: Adreno 320 (Linux's "qcom,adreno-320.2") at 0x04300000 with its
++     * interrupt on SPI 80.  It fetches through the GFX3D IOMMU (bus master
++     * IDs 0-31 all map to one context in Linux), its clocks are MMCC
++     * branches and its power the MMCC GFX3D footswitch ("power" output
++     * QCOM_APQ8064_MMCC_POWER_GFX3D).  The GPU itself is not modelled yet:
++     * its registers read as zero, and the Adreno model connects here.
++     */
++    create_unimplemented_device("apq8064.gpu", APQ8064_GPU, APQ8064_GPU_SIZE);
++
+     /* Plain register files: settings that only need to read back */
+     apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
+     apq8064_ram(s, &s->imem, "apq8064.imem", APQ8064_IMEM, 0x1000);

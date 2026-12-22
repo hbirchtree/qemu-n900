@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:48:35 +0100
+Subject: [PATCH] hw/arm/asusflo: Use the machine number of the stock kernels
+
+Google's Linux 3.4 kernels for the Nexus 7 (2013) register the board as
+"QCT APQ8064 FLO" with machine number 7801 (MACH_APQ8064_FLO); pass that
+in the ATAGs rather than a made-up number.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index 60a2817..a4152b2 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -24,8 +24,8 @@
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/sd/sd.h"
+ 
+-/* Linux machine number of the Nexus 7 (2013), for ATAG boots */
+-#define ASUSFLO_BOARD_ID    4392
++/* Machine number of the Nexus 7 (2013) in its Linux 3.4 kernels (ATAGs) */
++#define ASUSFLO_BOARD_ID    7801
+ 
+ #define ASUSFLO_SMEM_SIZE   (2 * MiB)
+ 

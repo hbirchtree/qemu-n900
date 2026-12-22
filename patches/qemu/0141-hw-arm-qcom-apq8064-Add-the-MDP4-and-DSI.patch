@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:32:58 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add the MDP4 and DSI
+
+Map the MDP4 at 0x05100000 (SPI 75), fetching through MDP IOMMU port 0,
+and the DSI block at 0x04700000 (SPI 82).  Linux's msm DRM driver binds
+the display, the JDI panel of the Nexus 7 and the GPU; modetest shows
+its test pattern on the 1200x1920 panel:
+
+  [drm:mdp4_kms_init] MDP4 version v4.2
+  [drm] Initialized msm 1.13.0 for 5100000.display-controller on minor 0
+  modetest -M msm -s 46:1200x1920
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |  1 +
+ hw/arm/qcom-apq8064.c         | 20 ++++++++++++++++++++
+ include/hw/arm/qcom-apq8064.h |  4 ++++
+ 3 files changed, 25 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 3b28ffe..95e4c79 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -370,6 +370,7 @@ config QCOM_APQ8064
+     select QCOM_PM8XXX
+     select QCOM_SDCC
+     select QCOM_MSM_IOMMU
++    select QCOM_MDP4
+ 
+ config ALLWINNER_H3
+     bool
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 39b21e3..b224fe2 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -52,6 +52,8 @@
+ #define APQ8064_QFPROM          0x00700000
+ #define APQ8064_GCC             0x00900000
+ #define APQ8064_MMCC            0x04000000
++#define APQ8064_DSI              0x04700000
++#define APQ8064_MDP             0x05100000
+ #define APQ8064_MMSS_SFPB       0x05700000
+ #define APQ8064_SPS_SIC         0x12100000
+ #define APQ8064_SDCC1           0x12400000
+@@ -69,6 +71,8 @@
+ #define APQ8064_SPI_RPM_WAKEUP  22
+ #define APQ8064_SPI_TLMM        16
+ #define APQ8064_SPI_SDCC1       104
++#define APQ8064_SPI_MDP         75
++#define APQ8064_SPI_DSI         82
+ 
+ /* TLMM GPIOs carrying the PMIC interrupts (active low) */
+ #define APQ8064_GPIO_PM8921_IRQ 74
+@@ -356,6 +360,8 @@ static void apq8064_init(Object *obj)
+         object_initialize_child(obj, name, &s->iommu[i],
+                                 TYPE_QCOM_MSM_IOMMU);
+     }
++    object_initialize_child(obj, "mdp", &s->mdp, TYPE_QCOM_MDP4);
++    object_initialize_child(obj, "dsi", &s->dsi, TYPE_QCOM_DSI);
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -542,6 +548,20 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+         sysbus_connect_irq(sbd, 1, apq8064_spi(s, apq8064_iommu[i].spi[1]));
+     }
+ 
++    /* Display: MDP4 fetching through its IOMMU port 0, and DSI */
++    object_property_set_link(OBJECT(&s->mdp), "dma-memory",
++        OBJECT(&s->iommu[APQ8064_IOMMU_MDP_PORT0].iommu), &error_abort);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->mdp), errp) ||
++        !sysbus_realize(SYS_BUS_DEVICE(&s->dsi), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->mdp), 0, APQ8064_MDP);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->mdp), 0,
++                       apq8064_spi(s, APQ8064_SPI_MDP));
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->dsi), 0, APQ8064_DSI);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->dsi), 0,
++                       apq8064_spi(s, APQ8064_SPI_DSI));
++
+     /* Plain register files: settings that only need to read back */
+     apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
+     apq8064_ram(s, &s->imem, "apq8064.imem", APQ8064_IMEM, 0x1000);
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 7b2c73a..b467c5c 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -20,6 +20,8 @@
+ #include "hw/gpio/qcom_tlmm.h"
+ #include "hw/sd/qcom_sdcc.h"
+ #include "hw/misc/qcom_msm_iommu.h"
++#include "hw/display/qcom_mdp4.h"
++#include "hw/display/qcom_dsi.h"
+ #include "target/arm/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -71,6 +73,8 @@ struct QcomApq8064State {
+     QcomPm8xxxState pm8821;
+     QcomSdccState sdcc1;        /* eMMC */
+     QcomMsmIommuState iommu[APQ8064_NUM_IOMMU];
++    QcomMdp4State mdp;
++    QcomDsiState dsi;
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;

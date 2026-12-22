@@ -1,0 +1,87 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:13:25 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Convert vertex attributes as the hardware
+ does
+
+Measured against an Adreno 320 with transform feedback: 32 bit integer
+and 16.16 fixed attributes become floats with halfway cases rounded away
+from zero (C rounds them to even), and half float NaNs arrive as
+0x7fffffff whatever their payload.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 34 ++++++++++++++++++++++++++++++----
+ 1 file changed, 30 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index dab1e31..5d3357f 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -265,6 +265,32 @@ static A3xxVert *new_vert(A3xxJob *j)
+ /* ------------------------------------------------------------------ */
+ /* Vertex fetch                                                        */
+ 
++/*
++ * The vertex fetcher converts 32 bit integers to float rounding halfway
++ * cases away from zero (an Adreno 320 does; C rounds them to even).
++ */
++static float i2f_away(int64_t v)
++{
++    uint64_t a = v < 0 ? -v : v;
++    int e = 64 - clz64(a | 1) - 24;
++
++    if (e > 0) {
++        uint64_t m = a >> e;
++
++        if ((a & ((1ull << e) - 1)) >= (1ull << (e - 1))) {
++            m++;
++        }
++        a = m << e;
++    }
++    return v < 0 ? -(float)a : (float)a;
++}
++
++/* half float to float, NaNs as the fetcher makes them */
++static float f16_attr(uint16_t h)
++{
++    return (h & 0x7fff) > 0x7c00 ? a3xx_uif(0x7fffffff) : a3xx_f16_to_f32(h);
++}
++
+ static void vfmt_decode(uint32_t fmt, const uint8_t *p, bool is_int,
+                         uint32_t out[4], int *ncomp)
+ {
+@@ -288,13 +314,13 @@ static void vfmt_decode(uint32_t fmt, const uint8_t *p, bool is_int,
+     case 0x04: case 0x05: case 0x06: case 0x07:     /* 16 float */
+         n = fmt - 3;
+         for (int i = 0; i < n; i++) {
+-            f[i] = a3xx_f16_to_f32(lduw_le_p(p + 2 * i));
++            f[i] = f16_attr(lduw_le_p(p + 2 * i));
+         }
+         break;
+     case 0x08: case 0x09: case 0x0a: case 0x0b:     /* 32 fixed 16.16 */
+         n = fmt - 7;
+         for (int i = 0; i < n; i++) {
+-            f[i] = (int32_t)ldl_le_p(p + 4 * i) / 65536.0f;
++            f[i] = i2f_away((int32_t)ldl_le_p(p + 4 * i)) / 65536.0f;
+         }
+         break;
+     case 0x10: case 0x11: case 0x12: case 0x13:     /* 16 sint */
+@@ -327,14 +353,14 @@ static void vfmt_decode(uint32_t fmt, const uint8_t *p, bool is_int,
+         n = fmt - 0x1f;
+         for (int i = 0; i < n; i++) {
+             iv[i] = ldl_le_p(p + 4 * i);
+-            f[i] = iv[i];
++            f[i] = i2f_away(iv[i]);
+         }
+         break;
+     case 0x24: case 0x25: case 0x26: case 0x27:     /* 32 sint */
+         n = fmt - 0x23;
+         for (int i = 0; i < n; i++) {
+             iv[i] = ldl_le_p(p + 4 * i);
+-            f[i] = (int32_t)iv[i];
++            f[i] = i2f_away((int32_t)iv[i]);
+         }
+         break;
+     case 0x28: case 0x29: case 0x2a: case 0x2b:     /* 8 uint */

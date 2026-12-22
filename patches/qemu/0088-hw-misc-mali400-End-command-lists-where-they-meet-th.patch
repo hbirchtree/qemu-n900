@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:55:24 +0100
+Subject: [PATCH] hw/misc/mali400: End command lists where they meet the end
+ register
+
+The vertex shader and PLBU command processors stopped as soon as the read
+pointer went past the end address.  Mali's own driver chains its command
+buffers with jump commands, and once a frame's lists span more than one
+buffer a jump can land above the end address of the final buffer: the
+model then dropped every draw after that jump without a word, leaving
+most of a frame with a thousand draws unrendered.
+
+Stop only when the read pointer equals the end address, as the hardware
+does; the existing command count guards still catch runaway lists.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_gp.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index 6825058..a9ee4e2 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -681,7 +681,12 @@ static bool gp_run_vs(MaliCore *c, uint32_t start, uint32_t end,
+     uint32_t addr = start;
+     int guard = 0;
+ 
+-    while (addr < end && guard++ < 1000000) {
++    /*
++     * The list ends where the read pointer meets the end register, not
++     * anywhere past it: Mali's own driver chains its command buffers with
++     * jumps, and a jump may well land above the end of the last buffer.
++     */
++    while (addr != end && guard++ < 1000000) {
+         uint32_t lo = mali_ld32(m, addr);
+         uint32_t hi = mali_ld32(m, addr + 4);
+ 
+@@ -1269,7 +1274,8 @@ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+     pl.vp_right = pl.vp_top = 65535.0f;
+     pl.clip_gen = 1;
+ 
+-    while (ok && addr < end && guard++ < 4000000) {
++    /* as for the vertex shader list, only meeting the end register ends it */
++    while (ok && addr != end && guard++ < 4000000) {
+         uint32_t lo = mali_ld32(m, addr);
+         uint32_t hi = mali_ld32(m, addr + 4);
+ 

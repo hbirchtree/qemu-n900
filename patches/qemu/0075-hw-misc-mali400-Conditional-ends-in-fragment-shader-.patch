@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:12:46 +0100
+Subject: [PATCH] hw/misc/mali400: Conditional ends in fragment shader branches
+
+The model knew one special branch, Lima's unconditional discard
+(0x007f0003), and treated everything else as a jump.  Mali's own
+compiler emits branches with only bit 0 of the low nibble set and a
+target of 0, which as jumps loop forever: its external-texture shader,
+which SurfaceFlinger composes every layer with, has "if (uniform == 0)
+<bit 0>" right after sampling the first plane, and ran into the
+instruction limit for every fragment, so composition jobs timed out.
+
+Read the low two bits as actions under the branch condition: bit 0 ends
+the program (the output so far stands), bit 1 kills the fragment too.
+Lima's discard sets both with all conditions.  The external-texture
+shader then stops after the first sample for RGB buffers, whose flag
+uniform is 0, and runs on into the YUV conversion otherwise; with this
+reading SurfaceFlinger's output matches the layers it composes.  The
+meaning of bit 0 alone is inferred from that behaviour.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 63 ++++++++++++++++++++++++--------------------
+ 1 file changed, 35 insertions(+), 28 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 769143e..a459803 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -97,7 +97,7 @@ typedef struct PPInstr {
+     uint16_t t_index;
+ 
+     /* branch */
+-    bool b_discard;
++    bool b_end, b_kill;     /* end the program; kill the fragment too */
+     bool b_lt, b_eq, b_gt;
+     PPSclSrc b_a, b_b;
+     int32_t b_target;       /* word offset relative to this instruction */
+@@ -156,15 +156,12 @@ static bool pp_decode_instr(const uint32_t *w, int nwords, PPInstr *in)
+     in->stop = (ctrl >> 5) & 1;
+ 
+     for (int f = 0; f < F_NUM; f++) {
+-        uint64_t v, v2 = 0;
++        uint64_t v;
+ 
+         if (!(in->fields & (1 << f))) {
+             continue;
+         }
+         v = pp_bits(w, nwords, pos, MIN(pp_field_size[f], 64));
+-        if (pp_field_size[f] > 64) {
+-            v2 = pp_bits(w, nwords, pos + 64, pp_field_size[f] - 64);
+-        }
+         switch (f) {
+         case F_VARYING:
+             in->v_persp = v & 3;
+@@ -274,18 +271,24 @@ static bool pp_decode_instr(const uint32_t *w, int nwords, PPInstr *in)
+             }
+             break;
+         case F_BRANCH:
+-            if ((v & 0xffffffff) == 0x007f0003 && (v >> 32) == 0 &&
+-                (v2 & 0x1ff) == 0) {
+-                in->b_discard = true;
+-            } else {
+-                uint32_t t;
+-
+-                in->b_b.idx = (v >> 4) & 0x3f;
+-                in->b_a.idx = (v >> 10) & 0x3f;
+-                in->b_gt = (v >> 16) & 1;
+-                in->b_eq = (v >> 17) & 1;
+-                in->b_lt = (v >> 18) & 1;
+-                t = pp_bits(w, nwords, pos + 41, 27);
++            /*
++             * Bit 0 ends the program instead of jumping, bit 1 also kills
++             * the fragment, both under the branch condition.  Lima only
++             * emits the unconditional discard (0x007f0003: both bits, all
++             * conditions); Mali's own compiler uses a conditional end, e.g.
++             * its external-texture shader stops after the first sample when
++             * a uniform says the buffer is RGB rather than YUV.
++             */
++            in->b_end = v & 1;
++            in->b_kill = v & 2;
++            in->b_b.idx = (v >> 4) & 0x3f;
++            in->b_a.idx = (v >> 10) & 0x3f;
++            in->b_gt = (v >> 16) & 1;
++            in->b_eq = (v >> 17) & 1;
++            in->b_lt = (v >> 18) & 1;
++            if (!in->b_end) {
++                uint32_t t = pp_bits(w, nwords, pos + 41, 27);
++
+                 in->b_target = sextract32(t, 0, 27);
+             }
+             break;
+@@ -345,7 +348,7 @@ static PPProgram *pp_load_program(MaliMem *m, uint32_t addr)
+         PPInstr *in = &p->in[i];
+ 
+         in->b_target_idx = p->n;
+-        if ((in->fields & (1 << F_BRANCH)) && !in->b_discard) {
++        if ((in->fields & (1 << F_BRANCH)) && !in->b_end) {
+             uint32_t t = in->off + in->b_target;
+ 
+             for (int k = 0; k < p->n; k++) {
+@@ -1767,19 +1770,23 @@ static void pp_run_shader(PPState *st, PPQuad *q)
+                 continue;
+             }
+             if (in->fields & (1 << F_BRANCH)) {
+-                if (in->b_discard) {
+-                    q->killed[l] = true;
+-                    q->active[l] = false;
+-                    continue;
+-                } else {
++                bool take = in->b_lt && in->b_eq && in->b_gt;
++
++                if (!take) {
+                     float a = pp_read_scalar_raw(q, in, l, in->b_a.idx);
+                     float b = pp_read_scalar_raw(q, in, l, in->b_b.idx);
+-                    bool take = (in->b_lt && a < b) || (in->b_eq && a == b) ||
+-                                (in->b_gt && a > b);
+ 
+-                    if (take) {
+-                        next = in->b_target_idx;
+-                    }
++                    take = (in->b_lt && a < b) || (in->b_eq && a == b) ||
++                           (in->b_gt && a > b);
++                }
++                if (take && in->b_end) {
++                    /* the end of the program, and of the fragment too */
++                    q->killed[l] = in->b_kill;
++                    q->active[l] = false;
++                    continue;
++                }
++                if (take) {
++                    next = in->b_target_idx;
+                 }
+             }
+             if (in->stop && next == pc + 1) {

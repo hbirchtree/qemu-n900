@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:28 +0100
+Subject: [PATCH] hw/misc: Accept narrow accesses to the Exynos4412 ADC and TMU
+
+Mainline Linux's exynos_tmu reads TRIMINFO with a byte load, which hit
+an external abort because the TMU took only 32-bit accesses, and the
+kernel died in exynos_tmu_initialize.  Let both new devices accept 8 and
+16-bit accesses and have the memory core widen them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos4412_adc.c | 4 ++++
+ hw/misc/exynos4412_tmu.c | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/hw/misc/exynos4412_adc.c b/hw/misc/exynos4412_adc.c
+index 124a6b3..02e6360 100644
+--- a/hw/misc/exynos4412_adc.c
++++ b/hw/misc/exynos4412_adc.c
+@@ -132,6 +132,10 @@ static const MemoryRegionOps exynos4412_adc_ops = {
+     .write = exynos4412_adc_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
+         .min_access_size = 4,
+         .max_access_size = 4,
+     },
+diff --git a/hw/misc/exynos4412_tmu.c b/hw/misc/exynos4412_tmu.c
+index 7642a73..d159c19 100644
+--- a/hw/misc/exynos4412_tmu.c
++++ b/hw/misc/exynos4412_tmu.c
+@@ -139,6 +139,10 @@ static const MemoryRegionOps exynos4412_tmu_ops = {
+     .write = exynos4412_tmu_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .impl = {
+         .min_access_size = 4,
+         .max_access_size = 4,
+     },

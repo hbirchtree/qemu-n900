@@ -1,0 +1,313 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:39:49 +0100
+Subject: [PATCH] hw/misc: Add Exynos4412 power management unit
+
+A register file for the PMU at 0x10020000 with what Linux relies on:
+
+ - writing LOCAL_PWR_EN to ARM_CORE<n>_CONFIGURATION powers the core
+   up; it starts from its reset vector as on hardware, and the matching
+   STATUS register follows the configuration;
+ - power domain STATUS registers follow their CONFIGURATION at once;
+ - SWRESET resets the system, clearing the PS_HOLD data bit powers it
+   off.
+
+Only the boot core and all power domains are on out of reset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos4412_pmu.c         | 218 +++++++++++++++++++++++++++++++
+ hw/misc/meson.build              |   3 +-
+ hw/misc/trace-events             |   4 +
+ include/hw/misc/exynos4412_pmu.h |  30 +++++
+ 4 files changed, 254 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/exynos4412_pmu.c
+ create mode 100644 include/hw/misc/exynos4412_pmu.h
+
+diff --git a/hw/misc/exynos4412_pmu.c b/hw/misc/exynos4412_pmu.c
+new file mode 100644
+index 0000000..769de78
+--- /dev/null
++++ b/hw/misc/exynos4412_pmu.c
+@@ -0,0 +1,218 @@
++/*
++ * Samsung Exynos4412 power management unit
++ *
++ * A register file with the behaviour Linux relies on:
++ *  - ARM_CORE<n>_CONFIGURATION powers a core up; the matching STATUS
++ *    register follows, and a core that was off starts from its reset
++ *    vector (the boot ROM), as on hardware;
++ *  - power domain STATUS registers follow their CONFIGURATION;
++ *  - SWRESET resets the system, clearing PS_HOLD powers it off.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "system/runstate.h"
++#include "target/arm/arm-powerctl.h"
++#include "hw/misc/exynos4412_pmu.h"
++#include "trace.h"
++
++#define PMU_SWRESET             0x0400
++#define PMU_ARM_CORE_CONFIG(n)  (0x2000 + 0x80 * (n))
++#define PMU_ARM_CORE_STATUS(n)  (0x2004 + 0x80 * (n))
++#define PMU_CORE_LOCAL_PWR_EN   0x3
++#define PMU_PS_HOLD_CONTROL     0x330c
++#define PMU_PS_HOLD_DATA        BIT(8)
++#define PMU_PD_FIRST            0x3c00
++#define PMU_PD_LAST             0x3d00  /* GPS alive */
++#define PMU_PD_STRIDE           0x20
++#define PMU_PD_LOCAL_PWR_EN     0x7
++
++static bool exynos4412_pmu_is_pd(hwaddr offset)
++{
++    return offset >= PMU_PD_FIRST && offset <= PMU_PD_LAST + 4 &&
++           (offset % PMU_PD_STRIDE) <= 4;
++}
++
++static uint64_t exynos4412_pmu_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    Exynos4412PmuState *s = opaque;
++    uint32_t val = s->reg[offset >> 2];
++
++    trace_exynos4412_pmu_read(offset, val);
++    return val;
++}
++
++static void exynos4412_pmu_core_config(Exynos4412PmuState *s, int core,
++                                       uint32_t val)
++{
++    uint64_t mpidr = s->mp_affinity_base | core;
++    uint32_t *status = &s->reg[PMU_ARM_CORE_STATUS(core) >> 2];
++
++    if ((val & PMU_CORE_LOCAL_PWR_EN) == PMU_CORE_LOCAL_PWR_EN) {
++        if ((*status & PMU_CORE_LOCAL_PWR_EN) != PMU_CORE_LOCAL_PWR_EN) {
++            int ret = arm_set_cpu_on_and_reset(mpidr);
++
++            if (ret != QEMU_ARM_POWERCTL_RET_SUCCESS &&
++                ret != QEMU_ARM_POWERCTL_ALREADY_ON) {
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "%s: cannot power up core %d (%d)\n",
++                              __func__, core, ret);
++            }
++        }
++    }
++    /*
++     * Powering a core down only takes effect once it executes WFI on
++     * hardware; Linux parks it in a WFI loop of its own, so the core is
++     * left running and only the status changes.
++     */
++    *status = (*status & ~PMU_CORE_LOCAL_PWR_EN) |
++              (val & PMU_CORE_LOCAL_PWR_EN);
++}
++
++static void exynos4412_pmu_write(void *opaque, hwaddr offset,
++                                 uint64_t val, unsigned size)
++{
++    Exynos4412PmuState *s = opaque;
++    int core;
++
++    trace_exynos4412_pmu_write(offset, val);
++
++    switch (offset) {
++    case PMU_SWRESET:
++        if (val & 1) {
++            qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
++        }
++        break;
++    case PMU_PS_HOLD_CONTROL:
++        if (!(val & PMU_PS_HOLD_DATA)) {
++            qemu_system_shutdown_request(SHUTDOWN_CAUSE_GUEST_SHUTDOWN);
++        }
++        break;
++    case PMU_ARM_CORE_STATUS(0):
++    case PMU_ARM_CORE_STATUS(1):
++    case PMU_ARM_CORE_STATUS(2):
++    case PMU_ARM_CORE_STATUS(3):
++        /* Read-only, apart from wakeup bits we do not model */
++        return;
++    case PMU_ARM_CORE_CONFIG(0):
++    case PMU_ARM_CORE_CONFIG(1):
++    case PMU_ARM_CORE_CONFIG(2):
++    case PMU_ARM_CORE_CONFIG(3):
++        core = (offset - PMU_ARM_CORE_CONFIG(0)) / 0x80;
++        if (core < s->num_cpu) {
++            exynos4412_pmu_core_config(s, core, val);
++        }
++        break;
++    default:
++        if (exynos4412_pmu_is_pd(offset)) {
++            if (offset % PMU_PD_STRIDE == 4) {
++                return;     /* status is read-only */
++            }
++            /* Power domains switch at once */
++            s->reg[(offset + 4) >> 2] = val & PMU_PD_LOCAL_PWR_EN;
++        }
++        break;
++    }
++    s->reg[offset >> 2] = val;
++}
++
++static const MemoryRegionOps exynos4412_pmu_ops = {
++    .read = exynos4412_pmu_read,
++    .write = exynos4412_pmu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4412_pmu_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4412PmuState *s = EXYNOS4412_PMU(obj);
++    hwaddr pd;
++
++    memset(s->reg, 0, sizeof(s->reg));
++
++    /* Only the boot core runs out of reset */
++    s->reg[PMU_ARM_CORE_CONFIG(0) >> 2] = PMU_CORE_LOCAL_PWR_EN;
++    s->reg[PMU_ARM_CORE_STATUS(0) >> 2] = PMU_CORE_LOCAL_PWR_EN;
++
++    /* The boot loader leaves every power domain on */
++    for (pd = PMU_PD_FIRST; pd <= PMU_PD_LAST; pd += PMU_PD_STRIDE) {
++        s->reg[pd >> 2] = PMU_PD_LOCAL_PWR_EN;
++        s->reg[(pd + 4) >> 2] = PMU_PD_LOCAL_PWR_EN;
++    }
++
++    s->reg[PMU_PS_HOLD_CONTROL >> 2] = 0x5300;
++}
++
++static void exynos4412_pmu_init(Object *obj)
++{
++    Exynos4412PmuState *s = EXYNOS4412_PMU(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos4412_pmu_ops, s,
++                          TYPE_EXYNOS4412_PMU, EXYNOS4412_PMU_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static void exynos4412_pmu_realize(DeviceState *dev, Error **errp)
++{
++    Exynos4412PmuState *s = EXYNOS4412_PMU(dev);
++
++    if (s->num_cpu < 1 || s->num_cpu > 4) {
++        error_setg(errp, "num-cpu must be between 1 and 4");
++    }
++}
++
++static const VMStateDescription exynos4412_pmu_vmstate = {
++    .name = TYPE_EXYNOS4412_PMU,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4412PmuState,
++                             EXYNOS4412_PMU_SIZE / 4),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property exynos4412_pmu_properties[] = {
++    DEFINE_PROP_UINT32("num-cpu", Exynos4412PmuState, num_cpu, 4),
++    DEFINE_PROP_UINT64("mp-affinity-base", Exynos4412PmuState,
++                       mp_affinity_base, 0xa00),
++};
++
++static void exynos4412_pmu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = exynos4412_pmu_realize;
++    dc->vmsd = &exynos4412_pmu_vmstate;
++    rc->phases.hold = exynos4412_pmu_reset_hold;
++    device_class_set_props(dc, exynos4412_pmu_properties);
++}
++
++static const TypeInfo exynos4412_pmu_info = {
++    .name          = TYPE_EXYNOS4412_PMU,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412PmuState),
++    .instance_init = exynos4412_pmu_init,
++    .class_init    = exynos4412_pmu_class_init,
++};
++
++static void exynos4412_pmu_register(void)
++{
++    type_register_static(&exynos4412_pmu_info);
++}
++
++type_init(exynos4412_pmu_register)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 1a5231d..ea824f4 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -63,7 +63,8 @@ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-dramc.
+ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+-system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c'))
++system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
++  'exynos4412_pmu.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files(
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index c9a868b..2a910db 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -442,3 +442,7 @@ iommu_testdev_dma_read(uint64_t gva, uint32_t len) "gva=0x%" PRIx64 " len=%u"
+ iommu_testdev_dma_verify(uint32_t expected, uint32_t actual) "expected=0x%x actual=0x%x"
+ iommu_testdev_dma_result(uint32_t result) "DMA completed result=0x%x"
+ iommu_testdev_dma_armed(bool armed) "armed=%d"
++
++# exynos4412_pmu.c
++exynos4412_pmu_read(uint64_t offset, uint32_t val) "0x%04" PRIx64 " -> 0x%08" PRIx32
++exynos4412_pmu_write(uint64_t offset, uint64_t val) "0x%04" PRIx64 " <- 0x%08" PRIx64
+diff --git a/include/hw/misc/exynos4412_pmu.h b/include/hw/misc/exynos4412_pmu.h
+new file mode 100644
+index 0000000..c1ae311
+--- /dev/null
++++ b/include/hw/misc/exynos4412_pmu.h
+@@ -0,0 +1,30 @@
++/*
++ * Samsung Exynos4412 power management unit
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_EXYNOS4412_PMU_H
++#define HW_MISC_EXYNOS4412_PMU_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_EXYNOS4412_PMU "exynos4412.pmu"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412PmuState, EXYNOS4412_PMU)
++
++/* 0x10020000 - 0x1002ffff; Linux pokes as far as 0xf008 */
++#define EXYNOS4412_PMU_SIZE 0x10000
++
++struct Exynos4412PmuState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t reg[EXYNOS4412_PMU_SIZE / 4];
++    uint32_t num_cpu;
++    uint64_t mp_affinity_base;
++};
++
++#endif

@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:41:36 +0100
+Subject: [PATCH] exynos4_boards: i9300 fuel gauge at /machine/max17047;
+ document LED
+
+Give the fuel gauge a fixed place in the QOM tree, so that its charge
+can be changed from the monitor, and document the notification LED, the
+machine's light and board-revision properties and the charge.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 19 ++++++++++++++++---
+ hw/arm/exynos4_boards.c    |  4 +++-
+ 2 files changed, 19 insertions(+), 4 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index 502fbd2..c284ceb 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -40,7 +40,8 @@ Supported devices
+   Samsung's own driver uses them)
+ * MAX77686 PMIC with its RTC, MAX77693 charger and micro-USB interface
+   controller, MAX17047 fuel gauge (on GPIO bit-banged I2C), MELFAS MMS114
+-  touchscreen (driven by the host pointer)
++  touchscreen (driven by the host pointer), Panasonic AN30259A notification
++  LED (on GPIO bit-banged I2C)
+ * Power, volume and home keys (driven by QEMU's ``power``, ``volumeup``,
+   ``volumedown`` and ``home`` keys)
+ * EHCI USB host controller
+@@ -92,8 +93,10 @@ Running Android
+ Android images built for the phone boot with their own kernel and
+ ramdisk, unpacked from ``boot.img`` (kernel at offset 0x8000 of RAM,
+ ATAGs; the machine passes the SMDK4412 machine number and the board
+-revision, 12, that Samsung's boot loader passes) and an eMMC image on ``-drive if=sd,index=1`` with the
+-partition table the image's ``fstab`` expects:
++revision that Samsung's boot loader passes, 12 unless the
++``board-revision`` machine property says otherwise) and an eMMC image on
++``-drive if=sd,index=1`` with the partition table the image's ``fstab``
++expects:
+ 
+ .. code-block:: bash
+ 
+@@ -120,3 +123,13 @@ for example from the monitor:
+ .. code-block:: none
+ 
+   (qemu) sendkey power
++
++The machine's ``light`` property gives the notification LED's colour as
++seen at the moment it is read, as ``#rrggbb``, following the LED's blinking
++and fading.  The fuel gauge's ``charge`` property (0 to 100 per cent) can be
++changed while the phone runs, for example to see the low battery light:
++
++.. code-block:: none
++
++  (qemu) qom-get /machine light
++  (qemu) qom-set /machine/max17047 charge 10
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index f6654ff..9e0a962 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -378,7 +378,9 @@ static void i9300_init(MachineState *machine)
+ 
+     /* Fuel gauge; its alert is gpx2-3 */
+     bus = i9300_gpio_i2c(soc, &i9300_i2c_fuel);
+-    dev = DEVICE(i2c_slave_create_simple(bus, "max17047", 0x36));
++    dev = DEVICE(i2c_slave_new("max17047", 0x36));
++    object_property_add_child(OBJECT(machine), "max17047", OBJECT(dev));
++    i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+     qdev_connect_gpio_out_named(dev, "alert", 0,
+                                 exynos4412_gpio_in(soc, 1, "gpx2", 3));
+ 

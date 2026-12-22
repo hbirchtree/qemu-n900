@@ -1,0 +1,1290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:06:43 +0100
+Subject: [PATCH] hw/net: Add the Broadcom BCM4334 wireless LAN
+
+The Galaxy S III's FullMAC Wi-Fi chip on SDIO, for Broadcom's bcmdhd
+driver.  The firmware the driver downloads is kept but not run; the
+model answers in its place:
+
+- function 1: the backplane window, clocks that are always available,
+  chipcommon (chip 0x4334 rev 3, an AI enumeration ROM), the SDIO device
+  core's interrupts and mailboxes, an ARM Cortex-M3 whose release from
+  reset starts the "firmware", and 512 KiB of SOCRAM;
+- function 2: SDPCM frames with generous credits, BCDC ioctls and
+  iovars on the control channel, Broadcom events, and Ethernet frames
+  behind a BDC header on the data channel, to and from QEMU's network;
+- one open access point, "QEMU", on channel 6, found by escan and joined
+  at once.
+
+The host is told to look through an out-of-band interrupt, enabled by
+the vendor SEPINT register; a "power" input switches the chip on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/net/Kconfig           |    4 +
+ hw/net/bcm4334.c         | 1187 ++++++++++++++++++++++++++++++++++++++
+ hw/net/meson.build       |    1 +
+ hw/net/trace-events      |    8 +
+ include/hw/net/bcm4334.h |   14 +
+ 5 files changed, 1214 insertions(+)
+ create mode 100644 hw/net/bcm4334.c
+ create mode 100644 include/hw/net/bcm4334.h
+
+diff --git a/hw/net/Kconfig b/hw/net/Kconfig
+index b29d6c8..594f232 100644
+--- a/hw/net/Kconfig
++++ b/hw/net/Kconfig
+@@ -66,6 +66,10 @@ config WL1251
+     bool
+     depends on SSI
+ 
++config BCM4334
++    bool
++    depends on SD
++
+ config LAN9118_PHY
+     bool
+ 
+diff --git a/hw/net/bcm4334.c b/hw/net/bcm4334.c
+new file mode 100644
+index 0000000..494cdd5
+--- /dev/null
++++ b/hw/net/bcm4334.c
+@@ -0,0 +1,1187 @@
++/*
++ * Broadcom BCM4334 wireless LAN (FullMAC, on SDIO)
++ *
++ * The Galaxy S III's Wi-Fi chip as Broadcom's bcmdhd driver uses it.  The
++ * firmware that the driver downloads is kept but not run: the model answers
++ * in its place.
++ *
++ *  - SDIO: functions 1 (backplane) and 2 (frames), with the CIS of a 4334.
++ *  - Backplane, through function 1's address window: chipcommon (chip 0x4334
++ *    revision 3, an AI enumeration ROM), the SDIO device core with its
++ *    interrupt status and mailboxes, an ARM Cortex-M3 and 512 KiB of SOCRAM,
++ *    with the core wrappers' reset and clock controls.  Both clocks are
++ *    always available; save/restore (KSO) is not offered.
++ *  - Once the driver releases the ARM, "firmware" runs: function 2 becomes
++ *    ready and SDPCM frames flow, with credits granted generously.
++ *  - The control channel answers BCDC ioctls and iovars, the event channel
++ *    carries Broadcom events, the data channel Ethernet frames behind a BDC
++ *    header, which go to and come from QEMU's network.
++ *  - In range is one open access point, "QEMU" by default (the "ssid"
++ *    property), on channel 6.  Joining it brings the link up at once.
++ *    The chip's MAC address ("mac") defaults to 00:90:4c:43:34:01.
++ *
++ * The chip tells the host to look at it through an out-of-band interrupt
++ * ("host-wake", active high), enabled through the vendor SEPINT register.
++ * The "power" input (WLAN_EN on the phone) switches it on.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/units.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qapi/error.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/irq.h"
++#include "hw/sd/sdio.h"
++#include "hw/net/bcm4334.h"
++#include "net/net.h"
++#include "net/eth.h"
++#include "qom/object.h"
++#include "trace.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(Bcm4334State, BCM4334)
++
++/* Backplane map */
++#define BP_RAM_SIZE         (512 * KiB)
++#define BP_CORE_BASE        0x18000000
++#define BP_WRAP_BASE        0x18100000
++#define BP_EROM             0x181ff000
++#define CORE_CC             0
++#define CORE_D11            1
++#define CORE_SDIOD          2
++#define CORE_ARM            3
++#define CORE_SOCRAM         4
++#define NUM_CORES           5
++
++/* Function 1 registers */
++#define F1_WATERMARK        0x10008
++#define F1_DEVICE_CTL       0x10009
++#define F1_SBADDRLOW        0x1000a
++#define F1_SBADDRMID        0x1000b
++#define F1_SBADDRHIGH       0x1000c
++#define F1_FRAMECTRL        0x1000d
++#define F1_CHIPCLKCSR       0x1000e
++#define F1_SLEEPCSR         0x1001f
++#define F1_ACCESS_32        0x8000
++
++#define CLK_AVAIL           0xc0
++#define FRAMECTRL_RF_TERM   0x01
++
++/* Function 0 vendor register */
++#define CCCR_SEPINT         0xf2
++#define SEPINT_MASK         0x01
++
++/* Chipcommon */
++#define CC_CHIPID           0x000
++#define CC_CAPS             0x004
++#define CC_EROMPTR          0x0fc
++#define CC_CAPEXT_SR        0x64c
++
++/* SDIO device core */
++#define SD_INTSTATUS        0x020
++#define SD_HOSTINTMASK      0x024
++#define SD_TOSBMAILBOX      0x040
++#define SD_TOHOSTMAILBOX    0x044
++#define SD_TOSBMAILBOXDATA  0x048
++#define SD_TOHOSTMAILBOXDATA 0x04c
++#define I_HMB_FRAME_IND     (1 << 6)
++#define I_HMB_HOST_INT      (1 << 7)
++#define SMB_NAK             (1 << 0)
++#define HMB_DATA_NAKHANDLED 0x01
++#define HMB_DATA_DEVREADY   0x02
++
++/* SOCRAM */
++#define SR_COREINFO         0x000
++
++/* Wrappers */
++#define WR_IOCTRL           0x408
++#define WR_RESETCTRL        0x800
++#define WR_RESETSTATUS      0x804
++
++/* SDPCM */
++#define SDPCM_HDRLEN        12
++#define CHAN_CONTROL        0
++#define CHAN_EVENT          1
++#define CHAN_DATA           2
++#define BDC_HDRLEN          4
++#define BDC_VERSION         0x20
++#define CDC_HDRLEN          16
++#define CDC_FLAG_ERROR      0x01
++#define CDC_FLAG_SET        0x02
++#define MAX_FRAME           2048
++#define TXQ_LEN             64
++
++/* ioctls */
++#define WLC_GET_VERSION     1
++#define WLC_UP              2
++#define WLC_GET_RATE        12
++#define WLC_GET_BSSID       23
++#define WLC_GET_SSID        25
++#define WLC_SET_SSID        26
++#define WLC_GET_CHANNEL     29
++#define WLC_DISASSOC        52
++#define WLC_GET_BCNPRD      75
++#define WLC_GET_DTIMPRD     77
++#define WLC_GET_REVINFO     98
++#define WLC_GET_RSSI        127
++#define WLC_GET_BSS_INFO    136
++#define WLC_GET_BANDLIST    140
++#define WLC_GET_BAND        141
++#define WLC_GET_VALID_CHANNELS 217
++#define WLC_GET_VAR         262
++#define WLC_SET_VAR         263
++
++#define BCME_UNSUPPORTED    (-23)
++
++/* Events */
++#define WLC_E_SET_SSID      0
++#define WLC_E_AUTH          3
++#define WLC_E_ASSOC         7
++#define WLC_E_DISASSOC      11
++#define WLC_E_LINK          16
++#define WLC_E_ESCAN_RESULT  69
++#define ESCAN_PARTIAL       8
++#define ESCAN_SUCCESS       0
++#define BSS_INFO_LEN        128
++
++#define AP_CHANNEL          6
++
++typedef struct Bcm4334Frame {
++    uint16_t len;
++    uint8_t data[MAX_FRAME];
++} Bcm4334Frame;
++
++struct Bcm4334State {
++    DeviceState parent_obj;
++
++    DeviceState *card;
++    NICState *nic;
++    NICConf conf;
++    char *ssid;
++    qemu_irq host_wake;
++    QEMUTimer *event_timer;
++
++    bool powered;
++    bool fw_running;
++    uint8_t sepint;
++
++    /* Function 1 */
++    uint32_t window;
++    uint8_t clkcsr;
++    uint8_t f1reg[0x20];
++
++    /* Backplane */
++    uint8_t *ram;
++    uint32_t core[NUM_CORES][1024];
++    uint32_t wrap[NUM_CORES][3];        /* ioctrl, resetctrl, resetstatus */
++
++    /* Function 2, towards the host */
++    Bcm4334Frame txq[TXQ_LEN];
++    int txq_head, txq_count;
++    Bcm4334Frame *reading;              /* frame being read, or NULL */
++    uint32_t read_pos;
++    uint8_t tx_seq;
++    uint8_t host_seq;                   /* next sequence expected from host */
++
++    /* Function 2, from the host */
++    uint8_t rxbuf[4096];
++    uint32_t rxlen;
++
++    /* Station */
++    uint8_t mac[6];
++    uint8_t bssid[6];
++    bool connected;
++    bool scan_pending;
++    uint16_t scan_sync_id;
++    bool join_pending;
++    bool leave_pending;
++};
++
++static const uint8_t bcm4334_ap_bssid[6] = { 0x02, 0x51, 0x45, 0x4d, 0x55, 0x01 };
++
++/* ---------------------------------------------------------------- IRQ */
++
++static void bcm4334_update_irq(Bcm4334State *s)
++{
++    uint32_t pending = s->core[CORE_SDIOD][SD_INTSTATUS / 4] &
++                       s->core[CORE_SDIOD][SD_HOSTINTMASK / 4];
++
++    bool level = s->powered && (s->sepint & SEPINT_MASK) && pending;
++
++    trace_bcm4334_irq(s->core[CORE_SDIOD][SD_INTSTATUS / 4],
++                      s->core[CORE_SDIOD][SD_HOSTINTMASK / 4], s->sepint, level);
++    qemu_set_irq(s->host_wake, level);
++}
++
++static void bcm4334_raise(Bcm4334State *s, uint32_t bits)
++{
++    s->core[CORE_SDIOD][SD_INTSTATUS / 4] |= bits;
++    bcm4334_update_irq(s);
++}
++
++/* ---------------------------------------------------------- frames out */
++
++static Bcm4334Frame *bcm4334_new_frame(Bcm4334State *s, int chan,
++                                       size_t payload)
++{
++    Bcm4334Frame *f;
++
++    if (s->txq_count == TXQ_LEN || SDPCM_HDRLEN + payload > MAX_FRAME) {
++        return NULL;
++    }
++    f = &s->txq[(s->txq_head + s->txq_count) % TXQ_LEN];
++    memset(f->data, 0, SDPCM_HDRLEN);
++    f->len = SDPCM_HDRLEN + payload;
++    f->data[5] = chan;      /* parked here until sent, see below */
++    return f;
++}
++
++static void bcm4334_queue(Bcm4334State *s)
++{
++    s->txq_count++;
++    bcm4334_raise(s, I_HMB_FRAME_IND);
++}
++
++/* Fill in the header as the host starts reading the frame */
++static void bcm4334_finish_header(Bcm4334State *s, Bcm4334Frame *f)
++{
++    uint8_t chan = f->data[5];
++
++    stw_le_p(f->data, f->len);
++    stw_le_p(f->data + 2, ~f->len);
++    f->data[4] = s->tx_seq++;
++    f->data[5] = chan;
++    f->data[6] = 0;                     /* next length: no readahead */
++    f->data[7] = SDPCM_HDRLEN;
++    f->data[8] = 0;                     /* flow control: all go */
++    f->data[9] = s->host_seq + 32;      /* credits */
++    f->data[10] = 4;
++    f->data[11] = 0;
++}
++
++static void bcm4334_send_control(Bcm4334State *s, const uint8_t *hdr,
++                                 const uint8_t *data, size_t len)
++{
++    Bcm4334Frame *f = bcm4334_new_frame(s, CHAN_CONTROL, CDC_HDRLEN + len);
++
++    if (!f) {
++        return;
++    }
++    memcpy(f->data + SDPCM_HDRLEN, hdr, CDC_HDRLEN);
++    memcpy(f->data + SDPCM_HDRLEN + CDC_HDRLEN, data, len);
++    bcm4334_queue(s);
++}
++
++static void bcm4334_send_event(Bcm4334State *s, uint32_t type,
++                               uint32_t status, uint32_t reason,
++                               uint16_t flags, const uint8_t *addr,
++                               const void *data, size_t len)
++{
++    Bcm4334Frame *f = bcm4334_new_frame(s, CHAN_EVENT,
++                                        BDC_HDRLEN + 72 + len);
++    uint8_t *p;
++
++    if (!f) {
++        return;
++    }
++    p = f->data + SDPCM_HDRLEN;
++    memset(p, 0, BDC_HDRLEN + 72);
++    p[0] = BDC_VERSION;
++    p += BDC_HDRLEN;
++    memcpy(p, s->mac, 6);
++    memcpy(p + 6, bcm4334_ap_bssid, 6);
++    stw_be_p(p + 12, 0x886c);
++    stw_be_p(p + 14, 0x8001);
++    stw_be_p(p + 16, 72 - 14 + len);
++    p[18] = 0;
++    p[19] = 0x00;
++    p[20] = 0x10;
++    p[21] = 0x18;
++    stw_be_p(p + 22, 1);
++    stw_be_p(p + 24, 2);
++    stw_be_p(p + 26, flags);
++    stl_be_p(p + 28, type);
++    stl_be_p(p + 32, status);
++    stl_be_p(p + 36, reason);
++    stl_be_p(p + 40, 0);
++    stl_be_p(p + 44, len);
++    if (addr) {
++        memcpy(p + 48, addr, 6);
++    }
++    memcpy(p + 54, "wlan0", 5);
++    if (len) {
++        memcpy(p + 72, data, len);
++    }
++    trace_bcm4334_event(type, status);
++    bcm4334_queue(s);
++}
++
++/* An empty data frame: credits for the host */
++static void bcm4334_send_credit(Bcm4334State *s)
++{
++    if (bcm4334_new_frame(s, CHAN_DATA, 0)) {
++        bcm4334_queue(s);
++    }
++}
++
++/* ------------------------------------------------------ the AP's beacon */
++
++static size_t bcm4334_bss_info(Bcm4334State *s, uint8_t *bi)
++{
++    size_t ssid_len = strlen(s->ssid);
++    static const uint8_t rates[] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12,
++                                     0x18, 0x24 };
++    uint8_t *ie = bi + BSS_INFO_LEN;
++    size_t ie_len;
++
++    memset(bi, 0, BSS_INFO_LEN);
++    /* Information elements: SSID, rates, DS parameter set */
++    ie[0] = 0;
++    ie[1] = ssid_len;
++    memcpy(ie + 2, s->ssid, ssid_len);
++    ie_len = 2 + ssid_len;
++    ie[ie_len] = 1;
++    ie[ie_len + 1] = sizeof(rates);
++    memcpy(ie + ie_len + 2, rates, sizeof(rates));
++    ie_len += 2 + sizeof(rates);
++    ie[ie_len] = 3;
++    ie[ie_len + 1] = 1;
++    ie[ie_len + 2] = AP_CHANNEL;
++    ie_len += 3;
++
++    stl_le_p(bi, 109);
++    stl_le_p(bi + 4, BSS_INFO_LEN + ie_len);
++    memcpy(bi + 8, bcm4334_ap_bssid, 6);
++    stw_le_p(bi + 14, 100);
++    stw_le_p(bi + 16, 0x0001);              /* ESS, no privacy */
++    bi[18] = ssid_len;
++    memcpy(bi + 19, s->ssid, ssid_len);
++    stl_le_p(bi + 52, sizeof(rates));
++    memcpy(bi + 56, rates, sizeof(rates));
++    stw_le_p(bi + 72, 0x1000 | AP_CHANNEL); /* 2.4 GHz, 20 MHz */
++    bi[76] = 1;
++    stw_le_p(bi + 78, (uint16_t)-45);
++    bi[80] = (uint8_t)-92;
++    bi[88] = AP_CHANNEL;
++    stw_le_p(bi + 116, BSS_INFO_LEN);
++    stl_le_p(bi + 120, ie_len);
++    stw_le_p(bi + 124, 40);
++    return BSS_INFO_LEN + ie_len;
++}
++
++static void bcm4334_event_timer(void *opaque)
++{
++    Bcm4334State *s = opaque;
++    uint8_t buf[12 + 512];
++
++    if (!s->fw_running) {
++        return;
++    }
++    if (s->scan_pending) {
++        size_t n = bcm4334_bss_info(s, buf + 12);
++
++        s->scan_pending = false;
++        stl_le_p(buf, 12 + n);
++        stl_le_p(buf + 4, 109);
++        stw_le_p(buf + 8, s->scan_sync_id);
++        stw_le_p(buf + 10, 1);
++        bcm4334_send_event(s, WLC_E_ESCAN_RESULT, ESCAN_PARTIAL, 0, 0, NULL,
++                           buf, 12 + n);
++        stl_le_p(buf, 12);
++        stw_le_p(buf + 10, 0);
++        bcm4334_send_event(s, WLC_E_ESCAN_RESULT, ESCAN_SUCCESS, 0, 0, NULL,
++                           buf, 12);
++    }
++    if (s->join_pending) {
++        s->join_pending = false;
++        s->connected = true;
++        memcpy(s->bssid, bcm4334_ap_bssid, 6);
++        bcm4334_send_event(s, WLC_E_AUTH, 0, 0, 0, s->bssid, NULL, 0);
++        bcm4334_send_event(s, WLC_E_ASSOC, 0, 0, 0, s->bssid, NULL, 0);
++        bcm4334_send_event(s, WLC_E_LINK, 0, 0, 1, s->bssid, NULL, 0);
++        bcm4334_send_event(s, WLC_E_SET_SSID, 0, 0, 0, s->bssid, NULL, 0);
++        qemu_flush_queued_packets(qemu_get_queue(s->nic));
++    }
++    if (s->leave_pending) {
++        s->leave_pending = false;
++        bcm4334_send_event(s, WLC_E_LINK, 0, 0, 0, bcm4334_ap_bssid, NULL, 0);
++        bcm4334_send_event(s, WLC_E_DISASSOC, 0, 0, 0, bcm4334_ap_bssid,
++                           NULL, 0);
++    }
++}
++
++static void bcm4334_later(Bcm4334State *s)
++{
++    timer_mod(s->event_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 50 * SCALE_MS);
++}
++
++/* ------------------------------------------------------------- ioctls */
++
++static bool bcm4334_ssid_matches(Bcm4334State *s, const uint8_t *ssid,
++                                 uint32_t len)
++{
++    return len == strlen(s->ssid) && !memcmp(ssid, s->ssid, len);
++}
++
++/*
++ * Answer a GET_VAR (@set false) or SET_VAR: @buf holds "name\0params" and
++ * receives the answer; returns its length or a negative BCME code
++ */
++static int bcm4334_iovar(Bcm4334State *s, bool set, uint8_t *buf,
++                         uint32_t len, uint32_t max)
++{
++    char name[64];
++    const uint8_t *param;
++    size_t nlen = strnlen((char *)buf, MIN(len, sizeof(name) - 1));
++
++    memcpy(name, buf, nlen);
++    name[nlen] = 0;
++    param = buf + nlen + 1;
++    if (!strncmp(name, "bsscfg:", 7)) {
++        memmove(name, name + 7, strlen(name + 7) + 1);
++        param += 4;
++    }
++    trace_bcm4334_iovar(set, name);
++
++    if (set) {
++        if (!strcmp(name, "cur_etheraddr")) {
++            memcpy(s->mac, param, 6);
++        } else if (!strcmp(name, "escan")) {
++            s->scan_sync_id = lduw_le_p(param + 6);
++            if (lduw_le_p(param + 4) == 1) {
++                s->scan_pending = true;
++                bcm4334_later(s);
++            }
++        } else if (!strcmp(name, "join")) {
++            if (bcm4334_ssid_matches(s, param + 4, ldl_le_p(param))) {
++                s->join_pending = true;
++                bcm4334_later(s);
++            }
++        }
++        return 0;
++    }
++
++    memset(buf, 0, max);
++    if (!strcmp(name, "cur_etheraddr")) {
++        memcpy(buf, s->mac, 6);
++        return 6;
++    } else if (!strcmp(name, "ver")) {
++        static const char ver[] = "wl0: Dec 22 2026 version 6.10.58.99 "
++                                  "(QEMU)\n";
++        memcpy(buf, ver, MIN(sizeof(ver), max));
++        return sizeof(ver);
++    } else if (!strcmp(name, "cap")) {
++        static const char cap[] = "ap sta wme 802.11d 802.11h rm cac "
++                                  "p2p ampdu ampdu_tx ampdu_rx";
++        memcpy(buf, cap, MIN(sizeof(cap), max));
++        return sizeof(cap);
++    } else if (!strcmp(name, "event_msgs")) {
++        return 16;
++    } else if (!strcmp(name, "cisdump") || !strcmp(name, "otpdump")) {
++        if (!strcmp(name, "cisdump") && max >= 39) {
++            memcpy(buf + 33, s->mac, 6);
++        }
++        return MIN(max, 256);
++    } else if (!strcmp(name, "chanspecs")) {
++        stl_le_p(buf, 11);
++        for (int ch = 1; ch <= 11 && 4 + 4 * ch <= max; ch++) {
++            stl_le_p(buf + 4 * ch, 0x1000 | ch);
++        }
++        return 48;
++    } else if (!strcmp(name, "p2p") || !strcmp(name, "p2p_dev") ||
++               !strcmp(name, "apsta")) {
++        /* Wi-Fi Direct is there (Android's supplicant wants p2p0 up) */
++        stl_le_p(buf, 1);
++        return 4;
++    } else if (!strcmp(name, "nmode")) {
++        stl_le_p(buf, 1);
++        return 4;
++    } else if (!strcmp(name, "mimo_bw_cap") || !strcmp(name, "assoc_info") ||
++               !strcmp(name, "arp_version") || !strcmp(name, "roam_off") ||
++               !strcmp(name, "wpa_auth") || !strcmp(name, "wsec") ||
++               !strcmp(name, "auth") || !strcmp(name, "bcn_li_dtim") ||
++               !strcmp(name, "mpc") || !strcmp(name, "country") ||
++               !strcmp(name, "PM") || !strcmp(name, "pm2_sleep_ret") ||
++               !strcmp(name, "roam_trigger") || !strcmp(name, "bus:txglom")) {
++        return MIN(max, 32);
++    }
++    return BCME_UNSUPPORTED;
++}
++
++static int bcm4334_ioctl(Bcm4334State *s, uint32_t cmd, bool set,
++                         uint8_t *buf, uint32_t len, uint32_t max)
++{
++    if (cmd == WLC_GET_VAR || cmd == WLC_SET_VAR) {
++        return bcm4334_iovar(s, cmd == WLC_SET_VAR, buf, len, max);
++    }
++    trace_bcm4334_ioctl(cmd, set);
++    if (set) {
++        switch (cmd) {
++        case WLC_SET_SSID:
++            if (bcm4334_ssid_matches(s, buf + 4, ldl_le_p(buf))) {
++                s->join_pending = true;
++                bcm4334_later(s);
++            }
++            break;
++        case WLC_DISASSOC:
++            if (s->connected) {
++                s->connected = false;
++                s->leave_pending = true;
++                bcm4334_later(s);
++            }
++            break;
++        }
++        return 0;
++    }
++
++    memset(buf, 0, max);
++    switch (cmd) {
++    case WLC_GET_VERSION:
++        stl_le_p(buf, 2);
++        return 4;
++    case WLC_GET_REVINFO:
++        stl_le_p(buf, 0x14e4);              /* vendor */
++        stl_le_p(buf + 4, 0x4334);          /* device */
++        stl_le_p(buf + 12, 3);              /* chip revision */
++        stl_le_p(buf + 44, 0x4334);         /* chip number */
++        return 68;
++    case WLC_GET_BANDLIST:
++        stl_le_p(buf, 1);
++        stl_le_p(buf + 4, 2);               /* 2.4 GHz */
++        return 12;
++    case WLC_GET_VALID_CHANNELS:
++        stl_le_p(buf, 11);
++        for (int ch = 1; ch <= 11 && 4 + 4 * ch <= max; ch++) {
++            stl_le_p(buf + 4 * ch, ch);
++        }
++        return 48;
++    case WLC_GET_BSSID:
++        if (s->connected) {
++            memcpy(buf, s->bssid, 6);
++        }
++        return 6;
++    case WLC_GET_SSID:
++        if (s->connected) {
++            stl_le_p(buf, strlen(s->ssid));
++            memcpy(buf + 4, s->ssid, strlen(s->ssid));
++        }
++        return 36;
++    case WLC_GET_RSSI:
++        stl_le_p(buf, (uint32_t)-45);
++        return 12;
++    case WLC_GET_RATE:
++        stl_le_p(buf, 108);
++        return 4;
++    case WLC_GET_CHANNEL:
++        stl_le_p(buf, AP_CHANNEL);
++        stl_le_p(buf + 4, AP_CHANNEL);
++        return 12;
++    case WLC_GET_BCNPRD:
++        stl_le_p(buf, 100);
++        return 4;
++    case WLC_GET_DTIMPRD:
++        stl_le_p(buf, 1);
++        return 4;
++    case WLC_GET_BSS_INFO:
++        if (max >= 4 + BSS_INFO_LEN + 64) {
++            size_t n = bcm4334_bss_info(s, buf + 4);
++
++            stl_le_p(buf, max);
++            return 4 + n;
++        }
++        return 4;
++    }
++    return MIN(max, 64);    /* other GETs: zeros */
++}
++
++static void bcm4334_control(Bcm4334State *s, uint8_t *msg, uint32_t len)
++{
++    uint32_t cmd, mlen, flags;
++    g_autofree uint8_t *buf = NULL;
++    uint32_t max;
++    int ret;
++
++    if (len < CDC_HDRLEN) {
++        return;
++    }
++    cmd = ldl_le_p(msg);
++    mlen = ldl_le_p(msg + 4);
++    flags = ldl_le_p(msg + 8);
++    max = MIN(mlen, 1500);
++    buf = g_malloc0(MAX(max, 1600));
++    memcpy(buf, msg + CDC_HDRLEN, MIN(len - CDC_HDRLEN, max));
++    ret = bcm4334_ioctl(s, cmd, flags & CDC_FLAG_SET, buf,
++                        MIN(len - CDC_HDRLEN, max), max);
++    if (ret < 0) {
++        stl_le_p(msg + 8, flags | CDC_FLAG_ERROR);
++        stl_le_p(msg + 12, ret);
++        bcm4334_send_control(s, msg, buf, 0);
++    } else {
++        stl_le_p(msg + 12, 0);
++        bcm4334_send_control(s, msg, buf,
++                             (flags & CDC_FLAG_SET) ? 0 : MIN(max,
++                                                              MAX(ret, 4)));
++    }
++}
++
++/* A frame from the host, complete in rxbuf */
++static void bcm4334_host_frame(Bcm4334State *s)
++{
++    uint16_t len = lduw_le_p(s->rxbuf);
++    uint16_t check = lduw_le_p(s->rxbuf + 2);
++    uint8_t chan, doff;
++    uint8_t *p;
++
++    if ((uint16_t)~(len ^ check) || len < SDPCM_HDRLEN || len > s->rxlen) {
++        return;
++    }
++    s->host_seq = s->rxbuf[4] + 1;
++    chan = s->rxbuf[5] & 0x0f;
++    doff = s->rxbuf[7];
++    if (doff < SDPCM_HDRLEN || doff > len) {
++        return;
++    }
++    p = s->rxbuf + doff;
++    len -= doff;
++    switch (chan) {
++    case CHAN_CONTROL:
++        bcm4334_control(s, p, len);
++        break;
++    case CHAN_DATA:
++        if (len > BDC_HDRLEN + p[3] * 4 && s->connected) {
++            qemu_send_packet(qemu_get_queue(s->nic), p + BDC_HDRLEN + p[3] * 4,
++                             len - BDC_HDRLEN - p[3] * 4);
++        }
++        break;
++    }
++    /* Keep the host supplied with credits */
++    if (!s->txq_count) {
++        bcm4334_send_credit(s);
++    }
++}
++
++/* --------------------------------------------------------- the network */
++
++static bool bcm4334_can_receive(NetClientState *nc)
++{
++    Bcm4334State *s = qemu_get_nic_opaque(nc);
++
++    return !s->connected || s->txq_count < TXQ_LEN - 8;
++}
++
++static ssize_t bcm4334_receive(NetClientState *nc, const uint8_t *buf,
++                               size_t size)
++{
++    Bcm4334State *s = qemu_get_nic_opaque(nc);
++    Bcm4334Frame *f;
++
++    if (!s->connected || !s->fw_running) {
++        return size;            /* not on the air */
++    }
++    f = bcm4334_new_frame(s, CHAN_DATA, BDC_HDRLEN + size);
++    if (!f) {
++        return size;
++    }
++    memset(f->data + SDPCM_HDRLEN, 0, BDC_HDRLEN);
++    f->data[SDPCM_HDRLEN] = BDC_VERSION;
++    memcpy(f->data + SDPCM_HDRLEN + BDC_HDRLEN, buf, size);
++    bcm4334_queue(s);
++    return size;
++}
++
++static NetClientInfo bcm4334_net_info = {
++    .type = NET_CLIENT_DRIVER_NIC,
++    .size = sizeof(NICState),
++    .can_receive = bcm4334_can_receive,
++    .receive = bcm4334_receive,
++};
++
++/* --------------------------------------------------------- backplane */
++
++static int bcm4334_core_index(uint32_t addr, bool *wrapper)
++{
++    if (addr >= BP_CORE_BASE && addr < BP_CORE_BASE + NUM_CORES * 0x1000) {
++        *wrapper = false;
++        return (addr - BP_CORE_BASE) >> 12;
++    }
++    if (addr >= BP_WRAP_BASE && addr < BP_WRAP_BASE + NUM_CORES * 0x1000) {
++        *wrapper = true;
++        return (addr - BP_WRAP_BASE) >> 12;
++    }
++    return -1;
++}
++
++static const uint32_t bcm4334_erom[] = {
++    0x4bf80001, (39u << 24) | 0x00080201, 0x18000005, 0x18100085,  /* CC */
++    0x4bf81201, (35u << 24) | 0x00080201, 0x18001005, 0x18101085,  /* D11 */
++    0x4bf82901, (12u << 24) | 0x00080201, 0x18002005, 0x18102085,  /* SDIOD */
++    0x4bf82a01, (3u << 24) | 0x00080201, 0x18003005, 0x18103085,   /* CM3 */
++    0x4bf80e01, (7u << 24) | 0x00080201, 0x18004005, 0x18104085,   /* RAM */
++    0x0000000f,
++};
++
++static uint32_t bcm4334_bp_read32(Bcm4334State *s, uint32_t addr)
++{
++    bool wrapper;
++    int c;
++
++    if (addr < BP_RAM_SIZE - 3) {
++        return ldl_le_p(s->ram + addr);
++    }
++    if (addr >= BP_EROM && addr < BP_EROM + sizeof(bcm4334_erom)) {
++        return bcm4334_erom[(addr - BP_EROM) / 4];
++    }
++    c = bcm4334_core_index(addr, &wrapper);
++    if (c < 0) {
++        return 0;
++    }
++    addr &= 0xffc;
++    if (wrapper) {
++        switch (addr) {
++        case WR_IOCTRL:
++            return s->wrap[c][0];
++        case WR_RESETCTRL:
++            return s->wrap[c][1];
++        }
++        return 0;
++    }
++    switch (c) {
++    case CORE_CC:
++        switch (addr) {
++        case CC_CHIPID:
++            return 0x15034334;      /* AI, 5 cores, rev 3, 4334 */
++        case CC_CAPS:
++            return 0;
++        case CC_EROMPTR:
++            return BP_EROM;
++        case CC_CAPEXT_SR:
++            return 0;
++        }
++        break;
++    case CORE_SOCRAM:
++        if (addr == SR_COREINFO) {
++            return 0x43;            /* 4 banks of 128 KiB */
++        }
++        break;
++    }
++    return s->core[c][addr / 4];
++}
++
++static void bcm4334_fw_start(Bcm4334State *s)
++{
++    uint32_t shared = BP_RAM_SIZE - 64;
++
++    /* A shared structure: version 1, nothing to report */
++    memset(s->ram + shared, 0, 32);
++    stl_le_p(s->ram + shared, 1);
++    stl_le_p(s->ram + BP_RAM_SIZE - 4, shared);
++    s->fw_running = true;
++    s->tx_seq = 0;
++    s->txq_count = 0;
++    s->reading = NULL;
++    trace_bcm4334_firmware(true);
++}
++
++static void bcm4334_bp_write32(Bcm4334State *s, uint32_t addr, uint32_t val)
++{
++    bool wrapper;
++    int c;
++
++    if (addr < BP_RAM_SIZE - 3) {
++        stl_le_p(s->ram + addr, val);
++        return;
++    }
++    c = bcm4334_core_index(addr, &wrapper);
++    if (c < 0) {
++        return;
++    }
++    addr &= 0xffc;
++    if (wrapper) {
++        switch (addr) {
++        case WR_IOCTRL:
++            s->wrap[c][0] = val;
++            break;
++        case WR_RESETCTRL:
++            /* Taking the ARM out of reset starts the "firmware" */
++            if (c == CORE_ARM && (s->wrap[c][1] & 1) && !(val & 1)) {
++                bcm4334_fw_start(s);
++            } else if (c == CORE_ARM && (val & 1)) {
++                s->fw_running = false;
++            }
++            s->wrap[c][1] = val & 1;
++            break;
++        }
++        return;
++    }
++    if (c == CORE_SDIOD) {
++        switch (addr) {
++        case SD_INTSTATUS:
++            s->core[c][addr / 4] &= ~val;
++            bcm4334_update_irq(s);
++            return;
++        case SD_HOSTINTMASK:
++            s->core[c][addr / 4] = val;
++            bcm4334_update_irq(s);
++            return;
++        case SD_TOSBMAILBOX:
++            if (val & SMB_NAK) {
++                /* Offer the frame the host gave up on again */
++                s->core[c][SD_TOHOSTMAILBOXDATA / 4] = HMB_DATA_NAKHANDLED;
++                bcm4334_raise(s, I_HMB_HOST_INT | I_HMB_FRAME_IND);
++            }
++            return;
++        }
++    }
++    s->core[c][addr / 4] = val;
++}
++
++/* Byte-wise access to the backplane, by 32-bit words */
++static void bcm4334_bp_read(Bcm4334State *s, uint32_t addr, uint8_t *buf,
++                            int len)
++{
++    if (addr + len <= BP_RAM_SIZE) {
++        memcpy(buf, s->ram + addr, len);
++        return;
++    }
++    for (int i = 0; i < len; i++) {
++        uint32_t a = addr + i;
++
++        buf[i] = bcm4334_bp_read32(s, a & ~3) >> (8 * (a & 3));
++    }
++}
++
++static void bcm4334_bp_write(Bcm4334State *s, uint32_t addr,
++                             const uint8_t *buf, int len)
++{
++    if (addr + len <= BP_RAM_SIZE) {
++        memcpy(s->ram + addr, buf, len);
++        return;
++    }
++    if (len == 4 && !(addr & 3)) {
++        bcm4334_bp_write32(s, addr, ldl_le_p(buf));
++        return;
++    }
++    for (int i = 0; i < len; i++) {
++        uint32_t a = (addr + i) & ~3;
++        int sh = 8 * ((addr + i) & 3);
++        uint32_t v = bcm4334_bp_read32(s, a);
++
++        bcm4334_bp_write32(s, a, (v & ~(0xffu << sh)) | buf[i] << sh);
++    }
++}
++
++/* --------------------------------------------------------- SDIO side */
++
++static uint8_t bcm4334_f1_reg_read(Bcm4334State *s, uint32_t addr)
++{
++    switch (addr) {
++    case F1_SBADDRLOW:
++        return (s->window >> 8) & 0x80;
++    case F1_SBADDRMID:
++        return s->window >> 16;
++    case F1_SBADDRHIGH:
++        return s->window >> 24;
++    case F1_CHIPCLKCSR:
++        return (s->clkcsr & 0x3f) | CLK_AVAIL;
++    case F1_SLEEPCSR:
++        return 0x03;
++    case 0x10019 ... 0x1001c:   /* frame byte counts */
++        return 0;
++    }
++    return s->f1reg[addr & 0x1f];
++}
++
++static void bcm4334_f1_reg_write(Bcm4334State *s, uint32_t addr, uint8_t v)
++{
++    switch (addr) {
++    case F1_SBADDRLOW:
++        s->window = (s->window & 0xffff0000) | ((v & 0x80) << 8);
++        return;
++    case F1_SBADDRMID:
++        s->window = (s->window & 0xff008000) | (v << 16);
++        return;
++    case F1_SBADDRHIGH:
++        s->window = (s->window & 0x00ff8000) | ((uint32_t)v << 24);
++        return;
++    case F1_CHIPCLKCSR:
++        s->clkcsr = v;
++        return;
++    case F1_FRAMECTRL:
++        if ((v & FRAMECTRL_RF_TERM) && s->reading) {
++            /* Abandon the frame being read; it is offered again on NAK */
++            s->read_pos = 0;
++            s->reading = NULL;
++        }
++        return;
++    }
++    s->f1reg[addr & 0x1f] = v;
++}
++
++static int bcm4334_sdio_read(void *opaque, int fn, uint32_t addr,
++                             uint8_t *buf, int len)
++{
++    Bcm4334State *s = opaque;
++
++    switch (fn) {
++    case 0:
++        buf[0] = addr == CCCR_SEPINT ? s->sepint : 0;
++        return 0;
++    case 1:
++        if (addr >= 0x10000) {
++            for (int i = 0; i < len; i++) {
++                buf[i] = bcm4334_f1_reg_read(s, addr + i);
++            }
++        } else {
++            bcm4334_bp_read(s, s->window + (addr & 0x7fff), buf, len);
++        }
++        return 0;
++    case 2:
++        memset(buf, 0, len);
++        if (!s->reading && s->txq_count) {
++            s->reading = &s->txq[s->txq_head];
++            s->read_pos = 0;
++            bcm4334_finish_header(s, s->reading);
++        }
++        if (s->reading) {
++            Bcm4334Frame *f = s->reading;
++            int n = MIN(len, (int)f->len - (int)s->read_pos);
++
++            if (n > 0) {
++                memcpy(buf, f->data + s->read_pos, n);
++            }
++            s->read_pos += len;
++            if (s->read_pos >= f->len) {
++                s->reading = NULL;
++                s->txq_head = (s->txq_head + 1) % TXQ_LEN;
++                s->txq_count--;
++            }
++        }
++        return 0;
++    }
++    return -1;
++}
++
++static int bcm4334_sdio_write(void *opaque, int fn, uint32_t addr,
++                              const uint8_t *buf, int len)
++{
++    Bcm4334State *s = opaque;
++
++    switch (fn) {
++    case 0:
++        if (addr == CCCR_SEPINT) {
++            s->sepint = buf[0];
++            bcm4334_update_irq(s);
++        }
++        return 0;
++    case 1:
++        if (addr >= 0x10000) {
++            for (int i = 0; i < len; i++) {
++                bcm4334_f1_reg_write(s, addr + i, buf[i]);
++            }
++        } else {
++            bcm4334_bp_write(s, s->window + (addr & 0x7fff), buf, len);
++        }
++        return 0;
++    case 2:
++        if (s->rxlen + len <= sizeof(s->rxbuf)) {
++            memcpy(s->rxbuf + s->rxlen, buf, len);
++            s->rxlen += len;
++        }
++        return 0;
++    }
++    return -1;
++}
++
++static void bcm4334_sdio_begin(void *opaque, int fn, uint32_t addr,
++                               uint32_t count, bool write)
++{
++}
++
++/* A frame is complete once the transfers carried its tagged length */
++static void bcm4334_sdio_end(void *opaque, int fn, bool write)
++{
++    Bcm4334State *s = opaque;
++    uint16_t len;
++
++    if (fn != 2 || !write) {
++        return;
++    }
++    len = s->rxlen >= 4 ? lduw_le_p(s->rxbuf) : 0;
++    if (s->rxlen >= 4 && (uint16_t)~(len ^ lduw_le_p(s->rxbuf + 2))) {
++        s->rxlen = 0;           /* not a frame */
++        return;
++    }
++    if (s->rxlen >= 4 && s->rxlen >= len) {
++        if (s->fw_running) {
++            bcm4334_host_frame(s);
++        }
++        s->rxlen = 0;
++    }
++}
++
++static void bcm4334_sdio_enable(void *opaque, uint8_t ioen)
++{
++    Bcm4334State *s = opaque;
++
++    sdio_card_function_ready(s->card, 1, ioen & 2);
++    sdio_card_function_ready(s->card, 2, (ioen & 4) && s->fw_running);
++    if ((ioen & 4) && s->fw_running) {
++        s->tx_seq = 0;
++    }
++}
++
++static const SDIOCardOps bcm4334_sdio_ops = {
++    .read = bcm4334_sdio_read,
++    .write = bcm4334_sdio_write,
++    .begin = bcm4334_sdio_begin,
++    .end = bcm4334_sdio_end,
++    .enable = bcm4334_sdio_enable,
++};
++
++/* Common CIS: manufacturer 0x02d0, card 0x4334; per function: block size */
++static const uint8_t bcm4334_cis0[] = {
++    0x20, 0x04, 0xd0, 0x02, 0x34, 0x43,         /* MANFID */
++    0x21, 0x02, 0x0c, 0x00,                     /* FUNCID: SDIO */
++    0x22, 0x04, 0x00, 0x00, 0x02, 0x32,         /* FUNCE: 512, 25 MHz */
++    0xff,
++};
++
++static void bcm4334_func_cis(uint8_t *cis, uint16_t blksize)
++{
++    static const uint8_t head[] = { 0x21, 0x02, 0x0c, 0x00, 0x22, 42 };
++
++    memset(cis, 0, 6 + 42 + 1);
++    memcpy(cis, head, sizeof(head));
++    cis[6] = 0x01;                              /* extended FUNCE */
++    stw_le_p(cis + 6 + 12, blksize);
++    stw_le_p(cis + 6 + 28, 10);                 /* enable timeout, 100 ms */
++    cis[6 + 42] = 0xff;
++}
++
++/* ------------------------------------------------------------- device */
++
++static void bcm4334_reset_chip(Bcm4334State *s)
++{
++    memset(s->core, 0, sizeof(s->core));
++    for (int c = 0; c < NUM_CORES; c++) {
++        s->wrap[c][0] = 0;
++        s->wrap[c][1] = 1;          /* cores start in reset */
++    }
++    memset(s->f1reg, 0, sizeof(s->f1reg));
++    s->window = BP_CORE_BASE;
++    s->clkcsr = 0;
++    s->sepint = 0;
++    s->fw_running = false;
++    s->txq_count = 0;
++    s->txq_head = 0;
++    s->reading = NULL;
++    s->rxlen = 0;
++    s->connected = false;
++    s->scan_pending = s->join_pending = s->leave_pending = false;
++    memcpy(s->mac, s->conf.macaddr.a, 6);
++    timer_del(s->event_timer);
++}
++
++static void bcm4334_power(void *opaque, int n, int level)
++{
++    Bcm4334State *s = opaque;
++
++    if (level && !s->powered) {
++        bcm4334_reset_chip(s);
++    }
++    s->powered = level;
++    trace_bcm4334_power(level);
++    if (s->card) {
++        sdio_card_set_power(s->card, level);
++    }
++    if (!level) {
++        s->connected = false;
++        s->fw_running = false;
++    }
++    bcm4334_update_irq(s);
++}
++
++static void bcm4334_realize(DeviceState *dev, Error **errp)
++{
++    Bcm4334State *s = BCM4334(dev);
++    uint8_t cis[64];
++
++    if (!s->card) {
++        error_setg(errp, "bcm4334: the sdio link is not set");
++        return;
++    }
++    if (!s->ssid || !*s->ssid || strlen(s->ssid) > 32) {
++        error_setg(errp, "bcm4334: ssid must have 1 to 32 characters");
++        return;
++    }
++    s->ram = g_malloc0(BP_RAM_SIZE);
++    s->event_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, bcm4334_event_timer, s);
++    if (buffer_is_zero(s->conf.macaddr.a, 6)) {
++        /* A fixed, globally administered address (Broadcom's OUI) */
++        static const uint8_t mac[6] = { 0x00, 0x90, 0x4c, 0x43, 0x34, 0x01 };
++
++        memcpy(s->conf.macaddr.a, mac, 6);
++    }
++    s->nic = qemu_new_nic(&bcm4334_net_info, &s->conf,
++                          object_get_typename(OBJECT(dev)), dev->id,
++                          &dev->mem_reentrancy_guard, s);
++    qemu_format_nic_info_str(qemu_get_queue(s->nic), s->conf.macaddr.a);
++
++    sdio_card_set_ops(s->card, &bcm4334_sdio_ops, s, 2);
++    sdio_card_set_cis(s->card, 0, bcm4334_cis0, sizeof(bcm4334_cis0));
++    bcm4334_func_cis(cis, 64);
++    sdio_card_set_cis(s->card, 1, cis, sizeof(cis));
++    bcm4334_func_cis(cis, 512);
++    sdio_card_set_cis(s->card, 2, cis, sizeof(cis));
++    sdio_card_set_power(s->card, false);
++    bcm4334_reset_chip(s);
++}
++
++static void bcm4334_init(Object *obj)
++{
++    Bcm4334State *s = BCM4334(obj);
++
++    qdev_init_gpio_in_named(DEVICE(obj), bcm4334_power, "power", 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->host_wake, "host-wake", 1);
++}
++
++static const Property bcm4334_properties[] = {
++    DEFINE_NIC_PROPERTIES(Bcm4334State, conf),
++    DEFINE_PROP_STRING("ssid", Bcm4334State, ssid),
++    DEFINE_PROP_LINK("sdio", Bcm4334State, card, TYPE_SDIO_CARD,
++                     DeviceState *),
++};
++
++static void bcm4334_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->desc = "Broadcom BCM4334 wireless LAN";
++    dc->realize = bcm4334_realize;
++    dc->user_creatable = false;
++    device_class_set_props(dc, bcm4334_properties);
++    set_bit(DEVICE_CATEGORY_NETWORK, dc->categories);
++}
++
++static const TypeInfo bcm4334_info = {
++    .name = TYPE_BCM4334,
++    .parent = TYPE_DEVICE,
++    .instance_size = sizeof(Bcm4334State),
++    .instance_init = bcm4334_init,
++    .class_init = bcm4334_class_init,
++};
++
++static void bcm4334_register_types(void)
++{
++    type_register_static(&bcm4334_info);
++}
++
++type_init(bcm4334_register_types)
+diff --git a/hw/net/meson.build b/hw/net/meson.build
+index e90a6d8..43c4806 100644
+--- a/hw/net/meson.build
++++ b/hw/net/meson.build
+@@ -20,6 +20,7 @@ system_ss.add(when: 'CONFIG_VMXNET3_PCI', if_true: files('vmxnet3.c'))
+ system_ss.add(when: 'CONFIG_SMC91C111', if_true: files('smc91c111.c'))
+ system_ss.add(when: 'CONFIG_WL1251', if_true: files('wl1251.c'))
+ system_ss.add(when: 'CONFIG_LAN9118', if_true: files('lan9118.c'))
++system_ss.add(when: 'CONFIG_BCM4334', if_true: files('bcm4334.c'))
+ system_ss.add(when: 'CONFIG_LAN9118_PHY', if_true: files('lan9118_phy.c'))
+ system_ss.add(when: 'CONFIG_NE2000_ISA', if_true: files('ne2000-isa.c'))
+ system_ss.add(when: 'CONFIG_OPENCORES_ETH', if_true: files('opencores_eth.c'))
+diff --git a/hw/net/trace-events b/hw/net/trace-events
+index e82b3dd..eaef78d 100644
+--- a/hw/net/trace-events
++++ b/hw/net/trace-events
+@@ -540,3 +540,11 @@ wl1251_join(bool found) "access point found: %d"
+ wl1251_associated(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint8_t e, uint8_t f) "%02x:%02x:%02x:%02x:%02x:%02x"
+ wl1251_rx(uint8_t type, uint32_t size) "type 0x%02x, %u bytes"
+ wl1251_tx(uint8_t type, uint32_t size) "type 0x%02x, %u bytes"
++
++# bcm4334.c
++bcm4334_power(int on) "power %d"
++bcm4334_irq(uint32_t status, uint32_t mask, uint8_t sepint, bool level) "intstatus 0x%08x mask 0x%08x sepint 0x%x -> %d"
++bcm4334_firmware(bool running) "firmware running %d"
++bcm4334_ioctl(uint32_t cmd, bool set) "ioctl %u set %d"
++bcm4334_iovar(bool set, const char *name) "set %d %s"
++bcm4334_event(uint32_t type, uint32_t status) "event %u status %u"
+diff --git a/include/hw/net/bcm4334.h b/include/hw/net/bcm4334.h
+new file mode 100644
+index 0000000..82070fd
+--- /dev/null
++++ b/include/hw/net/bcm4334.h
+@@ -0,0 +1,14 @@
++/*
++ * Broadcom BCM4334 wireless LAN (FullMAC, on SDIO)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_NET_BCM4334_H
++#define HW_NET_BCM4334_H
++
++#define TYPE_BCM4334 "bcm4334"
++
++#endif

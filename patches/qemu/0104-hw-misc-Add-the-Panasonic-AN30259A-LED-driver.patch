@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:33:01 +0100
+Subject: [PATCH] hw/misc: Add the Panasonic AN30259A LED driver
+
+A three channel LED driver on I2C, as in the Galaxy S III's notification
+LED.  Model the registers the Linux drivers (Samsung's and mainline's
+leds-an30259a) use: per channel on and slope bits, current, slope hold
+times, duty levels, delay and ramp (detention) times, soft reset, and
+auto-incrementing register access.  an30259a_brightness() gives what a
+channel shows at the moment of the call, blinking and breathing included,
+from the virtual clock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig            |   4 +
+ hw/misc/an30259a.c         | 230 +++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build        |   1 +
+ hw/misc/trace-events       |   3 +
+ include/hw/misc/an30259a.h |  20 ++++
+ 5 files changed, 258 insertions(+)
+ create mode 100644 hw/misc/an30259a.c
+ create mode 100644 include/hw/misc/an30259a.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 4398cbc..c2b8650 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -271,6 +271,10 @@ config MAX77693
+     bool
+     depends on I2C
+ 
++config AN30259A
++    bool
++    depends on I2C
++
+ config MAX17047
+     bool
+     depends on I2C
+diff --git a/hw/misc/an30259a.c b/hw/misc/an30259a.c
+new file mode 100644
+index 0000000..caea974
+--- /dev/null
++++ b/hw/misc/an30259a.c
+@@ -0,0 +1,230 @@
++/*
++ * Panasonic AN30259A three channel LED driver (I2C)
++ *
++ * Each channel has an on bit and a slope bit in LED_ON and a current in
++ * LEDCC.  A channel that is on without slope lights at its current.  In
++ * slope mode it repeats a cycle after an initial delay: a rise from the
++ * minimum to the maximum duty through the middle duty, a hold at the
++ * maximum (slope time 2), a fall back to the minimum and a hold there
++ * (slope time 1).  Hold times and the delay are in 500 ms steps, as the
++ * drivers program them; each ramp segment is taken as 64 ms per detention
++ * time step.  Duties are sixteenths of the current.
++ *
++ * an30259a_brightness() gives what a channel shows at the moment of the
++ * call, blinking included.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "hw/i2c/i2c.h"
++#include "hw/misc/an30259a.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++OBJECT_DECLARE_SIMPLE_TYPE(An30259aState, AN30259A)
++
++#define AN30259A_NREGS      0x15
++
++#define REG_SRESET          0x00
++#define REG_LED_ON          0x01
++#define REG_LEDCC(c)        (0x03 + (c))
++#define REG_SLOPE(c)        (0x06 + (c))
++#define REG_LEDCNT1(c)      (0x09 + 4 * (c))
++#define REG_LEDCNT2(c)      (0x0a + 4 * (c))
++#define REG_LEDCNT3(c)      (0x0b + 4 * (c))
++#define REG_LEDCNT4(c)      (0x0c + 4 * (c))
++
++#define SLOPE_STEP_MS       500
++#define RAMP_STEP_MS        64
++
++struct An30259aState {
++    I2CSlave parent_obj;
++
++    uint8_t reg[AN30259A_NREGS];
++    uint8_t ptr;
++    bool addr_phase;
++    /* when each channel's slope cycle started, in virtual ns */
++    int64_t slope_start[AN30259A_CHANNELS];
++};
++
++static int ramp(int from, int to, int64_t t, int64_t len)
++{
++    return len ? from + (to - from) * t / len : to;
++}
++
++int an30259a_brightness(DeviceState *dev, int ch)
++{
++    An30259aState *s = AN30259A(dev);
++    int cur = s->reg[REG_LEDCC(ch)];
++    uint8_t cnt1 = s->reg[REG_LEDCNT1(ch)], cnt2 = s->reg[REG_LEDCNT2(ch)];
++    uint8_t cnt3 = s->reg[REG_LEDCNT3(ch)], cnt4 = s->reg[REG_LEDCNT4(ch)];
++    int max = cur * (cnt1 >> 4) / 15, mid = cur * (cnt1 & 15) / 15;
++    int min = cur * (cnt2 & 15) / 15;
++    int64_t delay = (cnt2 >> 4) * SLOPE_STEP_MS;
++    int64_t seg[6] = {
++        (cnt3 & 15) * RAMP_STEP_MS,                 /* min -> mid */
++        (cnt3 >> 4) * RAMP_STEP_MS,                 /* mid -> max */
++        (s->reg[REG_SLOPE(ch)] >> 4) * SLOPE_STEP_MS, /* hold at max */
++        (cnt4 & 15) * RAMP_STEP_MS,                 /* max -> mid */
++        (cnt4 >> 4) * RAMP_STEP_MS,                 /* mid -> min */
++        (s->reg[REG_SLOPE(ch)] & 15) * SLOPE_STEP_MS, /* hold at min */
++    };
++    int64_t period = 0, t;
++
++    if (!(s->reg[REG_LED_ON] & BIT(ch))) {
++        return 0;
++    }
++    if (!(s->reg[REG_LED_ON] & BIT(ch + 4))) {
++        return cur;
++    }
++    for (int i = 0; i < 6; i++) {
++        period += seg[i];
++    }
++    t = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->slope_start[ch]) /
++        SCALE_MS;
++    if (t < delay) {
++        return min;
++    }
++    if (!period) {
++        return max;
++    }
++    t = (t - delay) % period;
++    if (t < seg[0]) {
++        return ramp(min, mid, t, seg[0]);
++    }
++    t -= seg[0];
++    if (t < seg[1]) {
++        return ramp(mid, max, t, seg[1]);
++    }
++    t -= seg[1];
++    if (t < seg[2]) {
++        return max;
++    }
++    t -= seg[2];
++    if (t < seg[3]) {
++        return ramp(max, mid, t, seg[3]);
++    }
++    t -= seg[3];
++    if (t < seg[4]) {
++        return ramp(mid, min, t, seg[4]);
++    }
++    return min;
++}
++
++static void an30259a_reset_regs(An30259aState *s)
++{
++    memset(s->reg, 0, sizeof(s->reg));
++}
++
++static void an30259a_write(An30259aState *s, uint8_t reg, uint8_t val)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    trace_an30259a_write(reg, val);
++    if (reg >= AN30259A_NREGS) {
++        return;
++    }
++    if (reg == REG_SRESET) {
++        if (val & 1) {
++            an30259a_reset_regs(s);
++        }
++        return;
++    }
++    if (reg == REG_LED_ON) {
++        for (int c = 0; c < AN30259A_CHANNELS; c++) {
++            if ((val & BIT(c + 4)) && !(s->reg[REG_LED_ON] & BIT(c + 4))) {
++                s->slope_start[c] = now;
++            }
++        }
++    }
++    s->reg[reg] = val;
++}
++
++static int an30259a_event(I2CSlave *i2c, enum i2c_event event)
++{
++    An30259aState *s = AN30259A(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->addr_phase = true;
++    }
++    return 0;
++}
++
++static uint8_t an30259a_recv(I2CSlave *i2c)
++{
++    An30259aState *s = AN30259A(i2c);
++    uint8_t val = s->ptr < AN30259A_NREGS ? s->reg[s->ptr] : 0;
++
++    s->ptr++;
++    return val;
++}
++
++static int an30259a_send(I2CSlave *i2c, uint8_t data)
++{
++    An30259aState *s = AN30259A(i2c);
++
++    if (s->addr_phase) {
++        s->addr_phase = false;
++        /* bit 7 asks for auto-increment; the pointer increments anyway */
++        s->ptr = data & 0x7f;
++        return 0;
++    }
++    an30259a_write(s, s->ptr++, data);
++    return 0;
++}
++
++static void an30259a_reset_hold(Object *obj, ResetType type)
++{
++    An30259aState *s = AN30259A(obj);
++
++    an30259a_reset_regs(s);
++    s->ptr = 0;
++    s->addr_phase = false;
++}
++
++static const VMStateDescription vmstate_an30259a = {
++    .name = TYPE_AN30259A,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, An30259aState),
++        VMSTATE_UINT8_ARRAY(reg, An30259aState, AN30259A_NREGS),
++        VMSTATE_UINT8(ptr, An30259aState),
++        VMSTATE_BOOL(addr_phase, An30259aState),
++        VMSTATE_INT64_ARRAY(slope_start, An30259aState, AN30259A_CHANNELS),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void an30259a_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    k->event = an30259a_event;
++    k->recv = an30259a_recv;
++    k->send = an30259a_send;
++    rc->phases.hold = an30259a_reset_hold;
++    dc->vmsd = &vmstate_an30259a;
++}
++
++static const TypeInfo an30259a_info = {
++    .name = TYPE_AN30259A,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(An30259aState),
++    .class_init = an30259a_class_init,
++};
++
++static void an30259a_register_types(void)
++{
++    type_register_static(&an30259a_info);
++}
++
++type_init(an30259a_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index acc5394..2aa7b25 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -72,6 +72,7 @@ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))
++system_ss.add(when: 'CONFIG_AN30259A', if_true: files('an30259a.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos_sysmmu.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 8fb85dd..1805ee8 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -485,6 +485,9 @@ mali400_pp_tile(int pp, int tx, int ty) "pp%d tile %d,%d"
+ mali400_pp_jump(uint32_t from, uint32_t to) "polygon list jump at 0x%08x to 0x%08x"
+ mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
+ 
++# an30259a.c
++an30259a_write(uint8_t reg, uint8_t val) "register 0x%02x <- 0x%02x"
++
+ # exynos4412_g2d.c
+ exynos4412_g2d_read(uint64_t off, uint32_t val) "offset 0x%03" PRIx64 " -> 0x%08x"
+ exynos4412_g2d_write(uint64_t off, uint64_t val) "offset 0x%03" PRIx64 " <- 0x%08" PRIx64
+diff --git a/include/hw/misc/an30259a.h b/include/hw/misc/an30259a.h
+new file mode 100644
+index 0000000..6e7aeda
+--- /dev/null
++++ b/include/hw/misc/an30259a.h
+@@ -0,0 +1,20 @@
++/*
++ * Panasonic AN30259A three channel LED driver
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_AN30259A_H
++#define HW_MISC_AN30259A_H
++
++#include "hw/core/qdev.h"
++
++#define TYPE_AN30259A "an30259a"
++#define AN30259A_CHANNELS 3
++
++/* What channel @ch shows now (its current, 0-255), blinking included */
++int an30259a_brightness(DeviceState *dev, int ch);
++
++#endif

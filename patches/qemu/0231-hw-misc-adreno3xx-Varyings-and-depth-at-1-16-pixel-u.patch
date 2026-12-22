@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:20:55 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Varyings and depth at 1/16 pixel up and
+ left
+
+With the device's own driver on both (Android 6 in the emulator, the
+same libGLESv2_adreno.so as a Nexus 7 running LineageOS 18.1), every
+interpolated varying and depth value of the comparison probe was higher
+by exactly (d/dx + d/dy) / 16: the Adreno 320 takes the barycentrics
+1/16 pixel up and left of the sample it uses for coverage and
+gl_FragCoord.  Varyings now differ by at most 64 ulps (they differed by
+millions), depth16 in 72 values instead of 256.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 15 ++++++++++-----
+ 1 file changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index f6a2d38..13d3e18 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -1694,11 +1694,16 @@ static void raster_tri(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+                     y >= t->miny && y <= t->maxy) {
+                     cov |= 1 << k;
+                 }
+-                /* barycentrics without the fill-rule bias */
+-                l1[k] = (float)((double)(e[1].a * px + e[1].b * py +
+-                                         e[1].c) / area);
+-                l2[k] = (float)((double)(e[2].a * px + e[2].b * py +
+-                                         e[2].c) / area);
++                /*
++                 * Barycentrics, for the varyings and depth, at 1/16 pixel
++                 * up and left of the sample (where an Adreno 320 takes
++                 * them: its varyings and depth are what the plane gives
++                 * there, with the same driver on both)
++                 */
++                l1[k] = (float)((double)(e[1].a * (px - 16) +
++                                         e[1].b * (py - 16) + e[1].c) / area);
++                l2[k] = (float)((double)(e[2].a * (px - 16) +
++                                         e[2].b * (py - 16) + e[2].c) / area);
+             }
+             if (cov) {
+                 shade_quad(j, w, t, &pr, qx, qy, cov, l1, l2);

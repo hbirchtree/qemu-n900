@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 16:27:34 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Fetch shaders from a 32 byte aligned start
+ address
+
+The SP fetches instructions four at a time: the low five bits of
+SP_xS_OBJ_START_REG are not part of the address.  Qualcomm's KitKat
+driver leaves other bits there.  For a large fragment shader, which
+it runs from memory (INSTRBUFFERMODE = cache) out of the same buffer
+as its vertex shaders, it writes 0x...0df for a program at 0x...0c0.
+The model ran from the byte address, executed garbage, and its global
+loads faulted over a million times until KGSL declared the GPU hung.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_ir3.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 5be8e22..655af74 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -526,8 +526,13 @@ Ir3Program *ir3_program_get(A3xxGpu *g, int stage)
+                                         : REG_SP_VS_CTRL_REG0);
+     uint32_t lenreg = a3xx_reg(g, stage ? REG_SP_FS_LENGTH_REG
+                                          : REG_SP_VS_LENGTH_REG);
++    /*
++     * The SP fetches in units of four instructions: the low five bits of
++     * the start address are not part of it.  Qualcomm's driver leaves
++     * other values there, e.g. 0x...0df for a program at 0x...0c0.
++     */
+     uint32_t start = a3xx_reg(g, stage ? REG_SP_FS_OBJ_START_REG
+-                                        : REG_SP_VS_OBJ_START_REG);
++                                        : REG_SP_VS_OBJ_START_REG) & ~0x1fu;
+     A3xxStageState *ss = &g->stage[stage];
+     bool buffer = (ctrl0 >> 1) & 1;
+     uint32_t len = lenreg * 4;          /* SHADERLENGTH: 4 instrs a unit */

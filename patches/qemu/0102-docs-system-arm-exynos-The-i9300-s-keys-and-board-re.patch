@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:07:01 +0100
+Subject: [PATCH] docs/system/arm/exynos: The i9300's keys and board revision
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 16 +++++++++++++---
+ 1 file changed, 13 insertions(+), 3 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index b4f5883..502fbd2 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -41,6 +41,8 @@ Supported devices
+ * MAX77686 PMIC with its RTC, MAX77693 charger and micro-USB interface
+   controller, MAX17047 fuel gauge (on GPIO bit-banged I2C), MELFAS MMS114
+   touchscreen (driven by the host pointer)
++* Power, volume and home keys (driven by QEMU's ``power``, ``volumeup``,
++  ``volumedown`` and ``home`` keys)
+ * EHCI USB host controller
+ * Thermal management unit, general purpose ADC, DRAM controller registers
+ 
+@@ -49,7 +51,8 @@ Missing devices
+ 
+ * USB OTG (DesignWare HS OTG), OHCI, audio (I2S, WM1811 codec)
+ * Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator
+-* HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors, keys
++* HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors, the
++  touch keys
+ * Watchdog
+ 
+ The rest of the peripheral space reads as zero and ignores writes.
+@@ -88,8 +91,8 @@ Running Android
+ 
+ Android images built for the phone boot with their own kernel and
+ ramdisk, unpacked from ``boot.img`` (kernel at offset 0x8000 of RAM,
+-ATAGs; the machine passes the SMDK4412 machine number that Samsung's boot
+-loader passes) and an eMMC image on ``-drive if=sd,index=1`` with the
++ATAGs; the machine passes the SMDK4412 machine number and the board
++revision, 12, that Samsung's boot loader passes) and an eMMC image on ``-drive if=sd,index=1`` with the
+ partition table the image's ``fstab`` expects:
+ 
+ .. code-block:: bash
+@@ -110,3 +113,10 @@ create its settings database and never starts its window manager.  Add
+ partition makes the firmware run in factory test mode; a
+ ``FactoryApp/factorymode`` file containing ``ON`` on it selects normal
+ mode.
++
++When Android turns the screen off, press the power key to turn it on again,
++for example from the monitor:
++
++.. code-block:: none
++
++  (qemu) sendkey power

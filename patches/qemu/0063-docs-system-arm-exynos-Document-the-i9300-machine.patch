@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:28:44 +0100
+Subject: [PATCH] docs/system/arm/exynos: Document the i9300 machine
+
+Describe the Galaxy S III machine: what it boots, the boot ROM and
+monitor stand-in, the devices it has and lacks, and how to run it.  List
+the new files under the Exynos entry in MAINTAINERS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ MAINTAINERS                |  8 +++++
+ docs/system/arm/exynos.rst | 72 +++++++++++++++++++++++++++++++++++---
+ 2 files changed, 75 insertions(+), 5 deletions(-)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 902db77..bee63c1 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -832,6 +832,14 @@ L: qemu-arm@nongnu.org
+ S: Odd Fixes
+ F: hw/*/exynos*
+ F: include/hw/*/exynos*
++F: hw/gpio/exynos4x12_pinctrl.c
++F: include/hw/gpio/exynos4x12_pinctrl.h
++F: hw/misc/max77686.c
++F: hw/misc/max77693.c
++F: hw/misc/max17047.c
++F: hw/input/mms114.c
++F: hw/sd/dw_mmc.c
++F: include/hw/sd/dw_mmc.h
+ F: docs/system/arm/exynos.rst
+ F: tests/functional/arm/test_smdkc210.py
+ 
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index 86894bc..1031bf6 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -1,9 +1,71 @@
+-Exynos4 boards (``nuri``, ``smdkc210``)
+-=======================================
++Exynos4 boards (``nuri``, ``smdkc210``, ``i9300``)
++==================================================
+ 
+-These are machines which use the Samsung Exynos4210 SoC, which has Cortex-A9 CPUs.
++These are machines which use Samsung Exynos4 SoCs, which have Cortex-A9 CPUs.
+ 
+-``nuri`` models the Samsung NURI board.
++``nuri`` models the Samsung NURI board (Exynos4210).
+ 
+-``smdkc210`` models the Samsung SMDKC210 board.
++``smdkc210`` models the Samsung SMDKC210 board (Exynos4210).
+ 
++``i9300`` models the Samsung Galaxy S III, GT-I9300 (Exynos4412).
++
++Samsung Galaxy S III (``i9300``)
++--------------------------------
++
++The machine boots an unmodified Linux kernel with the mainline
++``exynos4412-i9300.dtb`` device tree, for instance the postmarketOS kernel
++for this phone (device ``samsung-m0``, package
++``linux-postmarketos-exynos4``).
++
++As on the phone, Linux runs in the non-secure world under Samsung's secure
++monitor.  A small stand-in for the boot ROM and monitor answers its monitor
++calls (secondary core start-up, L2 cache controller set-up, idle); no
++firmware image is needed.
++
++Supported devices
++"""""""""""""""""
++
++* Four Cortex-A9 cores with TrustZone, started through the power management
++  unit as Linux brings them online
++* GIC, interrupt combiner, multi-core timer (MCT), PWM timers, RTC
++* Clock controller (CMU) with typical PLL and divider settings, power
++  management unit with power domains
++* Pin controllers (GPIO, pin mux, external and wake-up interrupts)
++* UARTs, I2C controllers, PL330 DMA controllers
++* SD host controllers (microSD slot) and DesignWare MMC host (eMMC)
++* Display controller (FIMD) behind its System MMU, MIPI DSI master and the
++  command interface of the S6E8AA0 720x1280 AMOLED panel
++* ARM Mali-400 MP4 GPU (drm/lima, Mesa lima)
++* MAX77686 PMIC with its RTC, MAX77693 charger and micro-USB interface
++  controller, MAX17047 fuel gauge (on GPIO bit-banged I2C), MELFAS MMS114
++  touchscreen (driven by the host pointer)
++* EHCI USB host controller
++
++Missing devices
++"""""""""""""""
++
++* USB OTG (DesignWare HS OTG), OHCI, audio (I2S, WM1811 codec)
++* Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator, G2D
++* HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors, keys
++* Thermal management unit, watchdog, ADC
++
++The rest of the peripheral space reads as zero and ignores writes.
++
++Running Linux
++"""""""""""""
++
++The first serial port is UART2, the phone's console UART (``ttySAC2``); the
++other UARTs follow in order.  ``-drive if=sd,index=0`` is the microSD card,
++``-drive if=sd,index=1`` the eMMC:
++
++.. code-block:: bash
++
++  $ qemu-system-arm -M i9300 \
++      -kernel zImage -dtb exynos4412-i9300.dtb -initrd initramfs.cpio.gz \
++      -append "console=ttySAC2,115200" \
++      -serial mon:stdio \
++      -drive if=sd,index=0,format=raw,file=sdcard.img \
++      -drive if=sd,index=1,format=raw,file=emmc.img
++
++The display shows in QEMU's window; the mouse acts as a finger on the
++touchscreen.  ``-m`` sets the RAM size, 1 GiB by default as on the phone.

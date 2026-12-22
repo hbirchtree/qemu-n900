@@ -1,0 +1,314 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:47:20 +0100
+Subject: [PATCH] hw/misc: Add the Exynos4412 thermal management unit
+
+Samsung's 3.0 kernel probes the TMU late in boot.  With nothing behind
+its registers the probe waits for the idle bit in STATUS, gives up with
+"failed to start tmu driver" and frees its state while the polling
+delayed work it has already queued is still pending.  The freed timer
+then corrupts the timer wheel, and the kernel oopses in
+get_next_timer_interrupt or trips BUG_ON in cascade() a few seconds
+later.
+
+Model the sensor: STATUS always reads idle, TRIMINFO holds TE1 = 55
+(TE2 = 85), the reload bit in TRIMINFO_CON completes at once, and
+CURRENT_TEMP follows a "temperature" property (40 degrees C by default,
+settable with qom-set) through one-point trimming.  Rising thresholds
+0-3 raise INTSTAT bits 0, 4, 8 and 12 and the interrupt when enabled;
+EMUL_CON's emulation mode is honoured.  Map it at 0x100c0000 on
+combiner group 2 bit 4.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c      |   6 +
+ hw/misc/exynos4412_tmu.c | 234 +++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build      |   2 +-
+ 3 files changed, 241 insertions(+), 1 deletion(-)
+ create mode 100644 hw/misc/exynos4412_tmu.c
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index f05064c..583e35e 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -62,6 +62,7 @@
+ #define EXYNOS4412_MSHC_ADDR            0x12550000
+ #define EXYNOS4412_EHCI_ADDR            0x12580000
+ #define EXYNOS4412_ADC_ADDR             0x126c0000
++#define EXYNOS4412_TMU_ADDR             0x100c0000
+ #define EXYNOS4412_PDMA0_ADDR           0x12680000
+ #define EXYNOS4412_PDMA1_ADDR           0x12690000
+ #define EXYNOS4412_MDMA_ADDR            0x12850000
+@@ -109,6 +110,7 @@ static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
+ };
+ #define COMBINER_GPIO_AUDIO 10      /* pinctrl 2, bit 0 */
+ #define COMBINER_ADC        10      /* bit 3 */
++#define COMBINER_TMU        2       /* bit 4 */
+ #define COMBINER_FIMD0      11      /* bits 0-2: fifo, vsync, lcd_sys */
+ #define COMBINER_MCT        12      /* bits 5-7: global comparators 1-3 */
+ #define COMBINER_SYSMMU     5       /* bit 2: FIMD0's System MMU */
+@@ -673,6 +675,10 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     sysbus_create_simple("exynos4412.adc", EXYNOS4412_ADC_ADDR,
+                          exynos4412_combiner_irq(s, COMBINER_ADC, 3));
+ 
++    /* Thermal management unit */
++    sysbus_create_simple("exynos4412.tmu", EXYNOS4412_TMU_ADDR,
++                         exynos4412_combiner_irq(s, COMBINER_TMU, 4));
++
+     /* USB host */
+     sysbus_create_simple(TYPE_EXYNOS4210_EHCI, EXYNOS4412_EHCI_ADDR,
+                          exynos4412_spi(s, SPI_USB_HOST));
+diff --git a/hw/misc/exynos4412_tmu.c b/hw/misc/exynos4412_tmu.c
+new file mode 100644
+index 0000000..7642a73
+--- /dev/null
++++ b/hw/misc/exynos4412_tmu.c
+@@ -0,0 +1,234 @@
++/*
++ * Samsung Exynos4412 thermal management unit (TMU)
++ *
++ * One sensor.  The current temperature code follows the "temperature"
++ * property (degrees C, settable at run time with qom-set) through
++ * one-point trimming: code = temperature - 25 + TE1, with TE1 = 55 in
++ * TRIMINFO.  Rising thresholds 0-3 in THD_TEMP_RISE raise INTSTAT bits
++ * 0, 4, 8 and 12 and the interrupt when enabled in INTEN; falling
++ * thresholds are not modelled.  STATUS always reads idle, which is what
++ * drivers wait for before starting the sensor.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "qapi/visitor.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_EXYNOS4412_TMU "exynos4412.tmu"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412TmuState, EXYNOS4412_TMU)
++
++#define TMU_TRIMINFO        0x00
++#define TMU_TRIMINFO_CON    0x14
++#define TMU_CONTROL         0x20
++#define TMU_STATUS          0x28
++#define TMU_SAMPLING_INT    0x2c
++#define TMU_CURRENT_TEMP    0x40
++#define TMU_THD_TEMP_RISE   0x50
++#define TMU_THD_TEMP_FALL   0x54
++#define TMU_PAST_TEMP0_3    0x60
++#define TMU_INTEN           0x70
++#define TMU_INTSTAT         0x74
++#define TMU_INTCLEAR        0x78
++#define TMU_EMUL_CON        0x80
++#define TMU_REGS_SIZE       0x100
++
++#define TMU_CONTROL_CORE_EN BIT(0)
++#define TMU_STATUS_IDLE     BIT(0)
++#define TMU_TE1             55
++#define TMU_TE2             85
++#define TMU_RISE_MASK       0x1111
++
++struct Exynos4412TmuState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    uint32_t reg[TMU_REGS_SIZE / 4];
++    int32_t temperature;
++};
++
++static uint8_t exynos4412_tmu_code(Exynos4412TmuState *s)
++{
++    uint32_t emul = s->reg[TMU_EMUL_CON / 4];
++
++    if (emul & 1) {
++        /* Emulation mode: the temperature code comes from EMUL_CON */
++        return extract32(emul, 8, 8);
++    }
++    return MIN(MAX(s->temperature - 25 + TMU_TE1, 0), 255);
++}
++
++static void exynos4412_tmu_update(Exynos4412TmuState *s)
++{
++    uint32_t rise = s->reg[TMU_THD_TEMP_RISE / 4];
++    uint8_t code = exynos4412_tmu_code(s);
++    int i;
++
++    if (s->reg[TMU_CONTROL / 4] & TMU_CONTROL_CORE_EN) {
++        for (i = 0; i < 4; i++) {
++            uint8_t thd = extract32(rise, i * 8, 8);
++
++            if (thd && code >= thd) {
++                s->reg[TMU_INTSTAT / 4] |= BIT(i * 4);
++            }
++        }
++    }
++    qemu_set_irq(s->irq, !!(s->reg[TMU_INTSTAT / 4] &
++                            s->reg[TMU_INTEN / 4] & TMU_RISE_MASK));
++}
++
++static uint64_t exynos4412_tmu_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    Exynos4412TmuState *s = opaque;
++
++    switch (offset) {
++    case TMU_STATUS:
++        return TMU_STATUS_IDLE;
++    case TMU_CURRENT_TEMP:
++        return (s->reg[TMU_CONTROL / 4] & TMU_CONTROL_CORE_EN) ?
++               exynos4412_tmu_code(s) : 0;
++    case TMU_PAST_TEMP0_3:
++        return exynos4412_tmu_code(s) * 0x01010101u;
++    case TMU_INTCLEAR:
++        return 0;
++    default:
++        return s->reg[offset / 4];
++    }
++}
++
++static void exynos4412_tmu_write(void *opaque, hwaddr offset,
++                                 uint64_t val, unsigned size)
++{
++    Exynos4412TmuState *s = opaque;
++
++    switch (offset) {
++    case TMU_TRIMINFO:
++    case TMU_STATUS:
++    case TMU_CURRENT_TEMP:
++    case TMU_PAST_TEMP0_3:
++    case TMU_INTSTAT:
++        break;
++    case TMU_TRIMINFO_CON:
++        /* The reload bit completes at once */
++        s->reg[offset / 4] = val & ~1u;
++        break;
++    case TMU_INTCLEAR:
++        s->reg[TMU_INTSTAT / 4] &= ~val;
++        break;
++    default:
++        s->reg[offset / 4] = val;
++        break;
++    }
++    exynos4412_tmu_update(s);
++}
++
++static const MemoryRegionOps exynos4412_tmu_ops = {
++    .read = exynos4412_tmu_read,
++    .write = exynos4412_tmu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4412_tmu_get_temp(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    Exynos4412TmuState *s = EXYNOS4412_TMU(obj);
++
++    visit_type_int32(v, name, &s->temperature, errp);
++}
++
++static void exynos4412_tmu_set_temp(Object *obj, Visitor *v, const char *name,
++                                    void *opaque, Error **errp)
++{
++    Exynos4412TmuState *s = EXYNOS4412_TMU(obj);
++    int32_t temp;
++
++    if (!visit_type_int32(v, name, &temp, errp)) {
++        return;
++    }
++    if (temp < -25 || temp > 200) {
++        error_setg(errp, "temperature %d C out of range", temp);
++        return;
++    }
++    s->temperature = temp;
++    exynos4412_tmu_update(s);
++}
++
++static void exynos4412_tmu_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4412TmuState *s = EXYNOS4412_TMU(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[TMU_TRIMINFO / 4] = TMU_TE1 | (TMU_TE2 << 8);
++}
++
++static void exynos4412_tmu_reset_exit(Object *obj, ResetType type)
++{
++    exynos4412_tmu_update(EXYNOS4412_TMU(obj));
++}
++
++static void exynos4412_tmu_init(Object *obj)
++{
++    Exynos4412TmuState *s = EXYNOS4412_TMU(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos4412_tmu_ops, s,
++                          TYPE_EXYNOS4412_TMU, TMU_REGS_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    s->temperature = 40;
++    object_property_add(obj, "temperature", "int32",
++                        exynos4412_tmu_get_temp, exynos4412_tmu_set_temp,
++                        NULL, NULL);
++}
++
++static const VMStateDescription exynos4412_tmu_vmstate = {
++    .name = TYPE_EXYNOS4412_TMU,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4412TmuState, TMU_REGS_SIZE / 4),
++        VMSTATE_INT32(temperature, Exynos4412TmuState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void exynos4412_tmu_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Exynos4412 thermal management unit";
++    dc->vmsd = &exynos4412_tmu_vmstate;
++    rc->phases.hold = exynos4412_tmu_reset_hold;
++    rc->phases.exit = exynos4412_tmu_reset_exit;
++}
++
++static const TypeInfo exynos4412_tmu_info = {
++    .name          = TYPE_EXYNOS4412_TMU,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412TmuState),
++    .instance_init = exynos4412_tmu_init,
++    .class_init    = exynos4412_tmu_class_init,
++};
++
++static void exynos4412_tmu_register(void)
++{
++    type_register_static(&exynos4412_tmu_info);
++}
++
++type_init(exynos4412_tmu_register)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index a5f2eb2..3ddf602 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -68,7 +68,7 @@ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+   'exynos4412_pmu.c', 'exynos4412_cmu.c', 'exynos4412_dmc.c',
+-  'exynos4412_adc.c'))
++  'exynos4412_adc.c', 'exynos4412_tmu.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))

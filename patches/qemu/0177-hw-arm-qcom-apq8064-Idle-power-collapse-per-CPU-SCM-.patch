@@ -1,0 +1,171 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:34:28 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Idle power collapse, per-CPU SCM
+ mailboxes, keys
+
+TERMINATE_PC (svc 1, cmd 2) is how an idle CPU asks the secure world to
+power it down; Linux 3.4's msm_pm and mainline's SPM cpuidle make it on
+every deep idle.  Answering "not supported" turned idle into a busy loop
+logging millions of unimplemented calls.  Now the monitor waits for an
+interrupt (WFI) and returns, which Linux takes as a power collapse
+aborted by a pending interrupt.
+
+Give each CPU its own SCM mailbox: with MTTCG, CPUs idling at the same
+time could overwrite each other's arguments between storing them and
+starting the call.
+
+Pull up every active low key and switch GPIO of the PM8921, not only
+two: with volume up and the others reading as pressed, Android started
+in safe mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c         | 40 +++++++++++++++++++++++++++++------
+ include/hw/arm/qcom-apq8064.h | 16 ++++++++++----
+ 2 files changed, 45 insertions(+), 11 deletions(-)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index de0cc64..4592a34 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -134,7 +134,10 @@ static const uint32_t apq8064_monitor[] = {
+     0xe88c00ff, /* 28: stmia r12, {r0-r7} */
+     0xe58c0020, /* 2c: str r0, [r12, #0x20]  go */
+     0xe89c000f, /* 30: ldmia r12, {r0-r3} */
+-    0xe1b0f00e, /* 34: movs pc, lr */
++    0xe59cc024, /* 34: ldr r12, [r12, #0x24]  wait for an interrupt? */
++    0xe35c0000, /* 38: cmp r12, #0 */
++    0x1320f003, /* 3c: wfine */
++    0xe1b0f00e, /* 40: movs pc, lr */
+ };
+ 
+ qemu_irq apq8064_spi(QcomApq8064State *s, int n)
+@@ -156,6 +159,7 @@ static qemu_irq apq8064_ppi(QcomApq8064State *s, int cpu, int ppi)
+ #define SCM_FNID(svc, cmd)          (((svc) << 10) | (cmd))
+ #define SCM_SVC_BOOT                0x01
+ #define SCM_BOOT_SET_ADDR           0x01
++#define SCM_BOOT_TERMINATE_PC       0x02
+ #define SCM_BOOT_SET_DLOAD_MODE     0x10
+ #define SCM_SVC_INFO                0x06
+ #define SCM_INFO_IS_CALL_AVAIL      0x01
+@@ -204,6 +208,15 @@ static uint32_t scm_atomic_call(QcomApq8064State *s, uint32_t *r)
+     switch (fnid) {
+     case SCM_FNID(SCM_SVC_BOOT, SCM_BOOT_SET_ADDR):
+         return scm_set_boot_addr(s, r[2], r[3]);
++    case SCM_FNID(SCM_SVC_BOOT, SCM_BOOT_TERMINATE_PC):
++        /*
++         * Power collapse of an idle CPU (Linux 3.4's msm_pm).  The CPU
++         * would lose its state and restart at its warm boot address when
++         * woken; instead the monitor waits for an interrupt and returns,
++         * which Linux takes as a collapse aborted by that interrupt.
++         */
++        r[9] = 1;
++        return SCM_OK;
+     default:
+         qemu_log_mask(LOG_UNIMP, "apq8064 scm: atomic call 0x%x\n", fnid);
+         return SCM_EOPNOTSUPP;
+@@ -259,11 +272,11 @@ static uint32_t scm_buffer_call(QcomApq8064State *s, hwaddr cmd)
+     return ret;
+ }
+ 
+-static void scm_call(QcomApq8064State *s)
++static void scm_call(QcomApq8064State *s, uint32_t *r)
+ {
+-    uint32_t *r = s->scm_regs;
+     uint32_t ret;
+ 
++    r[9] = 0;
+     if (r[0] & BIT(31)) {
+         /* SMCCC style: Linux probes for it, but this firmware predates it */
+         ret = SMCCC_NOT_SUPPORTED;
+@@ -278,16 +291,25 @@ static void scm_call(QcomApq8064State *s)
+     r[1] = r[2] = r[3] = 0;
+ }
+ 
++/* Each CPU has its own mailbox, as calls from several CPUs may overlap */
++static uint32_t *scm_mailbox(QcomApq8064State *s)
++{
++    int cpu = current_cpu ? current_cpu->cpu_index % APQ8064_NCPUS : 0;
++
++    return s->scm_regs[cpu];
++}
++
+ static MemTxResult scm_mailbox_read(void *opaque, hwaddr offset,
+                                     uint64_t *data, unsigned size,
+                                     MemTxAttrs attrs)
+ {
+     QcomApq8064State *s = opaque;
++    uint32_t *r = scm_mailbox(s);
+ 
+     if (!attrs.secure) {
+         return MEMTX_ERROR;
+     }
+-    *data = offset / 4 < ARRAY_SIZE(s->scm_regs) ? s->scm_regs[offset / 4] : 0;
++    *data = offset / 4 < ARRAY_SIZE(s->scm_regs[0]) ? r[offset / 4] : 0;
+     return MEMTX_OK;
+ }
+ 
+@@ -296,14 +318,15 @@ static MemTxResult scm_mailbox_write(void *opaque, hwaddr offset,
+                                      MemTxAttrs attrs)
+ {
+     QcomApq8064State *s = opaque;
++    uint32_t *r = scm_mailbox(s);
+ 
+     if (!attrs.secure) {
+         return MEMTX_ERROR;
+     }
+     if (offset == 0x20) {
+-        scm_call(s);
+-    } else if (offset / 4 < ARRAY_SIZE(s->scm_regs)) {
+-        s->scm_regs[offset / 4] = data;
++        scm_call(s, r);
++    } else if (offset / 4 < ARRAY_SIZE(s->scm_regs[0])) {
++        r[offset / 4] = data;
+     }
+     return MEMTX_OK;
+ }
+@@ -693,6 +716,9 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->dsi), 0, APQ8064_DSI);
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->dsi), 0,
+                        apq8064_spi(s, APQ8064_SPI_DSI));
++    qdev_connect_gpio_out_named(DEVICE(&s->mdp), "frame-done", 0,
++                                qdev_get_gpio_in_named(DEVICE(&s->dsi),
++                                                       "mdp-done", 0));
+ 
+     /*
+      * GPU: Adreno 320 ("qcom,adreno-320.2").  It fetches through the GFX3D
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index a07ea9d..3d2df39 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -98,16 +98,24 @@ struct QcomApq8064State {
+     MemoryRegion bamdma;
+     uint32_t sfpb_mutex[64];
+ 
+-    /* secure monitor state */
+-    uint32_t scm_regs[9];
++    /* secure monitor state: a mailbox for each CPU, r0-r7, go, wfi */
++    uint32_t scm_regs[APQ8064_NCPUS][10];
+     uint32_t cold_boot_addr[APQ8064_NCPUS];
+     uint32_t warm_boot_addr[APQ8064_NCPUS];
+ };
+ 
+ #define APQ8064_NUM_GPIOS       90
+ 
+-/* PM8921 GPIOs that read high when nothing drives them (volume keys) */
+-#define APQ8064_PM8921_PULLUPS  (BIT_ULL(3) | BIT_ULL(37))
++/*
++ * PM8921 GPIOs that read high when nothing drives them: the active low
++ * keys and switches of the reference boards and the Nexus 7, so that none
++ * reads as pressed (Android starts in safe mode when volume down is held).
++ * Bit n is GPIO n + 1: camera focus/snap 3/4, rotation lock 8/42, home 27,
++ * volume down 30/38, volume up 35.
++ */
++#define APQ8064_PM8921_PULLUPS  (BIT_ULL(2) | BIT_ULL(3) | BIT_ULL(7) | \
++                                 BIT_ULL(26) | BIT_ULL(29) | BIT_ULL(34) | \
++                                 BIT_ULL(37) | BIT_ULL(41))
+ 
+ /* Lay out shared memory (SMEM) at @base as the boot loader does */
+ void apq8064_smem_init(hwaddr base, uint32_t size);

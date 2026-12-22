@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:34:28 +0100
+Subject: [PATCH] hw/misc/qcom_msm_iommu: Trace context register writes
+
+Pagetable switches (TTBR0) and TLB operations come from the CPU or,
+for the GPU's IOMMU, from the GPU's own command processor; trace them
+to follow which pagetable a fault happens under.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_msm_iommu.c | 2 ++
+ hw/misc/trace-events     | 1 +
+ 2 files changed, 3 insertions(+)
+
+diff --git a/hw/misc/qcom_msm_iommu.c b/hw/misc/qcom_msm_iommu.c
+index 1fea5be..d9a67f9 100644
+--- a/hw/misc/qcom_msm_iommu.c
++++ b/hw/misc/qcom_msm_iommu.c
+@@ -262,6 +262,8 @@ static void qcom_iommu_write(void *opaque, hwaddr offset, uint64_t value,
+     if (ctx >= s->num_ctx) {
+         return;     /* other global registers, TLB operations */
+     }
++    trace_qcom_msm_iommu_ctx_write(object_get_canonical_path_component(
++                                   OBJECT(s)), ctx, reg, value);
+     switch (reg) {
+     case CTX_FSR:
+         *ctx_reg(s, ctx, CTX_FSR) &= ~value;
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index dc2249d..6cd302c 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -508,6 +508,7 @@ ak8975_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+ qcom_rpm_request(uint32_t ctx, uint32_t sel0, uint32_t sel1, uint32_t sel2, uint32_t sel3) "ctx 0x%x sel 0x%08x 0x%08x 0x%08x 0x%08x"
+ 
+ # qcom_msm_iommu.c
++qcom_msm_iommu_ctx_write(const char *name, int ctx, uint32_t reg, uint32_t val) "%s context %d reg 0x%03x <- 0x%08x"
+ qcom_msm_iommu_translate(int mid, int ctx, uint64_t va, uint64_t pa) "mid %d context %d 0x%" PRIx64 " -> 0x%" PRIx64
+ 
+ # adreno3xx.c

@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:28:55 +0100
+Subject: [PATCH] docs/system/arm/asusflo: Document the GPU
+
+The asusflo machine now has the Adreno 320: say so, and what Linux needs
+to bring it up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index c93aace..7ab93e8 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -37,12 +37,12 @@ Supported devices
+ * IOMMUs of the multimedia cores (MSM IOMMU v1)
+ * MDP4 display processor with the DSI controller, PLL and PHY, showing
+   the 1200x1920 panel on QEMU's display
++* Adreno 320 GPU (see :doc:`virt` for the model) behind the GFX3D IOMMU,
++  powered by the MMCC GFX3D footswitch
+ 
+ Missing devices
+ """""""""""""""
+ 
+-* The Adreno 320 GPU (its register range reads as zero; the slot, its
+-  interrupt, IOMMU, clocks and power switch are in place)
+ * BAM and ADM DMA engines (the SD controller works by programmed I/O)
+ * I2C (QUP) controllers and the devices on them: touchscreen, charger,
+   fuel gauge, sensors
+@@ -67,9 +67,12 @@ GSBI6 UART.  ``-drive if=sd,index=0`` is the eMMC:
+       -drive if=sd,index=0,format=raw,file=emmc.img
+ 
+ The display shows in QEMU's window once Linux sets a mode, for instance
+-``console=tty0`` on the kernel command line or ``modetest -M msm``; with
+-Mesa, ``MESA_LOADER_DRIVER_OVERRIDE=kms_swrast kmscube`` renders with
+-llvmpipe.  ``-m`` sets the RAM size, 2 GiB by default as on the tablet;
++``console=tty0`` on the kernel command line or ``modetest -M msm``.
++drm/msm brings the GPU up when the root file system has the Adreno 3xx
++microcode (``qcom/a300_pm4.fw`` and ``qcom/a300_pfp.fw``); Mesa's
++freedreno driver then renders on it (``kmscube`` reports the renderer
++``FD320``), and ``MESA_LOADER_DRIVER_OVERRIDE=kms_swrast`` renders with
++llvmpipe instead.  ``-m`` sets the RAM size, 2 GiB by default as on the tablet;
+ the first 2 MiB are left out of what Linux is given, as the boot loader
+ does, because they hold the memory shared with the RPM.
+ 

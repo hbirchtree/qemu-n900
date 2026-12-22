@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:56:20 +0100
+Subject: [PATCH] hw/misc/mali400: Colour conversion, dithering and blending as
+ measured
+
+With an 8 bit tilebuffer the PP converts the fragment colour to 8 bits
+before it blends, and blends in integers.  The model blended in floating
+point and rounded the result to nearest, so half intensities came out as
+0x80 where the hardware gives 0x7f, and it ignored the dither bit Mali's
+own driver sets for every draw by default (GL_DITHER).
+
+Model what a Galaxy S III's Mali-400 MP4 does, measured with glReadPixels
+and matched exactly:
+
+- conversion: floor(x - floor(x) / 256 + t) with x = clamp(v) * 256, the
+  rounding point t half a step without dither;
+- dither (RSW word 14 bit 13): t = (m + 0.5) / 16 from a 4x4 ordered
+  matrix indexed by pixel position, flipped vertically with frame
+  register 21 bit 9;
+- blending: source colour and alpha converted (and dithered) first, then
+  ((s * sf * 257) >> 8) + ((d * df * 257) >> 8) + 8 * 32t + 2, shifted
+  down by 8 and clamped.
+
+Floating point tilebuffers keep the previous path.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 95 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 90 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 4a2c7d5..f3fefc0 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1070,7 +1070,8 @@ typedef struct PPState {
+     uint8_t stencil[256];
+ 
+     bool fp16_tb;
+-    bool flip_fragcoord, flip_derivatives, flip_sprites;
++    bool flip_fragcoord, flip_derivatives, flip_sprites, flip_dither;
++    int dither_oy;
+     float origin_y;
+ } PPState;
+ 
+@@ -1945,6 +1946,50 @@ static float pp_blend_eq(int func, float s, float sf, float d, float df)
+     }
+ }
+ 
++/*
++ * With an 8 bit tilebuffer the PP turns the fragment colour into 8 bits
++ * before blending and blends in integers.  The rounding point is
++ * @t32 / 32 of a step: half a step, or a 4x4 ordered dither when the RSW
++ * enables dithering.  Measured on a Galaxy S III's Mali-400 MP4 against
++ * glReadPixels: plain conversion of every fp16 value on a 1/2048 grid, the
++ * dither pattern, and 32768 blended samples, all exact.
++ */
++static const uint8_t pp_dither_matrix[4][4] = {
++    { 5, 13, 7, 15 }, { 9, 1, 11, 3 }, { 6, 14, 4, 12 }, { 10, 2, 8, 0 },
++};
++
++static int pp_unorm8(float v, int t32)
++{
++    double x = MIN(MAX(v, 0.0f), 1.0f) * 256.0;
++
++    return MIN((int)floor(x - floor(x) / 256 + t32 / 32.0), 255);
++}
++
++static int pp_blend_eq8(int func, int s, int sf, int d, int df, int t32)
++{
++    int ps = (s * sf * 257) >> 8, pd = (d * df * 257) >> 8;
++    int v;
++
++    switch (func) {
++    case 0:
++        v = ps - pd;
++        break;
++    case 1:
++        v = pd - ps;
++        break;
++    default:
++        v = ps + pd;
++        break;
++    }
++    v = MIN(MAX((v + t32 * 8 + 2) >> 8, 0), 255);
++    if (func == 4) {
++        v = MIN(v, d);
++    } else if (func == 5) {
++        v = MAX(v, d);
++    }
++    return v;
++}
++
+ static float pp_quantize(PPState *st, float v)
+ {
+     v = MIN(MAX(v, 0.0f), 1.0f);
+@@ -1983,6 +2028,9 @@ static uint8_t pp_logicop(int op, uint8_t s, uint8_t d)
+ static void pp_output_fragment(PPState *st, PPQuad *q, int l, int px, int py,
+                                uint32_t z, bool depth_only_test)
+ {
++    int dy = st->flip_dither ? st->dither_oy - py : py;
++    int t32 = rsw_bits(&st->rsw, 14, 13, 1) ?
++              pp_dither_matrix[dy & 3][px & 3] * 2 + 1 : 16;
+     PPRsw *r = &st->rsw;
+     int i = py * 16 + px;
+     int frag_reg = rsw_bits(r, 8, 16, 4);
+@@ -2065,6 +2113,45 @@ static void pp_output_fragment(PPState *st, PPQuad *q, int l, int px, int py,
+             rsw_bits(r, 0, 0, 8) / 255.0f, rsw_bits(r, 1, 16, 8) / 255.0f,
+         };
+ 
++        int sf_rgb = rsw_bits(r, 2, 6, 5), df_rgb = rsw_bits(r, 2, 11, 5);
++        int sf_a = rsw_bits(r, 2, 16, 4) | 16;
++        int df_a = rsw_bits(r, 2, 20, 4) | 16;
++
++        if (!st->fp16_tb) {
++            float s8[4], s18[4];
++            int si[4];
++
++            for (int c = 0; c < 4; c++) {
++                si[c] = pp_unorm8(src[c], t32);
++                s8[c] = si[c] / 255.0f;
++                s18[c] = pp_unorm8(src1[c], t32) / 255.0f;
++            }
++            for (int c = 0; c < 4; c++) {
++                int di = (int)rintf(dst[c] * 255.0f);
++                int v;
++
++                if (!(cmask & (1 << c))) {
++                    continue;
++                }
++                if (func_rgb == 3) {
++                    v = pp_logicop(rsw_bits(r, 2, c == 3 ? 16 : 6, 4), si[c],
++                                   di);
++                } else {
++                    int sf = c == 3 ? sf_a : sf_rgb;
++                    int df = c == 3 ? df_a : df_rgb;
++                    float sfv = pp_blend_factor(sf, c == 3, s8, s18, dst, cst,
++                                                c);
++                    float dfv = pp_blend_factor(df, c == 3, s8, s18, dst, cst,
++                                                c);
++
++                    v = pp_blend_eq8(c == 3 ? func_a : func_rgb, si[c],
++                                     (int)rintf(sfv * 255.0f), di,
++                                     (int)rintf(dfv * 255.0f), t32);
++                }
++                dst[c] = v / 255.0f;
++            }
++            return;
++        }
+         if (func_rgb == 3) {
+             int op = rsw_bits(r, 2, 6, 4);
+             int opa = rsw_bits(r, 2, 16, 4);
+@@ -2075,10 +2162,6 @@ static void pp_output_fragment(PPState *st, PPQuad *q, int l, int px, int py,
+                 out[c] = pp_logicop(c == 3 ? opa : op, sv, dv) / 255.0f;
+             }
+         } else {
+-            int sf_rgb = rsw_bits(r, 2, 6, 5), df_rgb = rsw_bits(r, 2, 11, 5);
+-            int sf_a = rsw_bits(r, 2, 16, 4) | 16;
+-            int df_a = rsw_bits(r, 2, 20, 4) | 16;
+-
+             for (int c = 0; c < 3; c++) {
+                 float sfv = pp_blend_factor(sf_rgb, false, src, src1, dst,
+                                             cst, c);
+@@ -2837,7 +2920,9 @@ void mali_pp_run(MaliCore *c)
+ 
+         /* with "scale fragcoord" the origin is given in half pixels */
+         st->origin_y = (job->frame[21] & (1 << 2)) ? oy / 2 : oy;
++        st->dither_oy = (int)st->origin_y - 1;
+     }
++    st->flip_dither = job->frame[21] & (1 << 9);
+ 
+     /*
+      * Writeback layout 2 is 16x16 u-interleaved tiles with the pitch in

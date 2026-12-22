@@ -1,0 +1,551 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:40:10 +0100
+Subject: [PATCH] hw/display: Add Exynos4 MIPI DSI master
+
+Model the DSIM of the Exynos4210/4412 as far as Linux's samsung-dsim
+driver uses it: software and function reset with the reset release
+interrupt, PLL and lane stop-state status, the SFR packet header and
+payload FIFOs, the RX FIFO, interrupt source and mask registers.
+
+Pixels are not carried over this model; FIMD draws the frame buffer to
+the display itself.  The far end of the link answers DCS reads the way a
+Samsung S6E8AA0 panel does (MTP ID at 0xd1, power mode) and follows sleep
+and display on/off commands; the ID is a property since the panel driver
+picks its tables by the version byte.  Packets complete, and replies
+arrive, 10 us after their header is written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_dsim.c | 492 +++++++++++++++++++++++++++++++++++
+ hw/display/meson.build       |   2 +-
+ hw/display/trace-events      |   6 +
+ 3 files changed, 499 insertions(+), 1 deletion(-)
+ create mode 100644 hw/display/exynos4210_dsim.c
+
+diff --git a/hw/display/exynos4210_dsim.c b/hw/display/exynos4210_dsim.c
+new file mode 100644
+index 0000000..1296dfd
+--- /dev/null
++++ b/hw/display/exynos4210_dsim.c
+@@ -0,0 +1,492 @@
++/*
++ * Samsung Exynos4 MIPI DSI master (DSIM) with an attached command-mode
++ * view of the panel
++ *
++ * The controller side: software reset, PLL and lane status, the SFR
++ * packet header and payload FIFOs, the RX FIFO and the interrupt source
++ * and mask registers, enough for the Linux samsung-dsim driver to bring
++ * the link up and exchange DCS commands with the panel.
++ *
++ * Pixels do not travel over this model: FIMD draws the frame buffer to
++ * the display directly.  The panel end answers reads the way a Samsung
++ * S6E8AA0 AMOLED panel does (MTP ID at 0xd1, power mode at 0x0a) and
++ * tracks sleep and display on/off; every other read returns zeros.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/fifo8.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_EXYNOS4210_DSIM "exynos4210.dsim"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4210DsimState, EXYNOS4210_DSIM)
++
++#define DSIM_REGS_SIZE      0x100
++
++#define DSIM_STATUS         0x00
++#define DSIM_SWRST          0x04
++#define DSIM_CLKCTRL        0x08
++#define DSIM_INTSRC         0x2c
++#define DSIM_INTMSK         0x30
++#define DSIM_PKTHDR         0x34
++#define DSIM_PAYLOAD        0x38
++#define DSIM_RXFIFO         0x3c
++#define DSIM_FIFOCTRL       0x44
++#define DSIM_PLLCTRL        0x4c
++
++#define DSIM_SWRST_RESET    BIT(0)
++#define DSIM_FUNCRST        BIT(16)
++
++#define DSIM_STOP_STATE_DAT (0xf << 0)
++#define DSIM_STOP_STATE_CLK BIT(8)
++#define DSIM_TX_READY_HS_CLK BIT(10)
++#define DSIM_PLL_STABLE     BIT(31)
++
++#define DSIM_CLKCTRL_TX_REQUEST_HSCLK BIT(31)
++#define DSIM_PLL_EN         BIT(23)
++
++#define DSIM_INT_PLL_STABLE         BIT(31)
++#define DSIM_INT_SW_RST_RELEASE     BIT(30)
++#define DSIM_INT_SFR_FIFO_EMPTY     BIT(29)
++#define DSIM_INT_SFR_HDR_FIFO_EMPTY BIT(28)
++#define DSIM_INT_RX_DONE            BIT(18)
++
++/* FIFOCTRL: every FIFO is empty, the low bits reset them */
++#define DSIM_FIFOCTRL_EMPTY 0x01555500
++#define DSIM_RX_DATA_EMPTY  BIT(24)
++#define DSIM_FIFOCTRL_INIT  0x1f
++
++#define DSIM_RX_FIFO_EMPTY  0x30800002
++
++#define DSI_TX_FIFO_SIZE    2048
++#define DSI_RX_FIFO_SIZE    256
++
++/* Time to send a packet and get the answer back */
++#define DSIM_XFER_NS        (10 * SCALE_US)
++
++/* MIPI DSI data types */
++#define DSI_DT_GENERIC_READ_0       0x04
++#define DSI_DT_GENERIC_READ_1       0x14
++#define DSI_DT_GENERIC_READ_2       0x24
++#define DSI_DT_DCS_SHORT_WRITE_0    0x05
++#define DSI_DT_DCS_SHORT_WRITE_1    0x15
++#define DSI_DT_DCS_READ             0x06
++#define DSI_DT_SET_MAX_RETURN       0x37
++#define DSI_DT_DCS_LONG_WRITE       0x39
++#define DSI_RX_DCS_LONG_READ        0x1c
++#define DSI_RX_DCS_SHORT_READ_1     0x21
++#define DSI_RX_DCS_SHORT_READ_2     0x22
++
++/* DCS commands the panel end cares about */
++#define DCS_GET_POWER_MODE  0x0a
++#define DCS_ENTER_SLEEP     0x10
++#define DCS_EXIT_SLEEP      0x11
++#define DCS_DISPLAY_OFF     0x28
++#define DCS_DISPLAY_ON      0x29
++#define S6E8AA0_READ_ID     0xd1
++
++struct Exynos4210DsimState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *xfer_timer;
++
++    uint32_t reg[DSIM_REGS_SIZE / 4];
++    Fifo8 tx_payload;
++    Fifo8 rx;
++    uint32_t pending_int;
++
++    /* Panel */
++    uint16_t max_return;
++    bool sleeping;
++    bool display_on;
++    uint32_t panel_id;
++};
++
++static bool dsim_is_long(uint8_t dt)
++{
++    switch (dt) {
++    case 0x09: case 0x19: case 0x29: case 0x39:
++    case 0x0a: case 0x0b: case 0x0c: case 0x1c: case 0x2c:
++    case 0x0d: case 0x1d: case 0x3d:
++    case 0x0e: case 0x1e: case 0x2e: case 0x3e:
++        return true;
++    default:
++        return false;
++    }
++}
++
++static void dsim_update_irq(Exynos4210DsimState *s)
++{
++    qemu_set_irq(s->irq,
++                 (s->reg[DSIM_INTSRC / 4] & ~s->reg[DSIM_INTMSK / 4]) != 0);
++}
++
++static void dsim_raise(Exynos4210DsimState *s, uint32_t bits)
++{
++    s->reg[DSIM_INTSRC / 4] |= bits;
++    dsim_update_irq(s);
++}
++
++static void dsim_xfer_done(void *opaque)
++{
++    Exynos4210DsimState *s = opaque;
++    uint32_t bits = s->pending_int;
++
++    s->pending_int = 0;
++    dsim_raise(s, bits);
++}
++
++static void dsim_rx_push32(Exynos4210DsimState *s, uint32_t word)
++{
++    uint8_t b[4] = { word, word >> 8, word >> 16, word >> 24 };
++
++    if (fifo8_num_free(&s->rx) >= 4) {
++        fifo8_push_all(&s->rx, b, 4);
++    }
++}
++
++/* The panel: what it answers to a read of @cmd */
++static uint8_t panel_read_byte(Exynos4210DsimState *s, uint8_t cmd, int i)
++{
++    switch (cmd) {
++    case S6E8AA0_READ_ID:
++        return i < 3 ? (s->panel_id >> (8 * i)) & 0xff : 0;
++    case DCS_GET_POWER_MODE:
++        /* booster on, idle off, partial off, sleep out, normal, display */
++        return i ? 0 : (s->sleeping ? 0x08 : 0x98) | (s->display_on ? 4 : 0);
++    default:
++        return 0;
++    }
++}
++
++static void panel_read(Exynos4210DsimState *s, uint8_t cmd)
++{
++    int len = MAX(s->max_return, 1);
++    int i;
++
++    trace_exynos4210_dsim_read(cmd, len);
++    if (len <= 2) {
++        uint32_t hdr = (len == 1 ? DSI_RX_DCS_SHORT_READ_1 :
++                        DSI_RX_DCS_SHORT_READ_2) |
++                       panel_read_byte(s, cmd, 0) << 8 |
++                       (len == 2 ? panel_read_byte(s, cmd, 1) << 16 : 0);
++
++        dsim_rx_push32(s, hdr);
++        return;
++    }
++    dsim_rx_push32(s, DSI_RX_DCS_LONG_READ | len << 8);
++    for (i = 0; i < len; i += 4) {
++        uint32_t word = 0;
++        int j;
++
++        for (j = 0; j < 4 && i + j < len; j++) {
++            word |= panel_read_byte(s, cmd, i + j) << (8 * j);
++        }
++        dsim_rx_push32(s, word);
++    }
++}
++
++static void panel_command(Exynos4210DsimState *s, uint8_t cmd)
++{
++    switch (cmd) {
++    case DCS_ENTER_SLEEP:
++        s->sleeping = true;
++        break;
++    case DCS_EXIT_SLEEP:
++        s->sleeping = false;
++        break;
++    case DCS_DISPLAY_OFF:
++        s->display_on = false;
++        break;
++    case DCS_DISPLAY_ON:
++        s->display_on = true;
++        break;
++    }
++}
++
++static void dsim_send_packet(Exynos4210DsimState *s, uint32_t hdr)
++{
++    uint8_t dt = hdr & 0x3f;
++    uint16_t wc = (hdr >> 8) & 0xffff;
++    uint8_t cmd = (hdr >> 8) & 0xff;
++    uint32_t done = DSIM_INT_SFR_FIFO_EMPTY | DSIM_INT_SFR_HDR_FIFO_EMPTY;
++
++    if (dsim_is_long(dt)) {
++        uint32_t n = MIN(wc, fifo8_num_used(&s->tx_payload));
++
++        if (n < wc) {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: long packet of %u bytes "
++                          "with only %u in the payload FIFO\n",
++                          __func__, wc, n);
++        }
++        cmd = n ? fifo8_pop(&s->tx_payload) : 0;
++        if (n > 1) {
++            fifo8_drop(&s->tx_payload, n - 1);
++        }
++    }
++    trace_exynos4210_dsim_packet(dt, wc, cmd);
++
++    switch (dt) {
++    case DSI_DT_SET_MAX_RETURN:
++        s->max_return = wc;
++        break;
++    case DSI_DT_DCS_READ:
++    case DSI_DT_GENERIC_READ_0:
++    case DSI_DT_GENERIC_READ_1:
++    case DSI_DT_GENERIC_READ_2:
++        panel_read(s, cmd);
++        done |= DSIM_INT_RX_DONE;
++        break;
++    case DSI_DT_DCS_SHORT_WRITE_0:
++    case DSI_DT_DCS_SHORT_WRITE_1:
++    case DSI_DT_DCS_LONG_WRITE:
++        panel_command(s, cmd);
++        break;
++    default:
++        break;
++    }
++
++    s->pending_int |= done;
++    timer_mod(s->xfer_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DSIM_XFER_NS);
++}
++
++static uint32_t dsim_status(Exynos4210DsimState *s)
++{
++    uint32_t val = DSIM_STOP_STATE_DAT | DSIM_STOP_STATE_CLK;
++
++    if (s->reg[DSIM_CLKCTRL / 4] & DSIM_CLKCTRL_TX_REQUEST_HSCLK) {
++        val |= DSIM_TX_READY_HS_CLK;
++    }
++    if (s->reg[DSIM_PLLCTRL / 4] & DSIM_PLL_EN) {
++        val |= DSIM_PLL_STABLE;
++    }
++    return val;
++}
++
++static void dsim_soft_reset(Exynos4210DsimState *s)
++{
++    memset(s->reg, 0, sizeof(s->reg));
++    /* Everything but the reset release interrupt starts masked */
++    s->reg[DSIM_INTMSK / 4] = ~(uint32_t)DSIM_INT_SW_RST_RELEASE;
++    s->reg[DSIM_FIFOCTRL / 4] = DSIM_FIFOCTRL_INIT;
++    fifo8_reset(&s->tx_payload);
++    fifo8_reset(&s->rx);
++    s->pending_int = 0;
++    timer_del(s->xfer_timer);
++}
++
++static uint64_t exynos4210_dsim_read(void *opaque, hwaddr offset,
++                                     unsigned size)
++{
++    Exynos4210DsimState *s = opaque;
++    uint32_t val;
++
++    switch (offset) {
++    case DSIM_STATUS:
++        val = dsim_status(s);
++        break;
++    case DSIM_SWRST:
++        val = 0;
++        break;
++    case DSIM_RXFIFO:
++        if (fifo8_num_used(&s->rx) >= 4) {
++            const uint8_t *b;
++            uint32_t n;
++
++            b = fifo8_pop_bufptr(&s->rx, 4, &n);
++            val = ldl_le_p(b);
++        } else {
++            val = DSIM_RX_FIFO_EMPTY;
++        }
++        break;
++    case DSIM_FIFOCTRL:
++        val = DSIM_FIFOCTRL_EMPTY | (s->reg[DSIM_FIFOCTRL / 4] & 0x1f);
++        if (!fifo8_is_empty(&s->rx)) {
++            val &= ~DSIM_RX_DATA_EMPTY;
++        }
++        break;
++    default:
++        val = s->reg[offset / 4];
++        break;
++    }
++    trace_exynos4210_dsim_reg_read(offset, val);
++    return val;
++}
++
++static void exynos4210_dsim_write(void *opaque, hwaddr offset,
++                                  uint64_t val, unsigned size)
++{
++    Exynos4210DsimState *s = opaque;
++
++    trace_exynos4210_dsim_reg_write(offset, val);
++
++    switch (offset) {
++    case DSIM_STATUS:
++    case DSIM_RXFIFO:
++        return;
++    case DSIM_SWRST:
++        if (val & (DSIM_SWRST_RESET | DSIM_FUNCRST)) {
++            if (val & DSIM_SWRST_RESET) {
++                dsim_soft_reset(s);
++            } else {
++                fifo8_reset(&s->tx_payload);
++                fifo8_reset(&s->rx);
++            }
++            dsim_raise(s, DSIM_INT_SW_RST_RELEASE);
++        }
++        return;
++    case DSIM_INTSRC:
++        s->reg[DSIM_INTSRC / 4] &= ~val;
++        dsim_update_irq(s);
++        return;
++    case DSIM_INTMSK:
++        s->reg[DSIM_INTMSK / 4] = val;
++        dsim_update_irq(s);
++        return;
++    case DSIM_PAYLOAD:
++        if (fifo8_num_free(&s->tx_payload) >= 4) {
++            uint8_t b[4];
++
++            stl_le_p(b, val);
++            fifo8_push_all(&s->tx_payload, b, 4);
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR, "%s: payload FIFO overflow\n",
++                          __func__);
++        }
++        return;
++    case DSIM_PKTHDR:
++        dsim_send_packet(s, val);
++        return;
++    case DSIM_FIFOCTRL:
++        /* Clearing an init bit empties that FIFO */
++        if (!(val & BIT(3))) {
++            fifo8_reset(&s->tx_payload);
++        }
++        if (!(val & BIT(4))) {
++            fifo8_reset(&s->rx);
++        }
++        break;
++    case DSIM_PLLCTRL:
++        if ((val & DSIM_PLL_EN) && !(s->reg[DSIM_PLLCTRL / 4] & DSIM_PLL_EN)) {
++            s->reg[offset / 4] = val;
++            dsim_raise(s, DSIM_INT_PLL_STABLE);
++            return;
++        }
++        break;
++    }
++    s->reg[offset / 4] = val;
++}
++
++static const MemoryRegionOps exynos4210_dsim_ops = {
++    .read = exynos4210_dsim_read,
++    .write = exynos4210_dsim_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4210_dsim_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4210DsimState *s = EXYNOS4210_DSIM(obj);
++
++    dsim_soft_reset(s);
++    s->max_return = 1;
++    s->sleeping = true;
++    s->display_on = false;
++}
++
++static void exynos4210_dsim_reset_exit(Object *obj, ResetType type)
++{
++    dsim_update_irq(EXYNOS4210_DSIM(obj));
++}
++
++static void exynos4210_dsim_init(Object *obj)
++{
++    Exynos4210DsimState *s = EXYNOS4210_DSIM(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos4210_dsim_ops, s,
++                          TYPE_EXYNOS4210_DSIM, DSIM_REGS_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    fifo8_create(&s->tx_payload, DSI_TX_FIFO_SIZE);
++    fifo8_create(&s->rx, DSI_RX_FIFO_SIZE);
++    s->xfer_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dsim_xfer_done, s);
++}
++
++static void exynos4210_dsim_finalize(Object *obj)
++{
++    Exynos4210DsimState *s = EXYNOS4210_DSIM(obj);
++
++    timer_free(s->xfer_timer);
++    fifo8_destroy(&s->tx_payload);
++    fifo8_destroy(&s->rx);
++}
++
++static const VMStateDescription exynos4210_dsim_vmstate = {
++    .name = TYPE_EXYNOS4210_DSIM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4210DsimState, DSIM_REGS_SIZE / 4),
++        VMSTATE_FIFO8(tx_payload, Exynos4210DsimState),
++        VMSTATE_FIFO8(rx, Exynos4210DsimState),
++        VMSTATE_UINT32(pending_int, Exynos4210DsimState),
++        VMSTATE_TIMER_PTR(xfer_timer, Exynos4210DsimState),
++        VMSTATE_UINT16(max_return, Exynos4210DsimState),
++        VMSTATE_BOOL(sleeping, Exynos4210DsimState),
++        VMSTATE_BOOL(display_on, Exynos4210DsimState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property exynos4210_dsim_properties[] = {
++    /*
++     * Bytes 0-2 of the panel's ID (DCS 0xd1).  The S6E8AA0 driver picks
++     * its gamma tables by byte 1, the panel version (32, 96, 142 or 210).
++     */
++    DEFINE_PROP_UINT32("panel-id", Exynos4210DsimState, panel_id, 0x558ea2),
++};
++
++static void exynos4210_dsim_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Exynos4 MIPI DSI master";
++    dc->vmsd = &exynos4210_dsim_vmstate;
++    rc->phases.hold = exynos4210_dsim_reset_hold;
++    rc->phases.exit = exynos4210_dsim_reset_exit;
++    device_class_set_props(dc, exynos4210_dsim_properties);
++}
++
++static const TypeInfo exynos4210_dsim_info = {
++    .name          = TYPE_EXYNOS4210_DSIM,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4210DsimState),
++    .instance_init = exynos4210_dsim_init,
++    .instance_finalize = exynos4210_dsim_finalize,
++    .class_init    = exynos4210_dsim_class_init,
++};
++
++static void exynos4210_dsim_register_types(void)
++{
++    type_register_static(&exynos4210_dsim_info);
++}
++
++type_init(exynos4210_dsim_register_types)
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index 8f29202..f5ffaee 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -24,7 +24,7 @@ system_ss.add(when: 'CONFIG_VGA_MMIO', if_true: files('vga-mmio.c'))
+ system_ss.add(when: 'CONFIG_VMWARE_VGA', if_true: files('vmware_vga.c'))
+ system_ss.add(when: 'CONFIG_BOCHS_DISPLAY', if_true: files('bochs-display.c'))
+ 
+-system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c'))
++system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_fimd.c', 'exynos4210_dsim.c'))
+ system_ss.add(when: 'CONFIG_FRAMEBUFFER', if_true: files('framebuffer.c'))
+ 
+ system_ss.add(when: 'CONFIG_RASPI', if_true: files('bcm2835_fb.c'))
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index c5e7e42..9ce893d 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -227,3 +227,9 @@ apple_gfx_iosfc_unmap_memory(void *a, void *b, void *c, void *d, void *e, void *
+ apple_gfx_iosfc_unmap_memory_region(void* mem, void *region) "unmapping @ %p from memory region %p"
+ apple_gfx_iosfc_raise_irq(uint32_t vector) "vector=0x%x"
+ 
++
++# exynos4210_dsim.c
++exynos4210_dsim_reg_read(uint64_t offset, uint32_t val) "0x%02" PRIx64 " -> 0x%08" PRIx32
++exynos4210_dsim_reg_write(uint64_t offset, uint64_t val) "0x%02" PRIx64 " <- 0x%08" PRIx64
++exynos4210_dsim_packet(uint8_t dt, uint16_t wc, uint8_t cmd) "data type 0x%02x word count %u command 0x%02x"
++exynos4210_dsim_read(uint8_t cmd, int len) "panel read 0x%02x, %d bytes"

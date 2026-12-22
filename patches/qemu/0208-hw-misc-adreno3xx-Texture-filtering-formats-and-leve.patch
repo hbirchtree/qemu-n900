@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:39:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Texture filtering, formats and level of
+ detail
+
+Fitted to an Adreno 320 sampling known textures:
+
+ - Bilinear filtering of 8-bit formats: sub-texel positions of 6 bits,
+   weights in 1/256 (the vertical split rounds half up, the rest goes to
+   the other row), the sum truncated to a half float on the 0..255 scale.
+   Mip levels blend with 5-bit fractions, in the same half floats.
+ - The level of detail is one per quad, from its first pixel: implicit
+   derivatives are coarse, and explicit gradients (textureGrad) are taken
+   from the first pixel.
+ - samb (texture with a bias) computed no level from the derivatives.
+ - TFMT 0x06 is GL's 5551 (alpha in bit 0); one- and two-component
+   formats ignore the swap (Qualcomm's driver sets one for LA8).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_ir3.c | 17 +++++---
+ hw/misc/adreno3xx_tex.c | 94 +++++++++++++++++++++++++++++++++++++----
+ 2 files changed, 97 insertions(+), 14 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 18c1d7f..6e74dc7 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -1692,22 +1692,27 @@ static void exec_cat5(Ir3Env *env, Ir3Thread *th, const uint8_t *mask, int n,
+             lod_mode = 2;
+             lod = 0;
+             break;
+-        case 6:     /* samgq: explicit gradients after the coordinates */
++        case 6: {   /* samgq: explicit gradients after the coordinates */
++            /* the level comes from the quad's first pixel's gradients */
++            int g = env->quad && !(n & 3) ? i & ~3 : i;
++
+             for (int j = 0; j < 2; j++) {
+-                ddx[j] = coord_f(&th[i], src1 + 4 + j, full);
+-                ddy[j] = coord_f(&th[i], src1 + 6 + j, full);
++                ddx[j] = coord_f(&th[g], src1 + 4 + j, full);
++                ddy[j] = coord_f(&th[g], src1 + 6 + j, full);
+             }
+             break;
++        }
+         default:
+             break;
+         }
+         if (op->opc != 6 && lod_mode != 2) {
+             if (env->quad && !(n & 3)) {
+-                int bx = (i & ~3) | (i & 2), by = (i & ~3) | (i & 1);
++                /* coarse: one level per quad, from its first pixel */
++                int q = i & ~3;
+ 
+                 for (int j = 0; j < nc; j++) {
+-                    ddx[j] = coords[bx | 1][j] - coords[bx][j];
+-                    ddy[j] = coords[by | 2][j] - coords[by][j];
++                    ddx[j] = coords[q | 1][j] - coords[q][j];
++                    ddy[j] = coords[q | 2][j] - coords[q][j];
+                 }
+             } else {
+                 lod_mode = lod_mode == 1 ? 3 : 2;   /* no derivatives: lod 0 */
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 6cb3434..6d721ab 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -401,7 +401,7 @@ enum {
+     T_UNORM, T_SNORM, T_UINT, T_SINT, T_FLOAT, T_Z24, T_Z16, T_Z32F,
+     T_ETC1, T_ETC2_RGB, T_ETC2_A1, T_ETC2_RGBA, T_EAC_R, T_EAC_RG,
+     T_ATC_RGB, T_ATC_RGBA_E, T_ATC_RGBA_I, T_DXT1, T_DXT3, T_DXT5,
+-    T_R11G11B10, T_RGB9E5,
++    T_R11G11B10, T_RGB9E5, T_A1RGB5,
+ };
+ 
+ static TexFmt tex_fmt(uint32_t f, bool *eac_signed)
+@@ -419,6 +419,9 @@ static TexFmt tex_fmt(uint32_t f, bool *eac_signed)
+     case 0x05:
+         S(2, 4, 5, 5, 5, 1, T_UNORM);
+         break;
++    case 0x06:          /* 5_5_5_1 with alpha in bit 0 (GL's 5551) */
++        S(2, 4, 5, 5, 5, 1, T_A1RGB5);
++        break;
+     case 0x07:
+         S(2, 4, 4, 4, 4, 4, T_UNORM);
+         break;
+@@ -1147,6 +1150,17 @@ static void unpack_texel(const TexView *v, const uint8_t *p, float out[4],
+         fv[2] = uf_to_f32(x >> 22, 5);
+         goto done;
+     }
++    case T_A1RGB5: {
++        uint16_t x = lduw_le_p(p);
++        fv[0] = ((x >> 1) & 31) / 31.0f;
++        fv[1] = ((x >> 6) & 31) / 31.0f;
++        fv[2] = (x >> 11) / 31.0f;
++        fv[3] = x & 1;
++        for (int i = 0; i < 4; i++) {
++            iv[i] = (uint32_t)(fv[i] * (i == 3 ? 1 : 31));
++        }
++        goto done;
++    }
+     case T_RGB9E5: {
+         uint32_t x = ldl_le_p(p);
+         int e = (x >> 27) - 15 - 9;
+@@ -1203,7 +1217,7 @@ static void unpack_texel(const TexView *v, const uint8_t *p, float out[4],
+         }
+     }
+ done:
+-    if (v->swap) {
++    if (v->swap && f->nc >= 3) {   /* one- and two-component: no swap */
+         float t[4];
+         uint32_t it[4];
+ 
+@@ -1461,6 +1475,50 @@ static void texel_wrapped(Ir3Env *env, const TexView *v, const SampState *ss,
+ }
+ 
+ /* bilinear or nearest sample of one level at normalized (s, t) */
++/*
++ * The texture unit filters 8-bit formats in half floats on the 0..255
++ * scale, rounding each step toward zero, with sub-texel positions of 6
++ * bits and mip level fractions of 5 bits (measured on an Adreno 320).
++ */
++static float f16_rtz(float x)
++{
++    uint32_t u = a3xx_fui(x);
++    int e = (u >> 23) & 0xff;
++
++    if (e == 0xff) {
++        return x;
++    }
++    if (e < 127 - 14) {                 /* subnormal half: fixed step */
++        float q = ldexpf(1.0f, -24);
++        return truncf(x / q) * q;
++    }
++    return a3xx_uif(u & ~0x1fffu);      /* keep 10 mantissa bits */
++}
++
++static float lerp_f16(float a, float b, float t)
++{
++    return f16_rtz(a + f16_rtz(t * f16_rtz(b - a)));
++}
++
++static bool filter_8bit(const TexView *v)
++{
++    switch (v->tf.kind) {
++    case T_UNORM:
++        for (int c = 0; c < v->tf.nc; c++) {
++            if (v->tf.bits[c] > 8) {
++                return false;
++            }
++        }
++        return !v->srgb;
++    case T_ETC1: case T_ETC2_RGB: case T_ETC2_A1: case T_ETC2_RGBA:
++    case T_ATC_RGB: case T_ATC_RGBA_E: case T_ATC_RGBA_I:
++    case T_DXT1: case T_DXT3: case T_DXT5: case T_A1RGB5:
++        return !v->srgb;
++    default:
++        return false;
++    }
++}
++
+ static void sample_level(Ir3Env *env, const TexView *v, const SampState *ss,
+                          int l, float s, float t, int z, bool linear,
+                          const int *offs, bool shadow, float ref,
+@@ -1518,7 +1576,7 @@ static void sample_level(Ir3Env *env, const TexView *v, const SampState *ss,
+     {
+         float fu = u - 0.5f, fv = vv - 0.5f;
+         int x0 = (int)floorf(fu), y0 = (int)floorf(fv);
+-        float a = fu - x0, b = fv - y0;
++        float a = floorf((fu - x0) * 64) / 64, b = floorf((fv - y0) * 64) / 64;
+         float tx[4][4];
+         uint32_t ti[4][4];
+         float wts[4] = { (1 - a) * (1 - b), a * (1 - b), (1 - a) * b, a * b };
+@@ -1579,8 +1637,24 @@ static void sample_level(Ir3Env *env, const TexView *v, const SampState *ss,
+             return;
+         }
+         for (int c = 0; c < 4; c++) {
+-            out[c] = wts[0] * tx[0][c] + wts[1] * tx[1][c] +
+-                     wts[2] * tx[2][c] + wts[3] * tx[3][c];
++            if (filter_8bit(v)) {
++                /*
++                 * Weights in 1/256: the horizontal split is exact, the
++                 * vertical one rounds the lower row's share half up.
++                 */
++                int k = (int)(a * 64), m = (int)(b * 64);
++                int w11 = (k * m + 8) >> 4, w01 = ((64 - k) * m + 8) >> 4;
++                int w10 = 4 * k - w11, w00 = 4 * (64 - k) - w01;
++                float sum = w00 * roundf(tx[0][c] * 255) +
++                            w10 * roundf(tx[1][c] * 255) +
++                            w01 * roundf(tx[2][c] * 255) +
++                            w11 * roundf(tx[3][c] * 255);
++
++                out[c] = f16_rtz(sum / 256) / 255;
++            } else {
++                out[c] = wts[0] * tx[0][c] + wts[1] * tx[1][c] +
++                         wts[2] * tx[2][c] + wts[3] * tx[3][c];
++            }
+             iout[c] = ti[0][c];
+         }
+     }
+@@ -1692,7 +1766,7 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+         goto swizzle;
+     }
+     if (v.type != 2) {
+-        if (lod_mode == 0 && ddx && ddy) {
++        if ((lod_mode == 0 || lod_mode == 1) && ddx && ddy) {
+             float dux = ddx[0] * v.width, dvx = ddx[1] * v.height;
+             float duy = ddy[0] * v.width, dvy = ddy[1] * v.height;
+             float rho = MAX(sqrtf(dux * dux + dvx * dvx),
+@@ -1727,7 +1801,7 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     } else {
+         int l0 = MIN((int)floorf(lambda), v.levels - 1);
+         int l1 = MIN(l0 + 1, v.levels - 1);
+-        float f = lambda - floorf(lambda);
++        float f = floorf((lambda - floorf(lambda)) * 32) / 32;
+         float r0[4], r1[4];
+         uint32_t i0[4], i1[4];
+ 
+@@ -1736,7 +1810,11 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+         sample_level(env, &v, &ss, l1, s, t, z, min_lin, offs, shadow,
+                      shadow_ref, cfunc, gather, r1, i1);
+         for (int c = 0; c < 4; c++) {
+-            res[c] = r0[c] + f * (r1[c] - r0[c]);
++            if (filter_8bit(&v) && !shadow) {
++                res[c] = lerp_f16(r0[c] * 255, r1[c] * 255, f) / 255;
++            } else {
++                res[c] = r0[c] + f * (r1[c] - r0[c]);
++            }
+             ires[c] = i0[c];
+         }
+     }

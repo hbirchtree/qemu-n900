@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 04:11:58 +0100
+Subject: [PATCH] hw/misc/mali400: Two component varying loads repeat across
+ the register
+
+A varying load of a vec2 slice fills the register as xyxy.  Mali's own
+compiler relies on this: it loads a texture coordinate into .y to get its
+second component there.  The model packed the slice from the first written
+component instead, so such a shader read the first component twice.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index f85cb33..337a69e 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1366,11 +1366,14 @@ static void pp_exec_varying(PPState *st, PPQuad *q, const PPInstr *in, int l)
+             pp_interp_varying(st, q, l, index >> 2, full);
+             v[0] = v[1] = v[2] = v[3] = full[index & 3];
+         } else if (in->v_align == 1) {
+-            int first = in->v_mask ? ctz32(in->v_mask) : 0;
+-
++            /*
++             * A two component slice repeats across the register: Mali's
++             * own compiler loads a vec2 into .y to get its second
++             * component there.
++             */
+             pp_interp_varying(st, q, l, index >> 1, full);
+-            for (int i = 0; i < 2 && first + i < 4; i++) {
+-                v[first + i] = full[(index & 1) * 2 + i];
++            for (int i = 0; i < 4; i++) {
++                v[i] = full[(index & 1) * 2 + (i & 1)];
+             }
+             cv[0] = full[(index & 1) * 2];
+             cv[1] = full[(index & 1) * 2 + 1];

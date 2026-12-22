@@ -1,0 +1,552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:52:50 +0100
+Subject: [PATCH] hw/char: Add Qualcomm MSM UART DM
+
+The UART DM (data mover) v1.3 is the serial port of the GSBI serial
+engines in Qualcomm's MSM8960 and APQ8064.  Characters move in 32-bit
+words of up to four; a transmit packet starts with its character count
+in NCF_TX, and received characters are reported by a FIFO watermark
+interrupt or, after a pause, by the stale interrupt together with the
+count received since the transfer started (RX_TOTAL_SNAP).
+
+Transmission is instantaneous.  The receiver has a 64-word FIFO with
+flow control towards the chardev; DMA modes are not modelled (Linux's
+msm_serial uses programmed I/O for the console).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/char/Kconfig              |   3 +
+ hw/char/meson.build          |   1 +
+ hw/char/msm_uartdm.c         | 439 +++++++++++++++++++++++++++++++++++
+ include/hw/char/msm_uartdm.h |  51 ++++
+ 4 files changed, 494 insertions(+)
+ create mode 100644 hw/char/msm_uartdm.c
+ create mode 100644 include/hw/char/msm_uartdm.h
+
+diff --git a/hw/char/Kconfig b/hw/char/Kconfig
+index 020c0a8..5c2aa78 100644
+--- a/hw/char/Kconfig
++++ b/hw/char/Kconfig
+@@ -95,3 +95,6 @@ config IP_OCTAL_232
+     bool
+     default y
+     depends on IPACK
++
++config MSM_UARTDM
++    bool
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index fc3d7ee..4302a6e 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -36,6 +36,7 @@ system_ss.add(when: 'CONFIG_SH_SCI', if_true: files('sh_serial.c'))
+ system_ss.add(when: 'CONFIG_STM32F2XX_USART', if_true: files('stm32f2xx_usart.c'))
+ system_ss.add(when: 'CONFIG_STM32L4X5_USART', if_true: files('stm32l4x5_usart.c'))
+ system_ss.add(when: 'CONFIG_MCHP_PFSOC_MMUART', if_true: files('mchp_pfsoc_mmuart.c'))
++system_ss.add(when: 'CONFIG_MSM_UARTDM', if_true: files('msm_uartdm.c'))
+ system_ss.add(when: 'CONFIG_HTIF', if_true: files('riscv_htif.c'))
+ system_ss.add(when: 'CONFIG_GOLDFISH_TTY', if_true: files('goldfish_tty.c'))
+ 
+diff --git a/hw/char/msm_uartdm.c b/hw/char/msm_uartdm.c
+new file mode 100644
+index 0000000..a0049d7
+--- /dev/null
++++ b/hw/char/msm_uartdm.c
+@@ -0,0 +1,439 @@
++/*
++ * Qualcomm MSM UART DM (data mover) serial port
++ *
++ * The UART DM version 1.3 found in the GSBI blocks of MSM8960 and APQ8064.
++ * Characters are moved in 32-bit words of up to four characters.  A
++ * transmit "packet" starts with the character count written to NCF_TX;
++ * received characters collect in the Rx FIFO and are reported by a
++ * watermark interrupt or, after a pause, by the stale interrupt together
++ * with the number of characters received since the transfer started
++ * (RX_TOTAL_SNAP).  The data mover (DMA) paths are not modelled; Linux
++ * uses programmed I/O for the console.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/char/msm_uartdm.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/qdev-properties-system.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define UARTDM_MR1          0x00
++#define UARTDM_MR2          0x04
++#define UARTDM_SR           0x08    /* read */
++#define UARTDM_CSR          0x08    /* write */
++#define UARTDM_MISR         0x10    /* read */
++#define UARTDM_CR           0x10    /* write */
++#define UARTDM_ISR          0x14    /* read */
++#define UARTDM_IMR          0x14    /* write */
++#define UARTDM_IPR          0x18
++#define UARTDM_TFWR         0x1c
++#define UARTDM_RFWR         0x20
++#define UARTDM_HCR          0x24
++#define UARTDM_DMRX         0x34
++#define UARTDM_RX_TOTAL_SNAP 0x38
++#define UARTDM_DMEN         0x3c
++#define UARTDM_NCF_TX       0x40
++#define UARTDM_RXFS         0x50
++#define UARTDM_TXFS         0x4c
++#define UARTDM_IRDA         0x38    /* write */
++#define UARTDM_TF           0x70    /* 0x70 - 0x7c, write */
++#define UARTDM_RF           0x70    /* 0x70 - 0x7c, read */
++
++#define SR_RX_READY         BIT(0)
++#define SR_RX_FULL          BIT(1)
++#define SR_TX_READY         BIT(2)
++#define SR_TX_EMPTY         BIT(3)
++
++#define ISR_TXLEV           BIT(0)
++#define ISR_RXSTALE         BIT(3)
++#define ISR_RXLEV           BIT(4)
++#define ISR_DELTA_CTS       BIT(5)
++#define ISR_CURRENT_CTS     BIT(6)
++#define ISR_TX_READY        BIT(7)
++#define ISR_RXBREAK_CHANGE  BIT(9)
++#define ISR_RXBREAK_START   BIT(10)
++
++/* Channel commands, CR[11] and CR[7:4] */
++#define CMD_RESET_RX        1
++#define CMD_RESET_TX        2
++#define CMD_RESET_ERR       3
++#define CMD_RESET_BREAK_INT 4
++#define CMD_RESET_CTS       7
++#define CMD_RESET_STALE_INT 8
++#define CMD_RESET_RXBREAK   0x12
++/* General commands, CR[10:8] */
++#define GCMD_RESET_TX_READY 3
++#define GCMD_FORCE_STALE    4
++#define GCMD_ENABLE_STALE   5
++#define GCMD_DISABLE_STALE  6
++
++/* Time without new characters before the stale event, about 4 characters */
++#define STALE_TIMEOUT_NS    (350 * 1000)
++
++static void msm_uartdm_update(MsmUartDmState *s)
++{
++    if (s->rfwr && s->rx_count / 4 > s->rfwr) {
++        s->isr |= ISR_RXLEV;
++    } else {
++        s->isr &= ~ISR_RXLEV;
++    }
++    qemu_set_irq(s->irq, !!(s->isr & s->imr));
++}
++
++static void msm_uartdm_stale(void *opaque)
++{
++    MsmUartDmState *s = opaque;
++
++    if (s->stale_enabled && s->rx_snap) {
++        s->rx_total_snap = s->rx_snap;
++        s->stale_enabled = false;
++        s->isr |= ISR_RXSTALE;
++        msm_uartdm_update(s);
++    }
++}
++
++static uint32_t msm_uartdm_pop_word(MsmUartDmState *s)
++{
++    uint32_t word = 0;
++    int i;
++
++    for (i = 0; i < 4 && s->rx_count; i++) {
++        word |= (uint32_t)s->rx_fifo[s->rx_head] << (8 * i);
++        s->rx_head = (s->rx_head + 1) % MSM_UARTDM_RX_FIFO_SIZE;
++        s->rx_count--;
++    }
++    if (i) {
++        qemu_chr_fe_accept_input(&s->chr);
++    }
++    return word;
++}
++
++static uint64_t msm_uartdm_read(void *opaque, hwaddr offset, unsigned size)
++{
++    MsmUartDmState *s = opaque;
++    uint32_t val = 0;
++
++    switch (offset) {
++    case UARTDM_MR1:
++        return s->mr1;
++    case UARTDM_MR2:
++        return s->mr2;
++    case UARTDM_SR:
++        /* Transmission is instantaneous: always ready and empty */
++        val = SR_TX_READY | SR_TX_EMPTY;
++        if (s->rx_count) {
++            val |= SR_RX_READY;
++        }
++        if (s->rx_count == MSM_UARTDM_RX_FIFO_SIZE) {
++            val |= SR_RX_FULL;
++        }
++        return val;
++    case UARTDM_MISR:
++        return s->isr & s->imr;
++    case UARTDM_ISR:
++        return s->isr;
++    case UARTDM_IPR:
++        return s->ipr;
++    case UARTDM_TFWR:
++        return s->tfwr;
++    case UARTDM_RFWR:
++        return s->rfwr;
++    case UARTDM_HCR:
++        return s->hcr;
++    case UARTDM_RX_TOTAL_SNAP:
++        return s->rx_total_snap;
++    case UARTDM_DMEN:
++        return s->dmen;
++    case UARTDM_NCF_TX:
++        return s->ncf_tx;
++    case UARTDM_TXFS:
++        return 0;
++    case UARTDM_RXFS:
++        /* words in the FIFO, and characters in the packing buffer */
++        return (s->rx_count / 4) | ((s->rx_count % 4) << 7);
++    case UARTDM_RF ... UARTDM_RF + 0xc:
++        val = msm_uartdm_pop_word(s);
++        msm_uartdm_update(s);
++        return val;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented read at 0x%" HWADDR_PRIx
++                      "\n", __func__, offset);
++        return 0;
++    }
++}
++
++static void msm_uartdm_command(MsmUartDmState *s, uint32_t val)
++{
++    unsigned cmd = ((val >> 4) & 0xf) | ((val >> 7) & 0x10);
++    unsigned gcmd = (val >> 8) & 7;
++
++    switch (cmd) {
++    case CMD_RESET_RX:
++        s->rx_head = s->rx_count = 0;
++        s->rx_snap = 0;
++        s->isr &= ~(ISR_RXSTALE | ISR_RXLEV);
++        qemu_chr_fe_accept_input(&s->chr);
++        break;
++    case CMD_RESET_TX:
++        s->tx_left = 0;
++        break;
++    case CMD_RESET_BREAK_INT:
++        s->isr &= ~ISR_RXBREAK_CHANGE;
++        break;
++    case CMD_RESET_CTS:
++        s->isr &= ~ISR_DELTA_CTS;
++        break;
++    case CMD_RESET_STALE_INT:
++        s->isr &= ~ISR_RXSTALE;
++        break;
++    case CMD_RESET_RXBREAK:
++        s->isr &= ~ISR_RXBREAK_START;
++        break;
++    default:
++        break;
++    }
++
++    switch (gcmd) {
++    case GCMD_RESET_TX_READY:
++        s->isr &= ~ISR_TX_READY;
++        break;
++    case GCMD_FORCE_STALE:
++        s->stale_enabled = true;
++        msm_uartdm_stale(s);
++        break;
++    case GCMD_ENABLE_STALE:
++        s->stale_enabled = true;
++        if (s->rx_snap) {
++            timer_mod(s->stale_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      STALE_TIMEOUT_NS);
++        }
++        break;
++    case GCMD_DISABLE_STALE:
++        s->stale_enabled = false;
++        timer_del(s->stale_timer);
++        break;
++    default:
++        break;
++    }
++}
++
++static void msm_uartdm_transmit(MsmUartDmState *s, uint32_t word)
++{
++    uint8_t buf[4];
++    unsigned n = 4;
++
++    if (s->tx_left) {
++        n = MIN(s->tx_left, 4);
++        s->tx_left -= n;
++        if (!s->tx_left) {
++            s->isr |= ISR_TX_READY;
++        }
++    }
++    stl_le_p(buf, word);
++    /* XXX this blocks the vCPU if the chardev backend is slow */
++    qemu_chr_fe_write_all(&s->chr, buf, n);
++}
++
++static void msm_uartdm_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    MsmUartDmState *s = opaque;
++    uint32_t val = value;
++
++    switch (offset) {
++    case UARTDM_MR1:
++        s->mr1 = val;
++        break;
++    case UARTDM_MR2:
++        s->mr2 = val;
++        break;
++    case UARTDM_CSR:
++        break;
++    case UARTDM_CR:
++        msm_uartdm_command(s, val);
++        break;
++    case UARTDM_IMR:
++        s->imr = val;
++        break;
++    case UARTDM_IPR:
++        s->ipr = val;
++        break;
++    case UARTDM_TFWR:
++        s->tfwr = val;
++        break;
++    case UARTDM_RFWR:
++        s->rfwr = val;
++        break;
++    case UARTDM_HCR:
++        s->hcr = val;
++        break;
++    case UARTDM_DMRX:
++        /* A new Rx transfer; characters already waiting belong to it */
++        s->rx_snap = s->rx_count;
++        break;
++    case UARTDM_IRDA:
++        s->irda = val;
++        break;
++    case UARTDM_DMEN:
++        s->dmen = val;
++        break;
++    case UARTDM_NCF_TX:
++        s->ncf_tx = val & 0xffffff;
++        s->tx_left = s->ncf_tx;
++        s->isr &= ~ISR_TX_READY;
++        break;
++    case UARTDM_TF ... UARTDM_TF + 0xc:
++        msm_uartdm_transmit(s, val);
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "%s: unimplemented write at 0x%" HWADDR_PRIx
++                      " value 0x%x\n", __func__, offset, val);
++        break;
++    }
++    msm_uartdm_update(s);
++}
++
++static const MemoryRegionOps msm_uartdm_ops = {
++    .read = msm_uartdm_read,
++    .write = msm_uartdm_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static int msm_uartdm_can_receive(void *opaque)
++{
++    MsmUartDmState *s = opaque;
++
++    return MSM_UARTDM_RX_FIFO_SIZE - s->rx_count;
++}
++
++static void msm_uartdm_receive(void *opaque, const uint8_t *buf, int size)
++{
++    MsmUartDmState *s = opaque;
++    int i;
++
++    for (i = 0; i < size && s->rx_count < MSM_UARTDM_RX_FIFO_SIZE; i++) {
++        s->rx_fifo[(s->rx_head + s->rx_count) % MSM_UARTDM_RX_FIFO_SIZE] =
++            buf[i];
++        s->rx_count++;
++        s->rx_snap++;
++    }
++    if (s->stale_enabled) {
++        timer_mod(s->stale_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                  STALE_TIMEOUT_NS);
++    }
++    msm_uartdm_update(s);
++}
++
++static void msm_uartdm_reset(DeviceState *dev)
++{
++    MsmUartDmState *s = MSM_UARTDM(dev);
++
++    s->mr1 = s->mr2 = 0;
++    s->isr = ISR_TXLEV;
++    s->imr = 0;
++    s->ipr = 0;
++    s->tfwr = s->rfwr = 0;
++    s->hcr = s->dmen = s->irda = 0;
++    s->ncf_tx = s->tx_left = 0;
++    s->rx_snap = s->rx_total_snap = 0;
++    s->stale_enabled = false;
++    s->rx_head = s->rx_count = 0;
++    timer_del(s->stale_timer);
++    qemu_set_irq(s->irq, 0);
++}
++
++static void msm_uartdm_realize(DeviceState *dev, Error **errp)
++{
++    MsmUartDmState *s = MSM_UARTDM(dev);
++
++    s->stale_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, msm_uartdm_stale, s);
++    qemu_chr_fe_set_handlers(&s->chr, msm_uartdm_can_receive,
++                             msm_uartdm_receive, NULL, NULL, s, NULL, true);
++}
++
++static void msm_uartdm_init(Object *obj)
++{
++    MsmUartDmState *s = MSM_UARTDM(obj);
++
++    memory_region_init_io(&s->iomem, obj, &msm_uartdm_ops, s,
++                          TYPE_MSM_UARTDM, 0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static bool msm_uartdm_post_load_check(void *opaque, int version_id)
++{
++    MsmUartDmState *s = opaque;
++
++    return s->rx_head < MSM_UARTDM_RX_FIFO_SIZE &&
++           s->rx_count <= MSM_UARTDM_RX_FIFO_SIZE;
++}
++
++static const VMStateDescription vmstate_msm_uartdm = {
++    .name = TYPE_MSM_UARTDM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(mr1, MsmUartDmState),
++        VMSTATE_UINT32(mr2, MsmUartDmState),
++        VMSTATE_UINT32(isr, MsmUartDmState),
++        VMSTATE_UINT32(imr, MsmUartDmState),
++        VMSTATE_UINT32(ipr, MsmUartDmState),
++        VMSTATE_UINT32(tfwr, MsmUartDmState),
++        VMSTATE_UINT32(rfwr, MsmUartDmState),
++        VMSTATE_UINT32(hcr, MsmUartDmState),
++        VMSTATE_UINT32(dmen, MsmUartDmState),
++        VMSTATE_UINT32(irda, MsmUartDmState),
++        VMSTATE_UINT32(ncf_tx, MsmUartDmState),
++        VMSTATE_UINT32(tx_left, MsmUartDmState),
++        VMSTATE_UINT32(rx_snap, MsmUartDmState),
++        VMSTATE_UINT32(rx_total_snap, MsmUartDmState),
++        VMSTATE_BOOL(stale_enabled, MsmUartDmState),
++        VMSTATE_UINT8_ARRAY(rx_fifo, MsmUartDmState, MSM_UARTDM_RX_FIFO_SIZE),
++        VMSTATE_UINT32(rx_head, MsmUartDmState),
++        VMSTATE_UINT32(rx_count, MsmUartDmState),
++        VMSTATE_VALIDATE("rx fifo", msm_uartdm_post_load_check),
++        VMSTATE_TIMER_PTR(stale_timer, MsmUartDmState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property msm_uartdm_properties[] = {
++    DEFINE_PROP_CHR("chardev", MsmUartDmState, chr),
++};
++
++static void msm_uartdm_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = msm_uartdm_realize;
++    device_class_set_legacy_reset(dc, msm_uartdm_reset);
++    dc->vmsd = &vmstate_msm_uartdm;
++    device_class_set_props(dc, msm_uartdm_properties);
++}
++
++static const TypeInfo msm_uartdm_info = {
++    .name = TYPE_MSM_UARTDM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(MsmUartDmState),
++    .instance_init = msm_uartdm_init,
++    .class_init = msm_uartdm_class_init,
++};
++
++static void msm_uartdm_register_types(void)
++{
++    type_register_static(&msm_uartdm_info);
++}
++
++type_init(msm_uartdm_register_types)
+diff --git a/include/hw/char/msm_uartdm.h b/include/hw/char/msm_uartdm.h
+new file mode 100644
+index 0000000..3fabff9
+--- /dev/null
++++ b/include/hw/char/msm_uartdm.h
+@@ -0,0 +1,51 @@
++/*
++ * Qualcomm MSM UART DM (data mover) serial port
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_CHAR_MSM_UARTDM_H
++#define HW_CHAR_MSM_UARTDM_H
++
++#include "hw/core/sysbus.h"
++#include "chardev/char-fe.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_MSM_UARTDM "msm-uartdm"
++OBJECT_DECLARE_SIMPLE_TYPE(MsmUartDmState, MSM_UARTDM)
++
++#define MSM_UARTDM_RX_FIFO_SIZE 256     /* 64 words of 4 characters */
++
++struct MsmUartDmState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    CharFrontend chr;
++    qemu_irq irq;
++    QEMUTimer *stale_timer;
++
++    uint32_t mr1;
++    uint32_t mr2;
++    uint32_t isr;
++    uint32_t imr;
++    uint32_t ipr;
++    uint32_t tfwr;
++    uint32_t rfwr;
++    uint32_t hcr;
++    uint32_t dmen;
++    uint32_t irda;
++    uint32_t ncf_tx;
++    uint32_t tx_left;       /* characters left in the current Tx packet */
++    uint32_t rx_snap;       /* characters received in this Rx transfer */
++    uint32_t rx_total_snap; /* latched when the stale event fires */
++    bool stale_enabled;
++
++    uint8_t rx_fifo[MSM_UARTDM_RX_FIFO_SIZE];
++    uint32_t rx_head;
++    uint32_t rx_count;
++};
++
++#endif /* HW_CHAR_MSM_UARTDM_H */

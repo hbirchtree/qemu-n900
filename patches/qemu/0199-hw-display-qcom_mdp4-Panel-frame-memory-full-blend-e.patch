@@ -1,0 +1,380 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:55:37 +0100
+Subject: [PATCH] hw/display/qcom_mdp4: Panel frame memory, full blend equation
+
+A command mode panel shows the frame last sent to it from its own
+memory.  The model composed the picture whenever the display refreshed,
+from the pipe registers and buffers of that moment: Android's hardware
+composer programs the next frame's buffer address before that buffer is
+finished and sent, so frames alternated between old and new content -
+the mouse pointer jumping between two positions, a corner of the screen
+(the GPU's last bin) black, then only that corner.  Compose a command
+mode frame once, when it is sent (the kickoff completes), into a panel
+buffer, and show that; the console is only updated for new frames.
+
+Blend layers as the mixer does: each stage's FG and BG alpha come from
+the stage constants or a layer's pixel alpha, optionally modulated and
+inverted, and out = fg * fg_alpha + bg * bg_alpha.  Only straight pixel
+alpha was handled, so premultiplied layers (the pointer on its own
+pipe) came out opaque, black around the arrow.  The stage registers are
+0x20 apart (stage 3 4 bytes early), not 0x1c.
+
+Trace each sent frame's mixer and pipe setup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/qcom_mdp4.c         | 215 +++++++++++++++++++++++++++------
+ hw/display/trace-events        |   2 +
+ include/hw/display/qcom_mdp4.h |   7 ++
+ 3 files changed, 185 insertions(+), 39 deletions(-)
+
+diff --git a/hw/display/qcom_mdp4.c b/hw/display/qcom_mdp4.c
+index 3708b77..2b77695 100644
+--- a/hw/display/qcom_mdp4.c
++++ b/hw/display/qcom_mdp4.c
+@@ -43,7 +43,11 @@
+ #define MDP4_OVLP0_SIZE         0x10008
+ #define MDP4_OVLP0_BLT_ADDR     0x1000c
+ #define MDP4_LAYERMIXER_IN_CFG  0x10100
+-#define MDP4_OVLP0_STAGE_OP(i)  (0x10104 + (i) * 0x1c)
++/* per blend stage 0-3: 0x20 apart, but stage 3 sits 4 bytes early */
++#define MDP4_OVLP0_STAGE(i)     (0x10104 + (i) * 0x20 - ((i) == 3 ? 4 : 0))
++#define STAGE_OP                0x0
++#define STAGE_FG_ALPHA          0x4
++#define STAGE_BG_ALPHA          0x8
+ #define MDP4_OVERLAY_FLUSH      0x18000
+ #define MDP4_PIPE(p)            (0x20000 + (p) * 0x10000)
+ #define MDP4_LVDS_PLL_LOCKED    0xc3080
+@@ -68,8 +72,18 @@
+ #define FMT_SOLID_FILL          BIT(22)
+ #define FMT_FRAME_FORMAT(f)     (((f) >> 29) & 3)
+ #define OP_MODE_SRC_YCBCR       BIT(9)
+-#define STAGE_OP_FG_ALPHA(op)   ((op) & 3)
+-#define ALPHA_FG_PIXEL          2
++/*
++ * Blend: out = fg * fg_a + bg * bg_a, each alpha selected from the stage's
++ * constants or a layer's pixel alpha, optionally modulated by the
++ * constant and inverted.
++ */
++#define OP_FG_ALPHA_SEL(op)     ((op) & 3)
++#define OP_FG_INV_ALPHA         BIT(2)
++#define OP_FG_MOD_ALPHA         BIT(3)
++#define OP_BG_ALPHA_SEL(op)     (((op) >> 4) & 3)
++#define OP_BG_INV_ALPHA         BIT(6)
++#define OP_BG_MOD_ALPHA         BIT(7)
++enum { ALPHA_FG_CONST, ALPHA_BG_CONST, ALPHA_FG_PIXEL, ALPHA_BG_PIXEL };
+ 
+ #define IRQ_OVERLAY0_DONE       BIT(0)
+ #define IRQ_DMA_P_DONE          BIT(4)
+@@ -140,10 +154,13 @@ static void mdp4_vsync(void *opaque)
+ }
+ 
+ /* A command mode frame went out to the panel */
++static void mdp4_send_frame(QcomMdp4State *s);
++
+ static void mdp4_kickoff_done(void *opaque)
+ {
+     QcomMdp4State *s = opaque;
+ 
++    mdp4_send_frame(s);
+     s->frames++;
+     s->intr_status |= s->kickoff_irqs;
+     s->kickoff_irqs = 0;
+@@ -216,18 +233,55 @@ static uint32_t mdp4_decode(const Mdp4Fetch *f, const uint8_t *p)
+            c[COMP_B];
+ }
+ 
+-static uint32_t blend(uint32_t fg, uint32_t bg)
++typedef struct Mdp4Blend {
++    uint32_t op;
++    uint32_t fg_const, bg_const;
++} Mdp4Blend;
++
++static uint32_t blend_alpha(int sel, bool inv, bool mod, uint32_t konst,
++                            const Mdp4Blend *b, uint32_t fg, uint32_t bg)
++{
++    uint32_t a;
++
++    switch (sel) {
++    case ALPHA_FG_CONST:
++        a = b->fg_const;
++        break;
++    case ALPHA_BG_CONST:
++        a = b->bg_const;
++        break;
++    case ALPHA_FG_PIXEL:
++        a = fg >> 24;
++        break;
++    default:
++        a = bg >> 24;
++        break;
++    }
++    if (mod) {
++        a = a * konst / 255;
++    }
++    return inv ? 255 - a : a;
++}
++
++static uint32_t blend(const Mdp4Blend *b, uint32_t fg, uint32_t bg)
+ {
+-    uint32_t a = fg >> 24, out = 0;
++    uint32_t op = b->op, out = 0xff000000;
++    uint32_t fa = blend_alpha(OP_FG_ALPHA_SEL(op), op & OP_FG_INV_ALPHA,
++                              op & OP_FG_MOD_ALPHA, b->fg_const, b, fg, bg);
++    uint32_t ba = blend_alpha(OP_BG_ALPHA_SEL(op), op & OP_BG_INV_ALPHA,
++                              op & OP_BG_MOD_ALPHA, b->bg_const, b, fg, bg);
+     int shift;
+ 
+-    if (a == 0xff) {
+-        return fg;
++    if (fa == 255 && ba == 0) {
++        return fg | 0xff000000;
++    }
++    if (fa == 0 && ba == 255) {
++        return bg;
+     }
+     for (shift = 0; shift < 24; shift += 8) {
+-        uint32_t f = (fg >> shift) & 0xff, b = (bg >> shift) & 0xff;
++        uint32_t f = (fg >> shift) & 0xff, g = (bg >> shift) & 0xff;
+ 
+-        out |= ((f * a + b * (255 - a)) / 255) << shift;
++        out |= MIN((f * fa + g * ba) / 255, 255) << shift;
+     }
+     return out;
+ }
+@@ -245,14 +299,19 @@ static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
+     uint32_t unpack = REG(s, base + PIPE_SRC_UNPACK);
+     uint32_t stride = REG(s, base + PIPE_SRC_STRIDE_A) & 0xffff;
+     uint32_t addr = REG(s, base + PIPE_SRCP0_BASE);
+-    uint32_t op = REG(s, MDP4_OVLP0_STAGE_OP(MAX(stage - 2, 0) & 3));
++    hwaddr st = MDP4_OVLP0_STAGE(MAX(stage - 2, 0) & 3);
++    Mdp4Blend b = {
++        .op = REG(s, st + STAGE_OP),
++        .fg_const = REG(s, st + STAGE_FG_ALPHA) & 0xff,
++        .bg_const = REG(s, st + STAGE_BG_ALPHA) & 0xff,
++    };
+     int sw = WH_W(src_size), sh = WH_H(src_size);
+     int dw = WH_W(dst_size), dh = WH_H(dst_size);
+     int dx0 = WH_W(dst_xy), dy0 = WH_H(dst_xy);
+     int sx0 = WH_W(src_xy), sy0 = WH_H(src_xy);
+     MemTxAttrs attrs = { .requester_id = s->requester_id };
+     g_autofree uint8_t *line = NULL;
+-    bool use_alpha;
++    bool base_stage = stage <= 1;
+     Mdp4Fetch f;
+     int x, y, i;
+ 
+@@ -272,7 +331,6 @@ static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
+     f.bits[COMP_B] = bpc_bits[FMT_B_BPC(fmt)];
+     f.bits[COMP_R] = bpc_bits[FMT_R_BPC(fmt)];
+     f.bits[COMP_A] = bpc_alpha_bits[FMT_A_BPC(fmt)];
+-    use_alpha = f.alpha && STAGE_OP_FG_ALPHA(op) == ALPHA_FG_PIXEL;
+ 
+     line = g_malloc(sw * f.cpp);
+     for (y = 0; y < dh; y++) {
+@@ -293,54 +351,131 @@ static void mdp4_draw_pipe(QcomMdp4State *s, int pipe, int stage,
+             int sx = (int64_t)x * sw / dw;
+             uint32_t px = mdp4_decode(&f, line + sx * f.cpp);
+ 
+-            out[dx0 + x] = use_alpha ? blend(px, out[dx0 + x])
+-                                     : px | 0xff000000;
++            if (!f.alpha) {
++                px |= 0xff000000;
++            }
++            out[dx0 + x] = base_stage ? px | 0xff000000
++                                : blend(&b, px, out[dx0 + x]);
+         }
+     }
+ }
+ 
+-static bool mdp4_update_display(void *opaque)
++/* Compose mixer 0 into @data, a @w x @h picture, from the base stage up */
++static void mdp4_compose(QcomMdp4State *s, uint32_t *data, int stride,
++                         int w, int h)
++{
++    uint32_t cfg = REG(s, MDP4_LAYERMIXER_IN_CFG);
++    int stage, p, y;
++
++    for (y = 0; y < h; y++) {
++        memset(data + y * stride, 0, w * 4);
++    }
++    for (stage = 1; stage <= 7; stage++) {
++        for (p = 0; p < MDP4_NUM_PIPES; p++) {
++            uint32_t nib = (cfg >> (4 * p)) & 0xf;
++
++            if ((nib & 7) == stage && !(nib & 8)) {
++                mdp4_draw_pipe(s, p, stage, data, stride, w, h);
++            }
++        }
++    }
++}
++
++static void mdp4_frame_size(QcomMdp4State *s, int *w, int *h)
+ {
+-    QcomMdp4State *s = opaque;
+     uint32_t size = REG(s, MDP4_OVLP0_SIZE);
++
++    *w = WH_W(size) ?: s->width;
++    *h = WH_H(size) ?: s->height;
++}
++
++/*
++ * A command mode panel keeps the frame sent to it in its own memory: compose
++ * it once, when it is sent, from the registers and buffers of that moment.
++ * Reading them later, the next frame's buffer (where the GPU may already be
++ * drawing) or pointer position would show instead.
++ */
++static void mdp4_send_frame(QcomMdp4State *s)
++{
+     uint32_t cfg = REG(s, MDP4_LAYERMIXER_IN_CFG);
+-    int w = WH_W(size), h = WH_H(size);
++    int w, h;
++
++    if (trace_event_get_state_backends(TRACE_QCOM_MDP4_FRAME)) {
++        trace_qcom_mdp4_frame(cfg, REG(s, MDP4_OVLP0_SIZE),
++                              REG(s, MDP4_OVLP0_BLT_ADDR),
++                              REG(s, 0x90004), REG(s, 0x90010));
++        for (int p = 0; p < MDP4_NUM_PIPES; p++) {
++            hwaddr base = MDP4_PIPE(p);
++
++            if ((cfg >> (4 * p)) & 7) {
++                trace_qcom_mdp4_frame_pipe(p, (cfg >> (4 * p)) & 0xf,
++                    REG(s, base + PIPE_SRC_SIZE), REG(s, base + PIPE_SRC_XY),
++                    REG(s, base + PIPE_DST_SIZE), REG(s, base + PIPE_DST_XY),
++                    REG(s, base + PIPE_SRCP0_BASE),
++                    REG(s, base + PIPE_SRC_FORMAT));
++            }
++        }
++    }
++
++    mdp4_frame_size(s, &w, &h);
++    if (w != s->panel_w || h != s->panel_h) {
++        g_free(s->panel);
++        s->panel = g_new(uint32_t, w * h);
++        s->panel_w = w;
++        s->panel_h = h;
++    }
++    mdp4_compose(s, s->panel, w, w, h);
++    s->panel_dirty = true;
++}
++
++static bool mdp4_update_display(void *opaque)
++{
++    QcomMdp4State *s = opaque;
++    bool video = REG(s, MDP4_DSI_ENABLE) & 1;
++    bool cmd = !video && s->cmd_frame && s->dsi_enabled && s->panel;
+     DisplaySurface *surface;
+     uint32_t *data;
+-    int stride, stage, p, y;
++    int stride, w, h, y;
+ 
+-    if (!w || !h) {
+-        w = s->width;
+-        h = s->height;
++    if (cmd) {
++        w = s->panel_w;
++        h = s->panel_h;
++    } else {
++        mdp4_frame_size(s, &w, &h);
+     }
+     surface = qemu_console_surface(s->con);
+     if (!surface || surface_width(surface) != w ||
+         surface_height(surface) != h) {
+         qemu_console_resize(s->con, w, h);
+         surface = qemu_console_surface(s->con);
++        s->panel_dirty = true;
++        s->shown = SHOWN_NOTHING;
+     }
+     data = surface_data(surface);
+     stride = surface_stride(surface) / 4;
+ 
+-    for (y = 0; y < h; y++) {
+-        memset(data + y * stride, 0, w * 4);
+-    }
+-    /*
+-     * Video mode scans out while the timing generator runs; a command
+-     * mode panel keeps showing its last frame while the DSI controller
+-     * is on (Linux turns it off with the panel).
+-     */
+-    if ((REG(s, MDP4_DSI_ENABLE) & 1) || (s->cmd_frame && s->dsi_enabled)) {
+-        /* mixer 0, from the base stage up */
+-        for (stage = 1; stage <= 7; stage++) {
+-            for (p = 0; p < MDP4_NUM_PIPES; p++) {
+-                uint32_t nib = (cfg >> (4 * p)) & 0xf;
+-
+-                if ((nib & 7) == stage && !(nib & 8)) {
+-                    mdp4_draw_pipe(s, p, stage, data, stride, w, h);
+-                }
+-            }
++    if (video) {
++        /* the timing generator scans out the layers as they are */
++        mdp4_compose(s, data, stride, w, h);
++        s->shown = SHOWN_VIDEO;
++    } else if (cmd) {
++        if (!s->panel_dirty && s->shown == SHOWN_PANEL) {
++            return true;
++        }
++        for (y = 0; y < h; y++) {
++            memcpy(data + y * stride, s->panel + y * w, w * 4);
++        }
++        s->panel_dirty = false;
++        s->shown = SHOWN_PANEL;
++    } else {
++        /* panel off (Linux turns the DSI controller off with it) */
++        if (s->shown == SHOWN_BLACK) {
++            return true;
++        }
++        for (y = 0; y < h; y++) {
++            memset(data + y * stride, 0, w * 4);
+         }
++        s->shown = SHOWN_BLACK;
+     }
+     qemu_console_update_full(s->con);
+     return true;
+@@ -436,6 +571,8 @@ static void mdp4_reset(DeviceState *dev)
+     s->kickoff_irqs = 0;
+     s->cmd_frame = false;
+     s->dsi_enabled = false;
++    s->panel_dirty = false;
++    s->shown = SHOWN_NOTHING;
+     timer_del(s->vsync_timer);
+     timer_del(s->kickoff_timer);
+     qemu_set_irq(s->irq, 0);
+diff --git a/hw/display/trace-events b/hw/display/trace-events
+index 2657217..f75590d 100644
+--- a/hw/display/trace-events
++++ b/hw/display/trace-events
+@@ -241,4 +241,6 @@ exynos4210_dsim_read(uint8_t cmd, int len) "panel read 0x%02x, %d bytes"
+ qcom_dsi_command_dma(uint32_t base, uint32_t len) "command DMA from 0x%08x, %u bytes"
+ 
+ # qcom_mdp4.c
++qcom_mdp4_frame(uint32_t cfg, uint32_t size, uint32_t blt, uint32_t dmap_size, uint32_t dmap_xy) "mixer cfg 0x%08x size 0x%08x blt 0x%08x dma_p size 0x%08x xy 0x%08x"
++qcom_mdp4_frame_pipe(int pipe, uint32_t nib, uint32_t ssize, uint32_t sxy, uint32_t dsize, uint32_t dxy, uint32_t addr, uint32_t fmt) "pipe %d stage %u src 0x%08x at 0x%08x dst 0x%08x at 0x%08x addr 0x%08x fmt 0x%08x"
+ qcom_mdp4_dsi_enable(int on) "DSI timing engine %d"
+diff --git a/include/hw/display/qcom_mdp4.h b/include/hw/display/qcom_mdp4.h
+index 926f317..a66975e 100644
+--- a/include/hw/display/qcom_mdp4.h
++++ b/include/hw/display/qcom_mdp4.h
+@@ -13,6 +13,8 @@
+ #include "qemu/timer.h"
+ #include "qom/object.h"
+ 
++enum { SHOWN_NOTHING, SHOWN_VIDEO, SHOWN_PANEL, SHOWN_BLACK };
++
+ #define TYPE_QCOM_MDP4 "qcom-mdp4"
+ OBJECT_DECLARE_SIMPLE_TYPE(QcomMdp4State, QCOM_MDP4)
+ 
+@@ -40,6 +42,11 @@ struct QcomMdp4State {
+     uint32_t kickoff_irqs;      /* raised when it is done */
+     bool cmd_frame;             /* a command mode frame was sent */
+     bool dsi_enabled;           /* the DSI controller is on */
++    /* the command mode panel's own frame memory */
++    uint32_t *panel;
++    int panel_w, panel_h;
++    bool panel_dirty;
++    int shown;                  /* what the console has: SHOWN_* */
+     qemu_irq frame_done;        /* to the DSI controller */
+ };
+ 

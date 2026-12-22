@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:23 +0100
+Subject: [PATCH] hw/misc: Add Qualcomm PM8921/PM8821 PMICs and the SSBI
+ arbiter
+
+MSM8960/APQ8064 boards have their PMICs on SSBI, behind a PMIC arbiter
+that turns one 32-bit command (read flag, 15-bit address, data) into a
+bus transaction and reports completion and read data in a status
+register.  Add the arbiter and the two PMICs as far as Linux uses them
+on a tablet, beyond keeping registers and reporting their revision:
+
+ - the PM8921 interrupt controller: 256 interrupts in 32 blocks under 4
+   masters, real-time status, edge or level detection with masks,
+   summarised on the PMIC's interrupt line;
+ - the PM8921 GPIOs with their banked configuration registers; input
+   levels show as real-time status of the GPIO interrupts (0xc0 + n),
+   and pins can be set to read high when undriven;
+ - the PM8921 power key: press and release interrupts;
+ - the PM8921 RTC, counting seconds on the QEMU RTC clock.
+
+Regulators are controlled through the RPM and are not modelled here.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig               |   3 +
+ hw/misc/meson.build           |   1 +
+ hw/misc/qcom_pm8xxx.c         | 435 ++++++++++++++++++++++++++++++++++
+ include/hw/misc/qcom_pm8xxx.h |  63 +++++
+ 4 files changed, 502 insertions(+)
+ create mode 100644 hw/misc/qcom_pm8xxx.c
+ create mode 100644 include/hw/misc/qcom_pm8xxx.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 36109bc..f9aa0a6 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -298,3 +298,6 @@ config QCOM_APQ8064_CLK
+ 
+ config QCOM_RPM
+     bool
++
++config QCOM_PM8XXX
++    bool
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 20e69fe..476cd13 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -66,6 +66,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-dramc.
+ system_ss.add(when: 'CONFIG_QCOM_KPSS', if_true: files('qcom_kpss_acc.c'))
+ system_ss.add(when: 'CONFIG_QCOM_APQ8064_CLK', if_true: files('qcom_apq8064_clk.c'))
+ system_ss.add(when: 'CONFIG_QCOM_RPM', if_true: files('qcom_rpm.c'))
++system_ss.add(when: 'CONFIG_QCOM_PM8XXX', if_true: files('qcom_pm8xxx.c'))
+ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+diff --git a/hw/misc/qcom_pm8xxx.c b/hw/misc/qcom_pm8xxx.c
+new file mode 100644
+index 0000000..fe3a74f
+--- /dev/null
++++ b/hw/misc/qcom_pm8xxx.c
+@@ -0,0 +1,435 @@
++/*
++ * Qualcomm PM8921/PM8821 PMICs and the SSBI PMIC arbiter
++ *
++ * The PMICs of MSM8960/APQ8064 phones sit on SSBI, a one-wire serial bus,
++ * behind a PMIC arbiter that turns a 32-bit command (read flag, 15-bit
++ * register address, data byte) into a bus transaction and reports its
++ * completion and read data in a status register.
++ *
++ * The PMIC models keep their 8-bit registers, report their revision and
++ * implement what Linux uses beyond that on a tablet:
++ *  - the PM8921 interrupt controller: 256 interrupts in 32 blocks of 8
++ *    under 4 masters, each with real-time status and edge or level
++ *    detection, summarised on the PMIC's interrupt line;
++ *  - the PM8921 GPIOs: banked configuration registers, and input levels
++ *    as real-time status of their interrupts (0xc0 + n);
++ *  - the PM8921 power key (press and release interrupts 50 and 51);
++ *  - the PM8921 RTC, counting seconds on the host clock.
++ * Regulators are controlled through the RPM and are not modelled here.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/qcom_pm8xxx.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "system/system.h"
++
++#define REG_HWREV           0x002
++#define REG_HWREV_2         0x0e8
++
++#define REG_IRQ_ROOT        0x1bb
++#define REG_IRQ_M_STATUS1   0x1bc
++#define REG_IRQ_M_STATUS4   0x1bf
++#define REG_IRQ_BLK_SEL     0x1c0
++#define REG_IRQ_IT_STATUS   0x1c1
++#define REG_IRQ_CONFIG      0x1c2
++#define REG_IRQ_RT_STATUS   0x1c3
++
++#define IRQF_LVL_SEL        0x01
++#define IRQF_MASK_FE        0x02
++#define IRQF_MASK_RE        0x04
++#define IRQF_CLR            0x08
++#define IRQF_WRITE          0x80
++
++#define REG_GPIO_BASE       0x150
++#define GPIO_BANK_WRITE     0x80
++#define PM8921_IRQ_GPIO(n)  (0xc0 + (n))
++
++#define PM8921_IRQ_PWRKEY_PRESS     50
++#define PM8921_IRQ_PWRKEY_RELEASE   51
++
++#define REG_RTC_CTRL        0x11d
++#define REG_RTC_WRITE       0x11f
++#define REG_RTC_READ        0x123
++#define RTC_ENABLE          0x80
++
++static bool pm8xxx_irq_active(QcomPm8xxxState *s, int n)
++{
++    uint8_t cfg = s->irq_cfg[n];
++
++    if (cfg & IRQF_LVL_SEL) {
++        return (s->irq_rt[n] && !(cfg & IRQF_MASK_RE)) ||
++               (!s->irq_rt[n] && !(cfg & IRQF_MASK_FE));
++    }
++    return s->irq_pending[n];
++}
++
++static uint8_t pm8xxx_block_bits(QcomPm8xxxState *s, int block)
++{
++    uint8_t bits = 0;
++    int i;
++
++    for (i = 0; i < 8; i++) {
++        if (pm8xxx_irq_active(s, block * 8 + i)) {
++            bits |= BIT(i);
++        }
++    }
++    return bits;
++}
++
++static uint8_t pm8xxx_master_bits(QcomPm8xxxState *s, int master)
++{
++    uint8_t bits = 0;
++    int i;
++
++    for (i = 0; i < 8; i++) {
++        if (pm8xxx_block_bits(s, master * 8 + i)) {
++            bits |= BIT(i);
++        }
++    }
++    return bits;
++}
++
++static uint8_t pm8xxx_root_bits(QcomPm8xxxState *s)
++{
++    uint8_t bits = 0;
++    int i;
++
++    for (i = 0; i < 4; i++) {
++        if (pm8xxx_master_bits(s, i)) {
++            bits |= BIT(i + 1);
++        }
++    }
++    return bits;
++}
++
++static void pm8xxx_update(QcomPm8xxxState *s)
++{
++    if (s->has_irq_ctrl) {
++        qemu_set_irq(s->irq, !!pm8xxx_root_bits(s));
++    }
++}
++
++static void pm8xxx_set_rt(QcomPm8xxxState *s, int n, bool level)
++{
++    bool old = s->irq_rt[n];
++
++    s->irq_rt[n] = level;
++    if (!(s->irq_cfg[n] & IRQF_LVL_SEL)) {
++        if ((level && !old && !(s->irq_cfg[n] & IRQF_MASK_RE)) ||
++            (!level && old && !(s->irq_cfg[n] & IRQF_MASK_FE))) {
++            s->irq_pending[n] = 1;
++        }
++    }
++    pm8xxx_update(s);
++}
++
++static uint32_t pm8xxx_rtc_now(QcomPm8xxxState *s)
++{
++    return qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND +
++           s->rtc_offset;
++}
++
++static uint8_t qcom_pm8xxx_read(QcomPm8xxxState *s, uint16_t addr)
++{
++    if (addr >= PM8XXX_NUM_REGS) {
++        return 0;
++    }
++    switch (addr) {
++    case REG_HWREV:
++        return s->hwrev;
++    case REG_HWREV_2:
++        return s->hwrev2;
++    }
++    if (s->has_irq_ctrl) {
++        switch (addr) {
++        case REG_IRQ_ROOT:
++            return pm8xxx_root_bits(s);
++        case REG_IRQ_M_STATUS1 ... REG_IRQ_M_STATUS4:
++            return pm8xxx_master_bits(s, addr - REG_IRQ_M_STATUS1);
++        case REG_IRQ_BLK_SEL:
++            return s->blk_sel;
++        case REG_IRQ_IT_STATUS:
++            return pm8xxx_block_bits(s, s->blk_sel % 32);
++        case REG_IRQ_CONFIG:
++            return 0;
++        case REG_IRQ_RT_STATUS: {
++            uint8_t bits = 0;
++            int i;
++
++            for (i = 0; i < 8; i++) {
++                bits |= s->irq_rt[(s->blk_sel % 32) * 8 + i] << i;
++            }
++            return bits;
++        }
++        case REG_GPIO_BASE ... REG_GPIO_BASE + PM8921_NUM_GPIOS - 1: {
++            int pin = addr - REG_GPIO_BASE;
++            int bank = s->gpio_bank_sel[pin];
++
++            return (bank << 4) | s->gpio_bank[pin][bank];
++        }
++        case REG_RTC_READ ... REG_RTC_READ + 3:
++            return pm8xxx_rtc_now(s) >> (8 * (addr - REG_RTC_READ));
++        }
++    }
++    return s->regs[addr];
++}
++
++static void qcom_pm8xxx_write(QcomPm8xxxState *s, uint16_t addr,
++                              uint8_t val)
++{
++    if (addr >= PM8XXX_NUM_REGS) {
++        return;
++    }
++    if (s->has_irq_ctrl) {
++        switch (addr) {
++        case REG_IRQ_BLK_SEL:
++            s->blk_sel = val;
++            return;
++        case REG_IRQ_CONFIG:
++            if (val & IRQF_WRITE) {
++                int n = (s->blk_sel % 32) * 8 + ((val >> 4) & 7);
++
++                s->irq_cfg[n] = val & (IRQF_LVL_SEL | IRQF_MASK_FE |
++                                       IRQF_MASK_RE);
++                if (val & IRQF_CLR) {
++                    s->irq_pending[n] = 0;
++                }
++                pm8xxx_update(s);
++            }
++            return;
++        case REG_GPIO_BASE ... REG_GPIO_BASE + PM8921_NUM_GPIOS - 1: {
++            int pin = addr - REG_GPIO_BASE;
++            int bank = (val >> 4) & 7;
++
++            s->gpio_bank_sel[pin] = bank;
++            if (val & GPIO_BANK_WRITE) {
++                s->gpio_bank[pin][bank] = val & 0xf;
++            }
++            return;
++        }
++        case REG_RTC_WRITE ... REG_RTC_WRITE + 3:
++            s->rtc_write[addr - REG_RTC_WRITE] = val;
++            if (addr == REG_RTC_WRITE) {
++                /* Linux writes the low byte last */
++                s->rtc_offset += (int64_t)ldl_le_p(s->rtc_write) -
++                                 pm8xxx_rtc_now(s);
++            }
++            return;
++        }
++    }
++    s->regs[addr] = val;
++}
++
++static void pm8xxx_gpio_in(void *opaque, int n, int level)
++{
++    QcomPm8xxxState *s = opaque;
++
++    pm8xxx_set_rt(s, PM8921_IRQ_GPIO(n), level);
++}
++
++static void pm8xxx_pwrkey_in(void *opaque, int n, int level)
++{
++    QcomPm8xxxState *s = opaque;
++
++    pm8xxx_set_rt(s, PM8921_IRQ_PWRKEY_PRESS, level);
++    pm8xxx_set_rt(s, PM8921_IRQ_PWRKEY_RELEASE, !level);
++}
++
++static void pm8xxx_reset(DeviceState *dev)
++{
++    QcomPm8xxxState *s = QCOM_PM8XXX(dev);
++    int i;
++
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->gpio_bank, 0, sizeof(s->gpio_bank));
++    memset(s->gpio_bank_sel, 0, sizeof(s->gpio_bank_sel));
++    memset(s->irq_pending, 0, sizeof(s->irq_pending));
++    memset(s->irq_rt, 0, sizeof(s->irq_rt));
++    /* all interrupts masked, edge triggered */
++    memset(s->irq_cfg, IRQF_MASK_FE | IRQF_MASK_RE, sizeof(s->irq_cfg));
++    for (i = 0; i < PM8921_NUM_GPIOS; i++) {
++        s->irq_rt[PM8921_IRQ_GPIO(i)] = extract64(s->gpio_pullup, i, 1);
++    }
++    s->blk_sel = 0;
++    s->regs[REG_RTC_CTRL] = RTC_ENABLE;
++    pm8xxx_update(s);
++}
++
++static void pm8xxx_realize(DeviceState *dev, Error **errp)
++{
++    QcomPm8xxxState *s = QCOM_PM8XXX(dev);
++
++    qdev_init_gpio_out(dev, &s->irq, 1);
++    if (s->has_irq_ctrl) {
++        qdev_init_gpio_in_named(dev, pm8xxx_gpio_in, "gpio", PM8921_NUM_GPIOS);
++        qdev_init_gpio_in_named(dev, pm8xxx_pwrkey_in, "pwrkey", 1);
++    }
++}
++
++static const VMStateDescription vmstate_pm8xxx = {
++    .name = TYPE_QCOM_PM8XXX,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT8_ARRAY(regs, QcomPm8xxxState, PM8XXX_NUM_REGS),
++        VMSTATE_UINT8_2DARRAY(gpio_bank, QcomPm8xxxState, PM8921_NUM_GPIOS, 8),
++        VMSTATE_UINT8_ARRAY(gpio_bank_sel, QcomPm8xxxState, PM8921_NUM_GPIOS),
++        VMSTATE_UINT8_ARRAY(irq_cfg, QcomPm8xxxState, PM8XXX_NUM_IRQS),
++        VMSTATE_UINT8_ARRAY(irq_rt, QcomPm8xxxState, PM8XXX_NUM_IRQS),
++        VMSTATE_UINT8_ARRAY(irq_pending, QcomPm8xxxState, PM8XXX_NUM_IRQS),
++        VMSTATE_UINT8(blk_sel, QcomPm8xxxState),
++        VMSTATE_INT64(rtc_offset, QcomPm8xxxState),
++        VMSTATE_UINT8_ARRAY(rtc_write, QcomPm8xxxState, 4),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property pm8xxx_properties[] = {
++    DEFINE_PROP_UINT64("gpio-pullup", QcomPm8xxxState, gpio_pullup, 0),
++};
++
++static void pm8xxx_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = pm8xxx_realize;
++    device_class_set_legacy_reset(dc, pm8xxx_reset);
++    dc->vmsd = &vmstate_pm8xxx;
++    device_class_set_props(dc, pm8xxx_properties);
++}
++
++static void pm8921_init(Object *obj)
++{
++    QcomPm8xxxState *s = QCOM_PM8XXX(obj);
++
++    s->has_irq_ctrl = true;
++    s->hwrev = 0x03;        /* PM8921 v3 */
++    s->hwrev2 = 0xf4;
++}
++
++static void pm8821_init(Object *obj)
++{
++    QcomPm8xxxState *s = QCOM_PM8XXX(obj);
++
++    s->hwrev = 0x01;
++    s->hwrev2 = 0x00;
++}
++
++/*
++ * PMIC arbiter
++ */
++#define SSBI_PA_CMD                 0x0000
++#define SSBI_PA_RD_STATUS           0x0004
++#define SSBI_PA_CMD_RDWRN           BIT(24)
++#define SSBI_PA_CMD_ADDR_SHIFT      8
++#define SSBI_PA_CMD_ADDR_MASK       0x7fff
++#define SSBI_PA_RD_STATUS_TRANS_DONE BIT(27)
++
++static uint64_t ssbi_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomSsbiState *s = opaque;
++
++    return offset == SSBI_PA_RD_STATUS ? s->rd_status : 0;
++}
++
++static void ssbi_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned size)
++{
++    QcomSsbiState *s = opaque;
++    uint16_t addr = (value >> SSBI_PA_CMD_ADDR_SHIFT) & SSBI_PA_CMD_ADDR_MASK;
++
++    if (offset != SSBI_PA_CMD) {
++        return;
++    }
++    s->rd_status = SSBI_PA_RD_STATUS_TRANS_DONE;
++    if (!s->pmic) {
++        return;
++    }
++    if (value & SSBI_PA_CMD_RDWRN) {
++        s->rd_status |= qcom_pm8xxx_read(s->pmic, addr);
++    } else {
++        qcom_pm8xxx_write(s->pmic, addr, value & 0xff);
++    }
++}
++
++static const MemoryRegionOps ssbi_ops = {
++    .read = ssbi_read,
++    .write = ssbi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void ssbi_init(Object *obj)
++{
++    QcomSsbiState *s = QCOM_SSBI(obj);
++
++    memory_region_init_io(&s->iomem, obj, &ssbi_ops, s, TYPE_QCOM_SSBI,
++                          0x1000);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static void ssbi_reset(DeviceState *dev)
++{
++    QCOM_SSBI(dev)->rd_status = 0;
++}
++
++static const VMStateDescription vmstate_ssbi = {
++    .name = TYPE_QCOM_SSBI,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(rd_status, QcomSsbiState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property ssbi_properties[] = {
++    DEFINE_PROP_LINK("pmic", QcomSsbiState, pmic, TYPE_QCOM_PM8XXX,
++                     QcomPm8xxxState *),
++};
++
++static void ssbi_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, ssbi_reset);
++    dc->vmsd = &vmstate_ssbi;
++    device_class_set_props(dc, ssbi_properties);
++}
++
++static const TypeInfo pm8xxx_types[] = {
++    {
++        .name = TYPE_QCOM_PM8XXX,
++        .parent = TYPE_DEVICE,
++        .instance_size = sizeof(QcomPm8xxxState),
++        .class_init = pm8xxx_class_init,
++        .abstract = true,
++    }, {
++        .name = TYPE_QCOM_PM8921,
++        .parent = TYPE_QCOM_PM8XXX,
++        .instance_init = pm8921_init,
++    }, {
++        .name = TYPE_QCOM_PM8821,
++        .parent = TYPE_QCOM_PM8XXX,
++        .instance_init = pm8821_init,
++    }, {
++        .name = TYPE_QCOM_SSBI,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(QcomSsbiState),
++        .instance_init = ssbi_init,
++        .class_init = ssbi_class_init,
++    },
++};
++
++DEFINE_TYPES(pm8xxx_types)
+diff --git a/include/hw/misc/qcom_pm8xxx.h b/include/hw/misc/qcom_pm8xxx.h
+new file mode 100644
+index 0000000..58e60f7
+--- /dev/null
++++ b/include/hw/misc/qcom_pm8xxx.h
+@@ -0,0 +1,63 @@
++/*
++ * Qualcomm PM8921/PM8821 PMICs and the SSBI PMIC arbiter
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_QCOM_PM8XXX_H
++#define HW_MISC_QCOM_PM8XXX_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_PM8XXX "qcom-pm8xxx"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomPm8xxxState, QCOM_PM8XXX)
++
++#define TYPE_QCOM_PM8921 "qcom-pm8921"
++#define TYPE_QCOM_PM8821 "qcom-pm8821"
++
++#define TYPE_QCOM_SSBI "qcom-ssbi"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomSsbiState, QCOM_SSBI)
++
++#define PM8XXX_NUM_REGS     0x400
++#define PM8XXX_NUM_IRQS     256
++#define PM8921_NUM_GPIOS    44
++
++/*
++ * GPIO inputs: "gpio" 0..43, levels on the PMIC's GPIO pins (PM8921);
++ * "pwrkey", the power key (1 = pressed).
++ * GPIO output 0: the PMIC's interrupt line, active high.
++ */
++struct QcomPm8xxxState {
++    DeviceState parent_obj;
++
++    qemu_irq irq;
++    bool has_irq_ctrl;      /* PM8921-style interrupt controller */
++    uint8_t hwrev;
++    uint8_t hwrev2;
++    uint64_t gpio_pullup;   /* GPIO inputs that read high when undriven */
++
++    uint8_t regs[PM8XXX_NUM_REGS];
++    uint8_t gpio_bank[PM8921_NUM_GPIOS][8];
++    uint8_t gpio_bank_sel[PM8921_NUM_GPIOS];
++    /* interrupt controller */
++    uint8_t irq_cfg[PM8XXX_NUM_IRQS];
++    uint8_t irq_rt[PM8XXX_NUM_IRQS];
++    uint8_t irq_pending[PM8XXX_NUM_IRQS];
++    uint8_t blk_sel;
++    /* RTC: seconds = rtc_offset + host clock */
++    int64_t rtc_offset;
++    uint8_t rtc_write[4];
++};
++
++struct QcomSsbiState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    QcomPm8xxxState *pmic;
++    uint32_t rd_status;
++};
++
++#endif /* HW_MISC_QCOM_PM8XXX_H */

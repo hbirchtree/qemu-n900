@@ -1,0 +1,324 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:13:40 +0100
+Subject: [PATCH] hw/input: Add the Cypress touch key controller of Samsung
+ phones
+
+The capacitive Menu and Back keys of the Galaxy S III: an I2C device
+reporting key events in register 0 with a falling edge on its interrupt
+line, and its firmware and module versions in registers 1 and 2.  Samsung's
+driver reflashes the controller when the version is older than the one it
+carries, which takes a minute of bit-banged I2C in the kernel's init on
+every boot; the versions default to what the Galaxy S III's driver expects.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/input/Kconfig                    |   4 +
+ hw/input/cypress_touchkey.c         | 229 ++++++++++++++++++++++++++++
+ hw/input/meson.build                |   1 +
+ hw/input/trace-events               |   4 +
+ include/hw/input/cypress_touchkey.h |  19 +++
+ 5 files changed, 257 insertions(+)
+ create mode 100644 hw/input/cypress_touchkey.c
+ create mode 100644 include/hw/input/cypress_touchkey.h
+
+diff --git a/hw/input/Kconfig b/hw/input/Kconfig
+index 299a572..6c8e897 100644
+--- a/hw/input/Kconfig
++++ b/hw/input/Kconfig
+@@ -38,6 +38,10 @@ config TSC2005
+     bool
+     depends on SSI
+ 
++config CYPRESS_TOUCHKEY
++    bool
++    depends on I2C
++
+ config MMS114
+     bool
+     depends on I2C
+diff --git a/hw/input/cypress_touchkey.c b/hw/input/cypress_touchkey.c
+new file mode 100644
+index 0000000..d25ebfb
+--- /dev/null
++++ b/hw/input/cypress_touchkey.c
+@@ -0,0 +1,229 @@
++/*
++ * Cypress touch key controller of Samsung's Galaxy phones
++ *
++ * The capacitive keys beside the home button: an I2C device whose
++ * registers are read from 0 on every transfer.  Register 0 holds the last
++ * key event (key number in bits 0-2, bit 3 set on release), 1 and 2 the
++ * firmware and module versions, 5 the auto-calibration flag; a falling edge
++ * on the interrupt line announces an event.  One-byte writes are commands
++ * (1 turns the key lights on, 2 off); others are ignored.
++ *
++ * Samsung's driver flashes new firmware, a minute of bit-banging, when the
++ * version is older than the one it carries; the "firmware" and "module"
++ * properties default to what the Galaxy S III's driver expects.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/input/cypress_touchkey.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TOUCHKEY_RELEASE        0x08
++#define TOUCHKEY_AUTOCAL        0x80
++#define TOUCHKEY_CMD_LED_ON     1
++#define TOUCHKEY_CMD_LED_OFF    2
++#define TOUCHKEY_QUEUE          8
++
++OBJECT_DECLARE_SIMPLE_TYPE(CypressTouchkeyState, CYPRESS_TOUCHKEY)
++
++struct CypressTouchkeyState {
++    I2CSlave parent_obj;
++
++    qemu_irq irq;
++    uint8_t firmware;
++    uint8_t module;
++
++    uint8_t event;              /* register 0 */
++    uint8_t queue[TOUCHKEY_QUEUE];
++    uint8_t queued;
++    uint8_t pos;                /* register read next */
++    uint8_t written;            /* bytes written in this transfer */
++    uint8_t command;
++    bool light;
++};
++
++static void touchkey_announce(CypressTouchkeyState *s)
++{
++    qemu_irq_lower(s->irq);
++    qemu_irq_raise(s->irq);
++}
++
++void cypress_touchkey_event(DeviceState *dev, int key, bool down)
++{
++    CypressTouchkeyState *s = CYPRESS_TOUCHKEY(dev);
++    uint8_t event = (key & 7) | (down ? 0 : TOUCHKEY_RELEASE);
++
++    trace_cypress_touchkey_event(key, down);
++    if (s->queued == TOUCHKEY_QUEUE) {
++        return;
++    }
++    s->queue[s->queued++] = event;
++    if (s->queued == 1) {
++        s->event = event;
++        touchkey_announce(s);
++    }
++}
++
++bool cypress_touchkey_light(DeviceState *dev)
++{
++    return CYPRESS_TOUCHKEY(dev)->light;
++}
++
++/* The host has read the event: on to the next one */
++static void touchkey_consume(CypressTouchkeyState *s)
++{
++    if (!s->queued) {
++        return;
++    }
++    memmove(s->queue, s->queue + 1, --s->queued);
++    if (s->queued) {
++        s->event = s->queue[0];
++        touchkey_announce(s);
++    }
++}
++
++static int touchkey_i2c_event(I2CSlave *i2c, enum i2c_event event)
++{
++    CypressTouchkeyState *s = CYPRESS_TOUCHKEY(i2c);
++
++    switch (event) {
++    case I2C_START_RECV:
++    case I2C_START_SEND:
++    case I2C_START_SEND_ASYNC:
++        s->pos = 0;
++        s->written = 0;
++        break;
++    case I2C_FINISH:
++        if (s->written == 1) {
++            trace_cypress_touchkey_command(s->command);
++            if (s->command == TOUCHKEY_CMD_LED_ON) {
++                s->light = true;
++            } else if (s->command == TOUCHKEY_CMD_LED_OFF) {
++                s->light = false;
++            }
++        }
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++static uint8_t touchkey_recv(I2CSlave *i2c)
++{
++    CypressTouchkeyState *s = CYPRESS_TOUCHKEY(i2c);
++    uint8_t value = 0;
++
++    switch (s->pos) {
++    case 0:
++        value = s->event;
++        touchkey_consume(s);
++        break;
++    case 1:
++        value = s->firmware;
++        break;
++    case 2:
++        value = s->module;
++        break;
++    case 5:
++        value = TOUCHKEY_AUTOCAL;
++        break;
++    }
++    s->pos++;
++    return value;
++}
++
++static int touchkey_send(I2CSlave *i2c, uint8_t data)
++{
++    CypressTouchkeyState *s = CYPRESS_TOUCHKEY(i2c);
++
++    if (s->written++ == 0) {
++        s->command = data;
++    }
++    return 0;
++}
++
++static void touchkey_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &CYPRESS_TOUCHKEY(obj)->irq,
++                             "irq", 1);
++}
++
++static void touchkey_realize(DeviceState *dev, Error **errp)
++{
++    /* The line idles high */
++    qemu_irq_raise(CYPRESS_TOUCHKEY(dev)->irq);
++}
++
++static void touchkey_reset_hold(Object *obj, ResetType type)
++{
++    CypressTouchkeyState *s = CYPRESS_TOUCHKEY(obj);
++
++    s->event = 0;
++    s->queued = 0;
++    s->pos = 0;
++    s->written = 0;
++    s->light = false;
++}
++
++static const VMStateDescription vmstate_cypress_touchkey = {
++    .name = TYPE_CYPRESS_TOUCHKEY,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, CypressTouchkeyState),
++        VMSTATE_UINT8(event, CypressTouchkeyState),
++        VMSTATE_UINT8_ARRAY(queue, CypressTouchkeyState, TOUCHKEY_QUEUE),
++        VMSTATE_UINT8(queued, CypressTouchkeyState),
++        VMSTATE_UINT8(pos, CypressTouchkeyState),
++        VMSTATE_UINT8(written, CypressTouchkeyState),
++        VMSTATE_UINT8(command, CypressTouchkeyState),
++        VMSTATE_BOOL(light, CypressTouchkeyState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property touchkey_properties[] = {
++    DEFINE_PROP_UINT8("firmware", CypressTouchkeyState, firmware, 0x06),
++    DEFINE_PROP_UINT8("module", CypressTouchkeyState, module, 0x05),
++};
++
++static void touchkey_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    dc->desc = "Cypress touch key controller";
++    dc->realize = touchkey_realize;
++    dc->vmsd = &vmstate_cypress_touchkey;
++    device_class_set_props(dc, touchkey_properties);
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++    RESETTABLE_CLASS(klass)->phases.hold = touchkey_reset_hold;
++    k->event = touchkey_i2c_event;
++    k->recv = touchkey_recv;
++    k->send = touchkey_send;
++}
++
++static const TypeInfo touchkey_info = {
++    .name = TYPE_CYPRESS_TOUCHKEY,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(CypressTouchkeyState),
++    .instance_init = touchkey_init,
++    .class_init = touchkey_class_init,
++};
++
++static void touchkey_register_types(void)
++{
++    type_register_static(&touchkey_info);
++}
++
++type_init(touchkey_register_types)
+diff --git a/hw/input/meson.build b/hw/input/meson.build
+index ce58647..ffc8b64 100644
+--- a/hw/input/meson.build
++++ b/hw/input/meson.build
+@@ -12,3 +12,4 @@ system_ss.add(when: 'CONFIG_VIRTIO_INPUT_HOST', if_true: files('virtio-input-hos
+ 
+ system_ss.add(when: 'CONFIG_LASIPS2', if_true: files('lasips2.c'))
+ system_ss.add(when: 'CONFIG_MMS114', if_true: files('mms114.c'))
++system_ss.add(when: 'CONFIG_CYPRESS_TOUCHKEY', if_true: files('cypress_touchkey.c'))
+diff --git a/hw/input/trace-events b/hw/input/trace-events
+index 5560fc2..b1b541c 100644
+--- a/hw/input/trace-events
++++ b/hw/input/trace-events
+@@ -54,6 +54,10 @@ lasips2_reg_read(unsigned int size, int id, uint64_t addr, const char *name, uin
+ lasips2_reg_write(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s <- 0x%"PRIx64
+ lasips2_intr(unsigned int val) "%d"
+ 
++# cypress_touchkey.c
++cypress_touchkey_event(int key, bool down) "key %d down %d"
++cypress_touchkey_command(uint8_t cmd) "command 0x%02x"
++
+ # mms114.c
+ mms114_touch(uint32_t x, uint32_t y, bool pressed) "x %u y %u pressed %d"
+ mms114_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
+diff --git a/include/hw/input/cypress_touchkey.h b/include/hw/input/cypress_touchkey.h
+new file mode 100644
+index 0000000..feebfa8
+--- /dev/null
++++ b/include/hw/input/cypress_touchkey.h
+@@ -0,0 +1,19 @@
++/*
++ * Cypress touch key controller of Samsung's Galaxy phones
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_INPUT_CYPRESS_TOUCHKEY_H
++#define HW_INPUT_CYPRESS_TOUCHKEY_H
++
++#define TYPE_CYPRESS_TOUCHKEY "cypress-touchkey"
++
++/* Touch (down) or let go of key number @key (1 to 7) */
++void cypress_touchkey_event(DeviceState *dev, int key, bool down);
++/* Whether the host has turned the key lights on */
++bool cypress_touchkey_light(DeviceState *dev);
++
++#endif

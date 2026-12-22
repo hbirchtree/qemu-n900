@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 04:11:58 +0100
+Subject: [PATCH] hw/misc/mali400: Bilinear weights in 1/128 of a texel
+
+Measured on a Galaxy S III's Mali-400 MP4 with a 2x2 texture sampled at
+2048 coordinates between the texel centres: the filter weights are the
+sub-texel position truncated to 7 bits, not 8.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 337a69e..21f156c 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -892,9 +892,9 @@ static void pp_sample_level(MaliMem *m, const PPTexDesc *t, int level,
+     } else {
+         float fu = u - 0.5f, fv = v - 0.5f;
+         int x0 = (int)floorf(fu), y0 = (int)floorf(fv);
+-        /* 8 bit sub-texel precision for the weights */
+-        float a = floorf((fu - x0) * 256.0f) / 256.0f;
+-        float b = floorf((fv - y0) * 256.0f) / 256.0f;
++        /* weights truncated to 1/128 of a texel, as measured */
++        float a = floorf((fu - x0) * 128.0f) / 128.0f;
++        float b = floorf((fv - y0) * 128.0f) / 128.0f;
+         float tx[4][4];
+         int xs[2] = {
+             pp_wrap(t->wrap[0], x0, w), pp_wrap(t->wrap[0], x0 + 1, w)

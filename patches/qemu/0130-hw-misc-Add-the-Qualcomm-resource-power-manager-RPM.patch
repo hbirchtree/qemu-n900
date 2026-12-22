@@ -1,0 +1,305 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:53:01 +0100
+Subject: [PATCH] hw/misc: Add the Qualcomm resource power manager (RPM)
+
+The RPM is a separate processor owning shared clocks, buses and PMIC
+regulators on MSM8960/APQ8064.  Linux finds its firmware version in
+message RAM, writes requests with a selector bitmap and context there,
+and announces them through the IPC register of the application
+processor's global clock block (KPSS GCC).  Accept every request at
+once: copy the request context and selectors into the acknowledge area
+and pulse the ack interrupt.  The rest of the KPSS GCC block keeps what
+is written.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig            |   3 +
+ hw/misc/meson.build        |   1 +
+ hw/misc/qcom_rpm.c         | 192 +++++++++++++++++++++++++++++++++++++
+ hw/misc/trace-events       |   3 +
+ include/hw/misc/qcom_rpm.h |  41 ++++++++
+ 5 files changed, 240 insertions(+)
+ create mode 100644 hw/misc/qcom_rpm.c
+ create mode 100644 include/hw/misc/qcom_rpm.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index eea3aa9..36109bc 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -295,3 +295,6 @@ config QCOM_KPSS
+ 
+ config QCOM_APQ8064_CLK
+     bool
++
++config QCOM_RPM
++    bool
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index cc2c3da..20e69fe 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -65,6 +65,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-ccu.c'
+ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-dramc.c'))
+ system_ss.add(when: 'CONFIG_QCOM_KPSS', if_true: files('qcom_kpss_acc.c'))
+ system_ss.add(when: 'CONFIG_QCOM_APQ8064_CLK', if_true: files('qcom_apq8064_clk.c'))
++system_ss.add(when: 'CONFIG_QCOM_RPM', if_true: files('qcom_rpm.c'))
+ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+diff --git a/hw/misc/qcom_rpm.c b/hw/misc/qcom_rpm.c
+new file mode 100644
+index 0000000..0201c36
+--- /dev/null
++++ b/hw/misc/qcom_rpm.c
+@@ -0,0 +1,192 @@
++/*
++ * Qualcomm resource power manager (RPM), MSM8960/APQ8064 generation
++ *
++ * The RPM is a separate processor that owns the shared clocks, buses and
++ * PMIC regulators.  Linux talks to it through message RAM: the RPM's
++ * firmware version in the status area, and requests written to the
++ * request area with a selector bitmap and context in the control area,
++ * announced by an IPC interrupt from the application processor's global
++ * clock block.  This model accepts every request at once: it copies the
++ * request context into the acknowledge context and raises the ack
++ * interrupt.  The resources themselves have no effect on the emulation.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/qcom_rpm.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "trace.h"
++
++/* Message RAM layout (32-bit words) */
++#define RPM_STATUS          0x000
++#define RPM_CTRL            0x400
++#define RPM_REQ             0x600
++#define RPM_CTRL_REQ_CTX    3
++#define RPM_CTRL_REQ_SEL    11
++#define RPM_CTRL_ACK_CTX    15
++#define RPM_CTRL_ACK_SEL    23
++#define RPM_REQ_SEL_SIZE    4
++#define RPM_ACK_SEL_SIZE    7
++
++/* KPSS GCC: IPC to the other processors */
++#define APCS_IPC            0x08
++#define APCS_IPC_RPM        BIT(2)
++
++static uint32_t *rpm_ctrl(QcomRpmState *s, int i)
++{
++    return &s->ram[(RPM_CTRL / 4) + i];
++}
++
++static void qcom_rpm_request(QcomRpmState *s)
++{
++    int i;
++
++    trace_qcom_rpm_request(*rpm_ctrl(s, RPM_CTRL_REQ_CTX),
++                           *rpm_ctrl(s, RPM_CTRL_REQ_SEL),
++                           *rpm_ctrl(s, RPM_CTRL_REQ_SEL + 1),
++                           *rpm_ctrl(s, RPM_CTRL_REQ_SEL + 2),
++                           *rpm_ctrl(s, RPM_CTRL_REQ_SEL + 3));
++    for (i = 0; i < RPM_ACK_SEL_SIZE; i++) {
++        *rpm_ctrl(s, RPM_CTRL_ACK_SEL + i) =
++            i < RPM_REQ_SEL_SIZE ? *rpm_ctrl(s, RPM_CTRL_REQ_SEL + i) : 0;
++    }
++    *rpm_ctrl(s, RPM_CTRL_ACK_CTX) = *rpm_ctrl(s, RPM_CTRL_REQ_CTX);
++    s->requests++;
++    qemu_irq_pulse(s->irq_ack);
++}
++
++static uint64_t qcom_rpm_ram_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomRpmState *s = opaque;
++
++    return s->ram[offset / 4];
++}
++
++static void qcom_rpm_ram_write(void *opaque, hwaddr offset, uint64_t value,
++                               unsigned size)
++{
++    QcomRpmState *s = opaque;
++
++    /* the status area belongs to the RPM */
++    if (offset < RPM_CTRL) {
++        return;
++    }
++    s->ram[offset / 4] = value;
++}
++
++static const MemoryRegionOps qcom_rpm_ram_ops = {
++    .read = qcom_rpm_ram_read,
++    .write = qcom_rpm_ram_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static uint64_t qcom_rpm_apcs_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomRpmState *s = opaque;
++
++    if (offset == APCS_IPC) {
++        return 0;   /* write-only trigger */
++    }
++    return s->apcs_regs[offset / 4];
++}
++
++static void qcom_rpm_apcs_write(void *opaque, hwaddr offset, uint64_t value,
++                                unsigned size)
++{
++    QcomRpmState *s = opaque;
++
++    if (offset == APCS_IPC) {
++        if (value & APCS_IPC_RPM) {
++            qcom_rpm_request(s);
++        }
++        /* IPC to the modem, DSP and WCNSS goes nowhere */
++        return;
++    }
++    s->apcs_regs[offset / 4] = value;
++}
++
++static const MemoryRegionOps qcom_rpm_apcs_ops = {
++    .read = qcom_rpm_apcs_read,
++    .write = qcom_rpm_apcs_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_rpm_reset(DeviceState *dev)
++{
++    QcomRpmState *s = QCOM_RPM(dev);
++
++    memset(s->ram, 0, sizeof(s->ram));
++    memset(s->apcs_regs, 0, sizeof(s->apcs_regs));
++    memcpy(&s->ram[RPM_STATUS / 4], s->version, sizeof(s->version));
++    s->requests = 0;
++}
++
++static void qcom_rpm_init(Object *obj)
++{
++    QcomRpmState *s = QCOM_RPM(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->msg_ram, obj, &qcom_rpm_ram_ops, s,
++                          "qcom-rpm.msg-ram", QCOM_RPM_MSG_RAM_SIZE);
++    memory_region_init_io(&s->apcs, obj, &qcom_rpm_apcs_ops, s,
++                          "qcom-rpm.apcs-gcc", QCOM_RPM_APCS_SIZE);
++    sysbus_init_mmio(sbd, &s->msg_ram);
++    sysbus_init_mmio(sbd, &s->apcs);
++    sysbus_init_irq(sbd, &s->irq_ack);
++    sysbus_init_irq(sbd, &s->irq_err);
++    sysbus_init_irq(sbd, &s->irq_wakeup);
++}
++
++static const VMStateDescription vmstate_qcom_rpm = {
++    .name = TYPE_QCOM_RPM,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(ram, QcomRpmState, QCOM_RPM_MSG_RAM_SIZE / 4),
++        VMSTATE_UINT32_ARRAY(apcs_regs, QcomRpmState, QCOM_RPM_APCS_SIZE / 4),
++        VMSTATE_UINT32(requests, QcomRpmState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property qcom_rpm_properties[] = {
++    /* APQ8064 RPM firmware 3.0.x, as Linux's qcom_rpm expects */
++    DEFINE_PROP_UINT32("version-major", QcomRpmState, version[0], 3),
++    DEFINE_PROP_UINT32("version-minor", QcomRpmState, version[1], 0),
++    DEFINE_PROP_UINT32("version-build", QcomRpmState, version[2], 16),
++};
++
++static void qcom_rpm_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, qcom_rpm_reset);
++    dc->vmsd = &vmstate_qcom_rpm;
++    device_class_set_props(dc, qcom_rpm_properties);
++}
++
++static const TypeInfo qcom_rpm_info = {
++    .name = TYPE_QCOM_RPM,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomRpmState),
++    .instance_init = qcom_rpm_init,
++    .class_init = qcom_rpm_class_init,
++};
++
++static void qcom_rpm_register_types(void)
++{
++    type_register_static(&qcom_rpm_info);
++}
++
++type_init(qcom_rpm_register_types)
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 0c4e28b..ba38cf4 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -503,3 +503,6 @@ lsm330dlc_write(bool gyro, uint8_t reg, uint8_t val) "gyro %d reg 0x%02x <- 0x%0
+ 
+ # ak8975.c
+ ak8975_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"
++
++# qcom_rpm.c
++qcom_rpm_request(uint32_t ctx, uint32_t sel0, uint32_t sel1, uint32_t sel2, uint32_t sel3) "ctx 0x%x sel 0x%08x 0x%08x 0x%08x 0x%08x"
+diff --git a/include/hw/misc/qcom_rpm.h b/include/hw/misc/qcom_rpm.h
+new file mode 100644
+index 0000000..1b47640
+--- /dev/null
++++ b/include/hw/misc/qcom_rpm.h
+@@ -0,0 +1,41 @@
++/*
++ * Qualcomm resource power manager (RPM), MSM8960/APQ8064 generation
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_QCOM_RPM_H
++#define HW_MISC_QCOM_RPM_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_RPM "qcom-rpm"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomRpmState, QCOM_RPM)
++
++#define QCOM_RPM_MSG_RAM_SIZE   0x1000
++#define QCOM_RPM_APCS_SIZE      0x1000
++
++/*
++ * MMIO 0: message RAM; MMIO 1: the application processor's global clock
++ * block (KPSS GCC) whose IPC register interrupts the RPM.
++ * IRQ 0: ack, 1: error, 2: wakeup.
++ */
++struct QcomRpmState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion msg_ram;
++    MemoryRegion apcs;
++    qemu_irq irq_ack;
++    qemu_irq irq_err;
++    qemu_irq irq_wakeup;
++
++    uint32_t version[3];
++    uint32_t ram[QCOM_RPM_MSG_RAM_SIZE / 4];
++    uint32_t apcs_regs[QCOM_RPM_APCS_SIZE / 4];
++    uint32_t requests;      /* answered so far, for tracing */
++};
++
++#endif /* HW_MISC_QCOM_RPM_H */

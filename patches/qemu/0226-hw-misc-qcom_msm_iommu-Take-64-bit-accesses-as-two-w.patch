@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:54:23 +0100
+Subject: [PATCH] hw/misc/qcom_msm_iommu: Take 64-bit accesses as two words
+
+The KGSL of Android 6 (MOB30X) reads the GFX3D IOMMU's context
+registers with LDRD, which QEMU refused as an external abort: the
+kernel panicked in kgsl_iommu_start when SurfaceFlinger opened the GPU.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_msm_iommu.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/qcom_msm_iommu.c b/hw/misc/qcom_msm_iommu.c
+index d9a67f9..8bc66dc 100644
+--- a/hw/misc/qcom_msm_iommu.c
++++ b/hw/misc/qcom_msm_iommu.c
+@@ -293,7 +293,10 @@ static const MemoryRegionOps qcom_iommu_ops = {
+     .write = qcom_iommu_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid.min_access_size = 4,
+-    .valid.max_access_size = 4,
++    /* the newer KGSL (Android 6) reads TTBR0 with LDRD: two words */
++    .valid.max_access_size = 8,
++    .impl.min_access_size = 4,
++    .impl.max_access_size = 4,
+ };
+ 
+ static void qcom_iommu_reset(DeviceState *dev)

@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:53:01 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add SMEM set-up and the SFPB hardware
+ mutexes
+
+Qualcomm's boot loader lays out shared memory (SMEM) at the start of RAM
+before Linux runs: the processor communication and version words, the
+heap info and its table of contents, the spinlock array and the SoC
+information item.  Linux 3.4 kernels learn from that item which chip
+they run on (without it the timer, clock and SPM set-up takes the wrong
+paths), and mainline's qcom_smem refuses SMEM that the boot loader has
+not initialised.  Add apq8064_smem_init() for boards to lay it out as
+SBL does: global heap version 11, APQ8064 (SoC ID 109) version 2.0.
+
+Remote spinlocks shared with the RPM and DSPs use the SFPB hardware
+mutexes at 0x01200600: writing a processor ID takes a free lock, writing
+0 releases it, reading returns the owner.  Without them Linux 3.4 spins
+forever in its first SMEM lookup.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c         | 104 ++++++++++++++++++++++++++++++++++
+ include/hw/arm/qcom-apq8064.h |   5 ++
+ 2 files changed, 109 insertions(+)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index e1ce5af..7ee0607 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -48,6 +48,7 @@
+ #define APQ8064_SAW_L2          0x02012000
+ 
+ #define APQ8064_RPM_MSG_RAM     0x00108000
++#define APQ8064_SFPB_MUTEX      0x01200600
+ #define APQ8064_SSBI_PM8921     0x00500000
+ #define APQ8064_TLMM            0x00800000
+ #define APQ8064_SSBI_PM8821     0x00c00000
+@@ -308,6 +309,103 @@ static const MemoryRegionOps scm_mailbox_ops = {
+     .valid.max_access_size = 4,
+ };
+ 
++/*
++ * Shared memory (SMEM) as the boot loader (SBL) lays it out at the start
++ * of RAM: processor communication words, version words, the heap info
++ * and table of contents, and the SoC information item that Linux reads to
++ * find out which chip it runs on.
++ */
++#define SMEM_VERSION_INFO       3
++#define SMEM_HEAP_INFO          1
++#define SMEM_ALLOCATION_TABLE   2
++#define SMEM_SPINLOCK_ARRAY     7
++#define SMEM_MEMORY_BARRIER     8
++#define SMEM_HW_SW_BUILD_ID     137
++#define SMEM_TOC_ENTRIES        512
++#define SMEM_OFF_VERSION        0x40
++#define SMEM_OFF_HEAP_INFO      0xc0
++#define SMEM_OFF_TOC            0xd0
++#define SMEM_OFF_SPINLOCKS      0x20e0
++#define SMEM_OFF_BARRIER        0x20f8
++#define SMEM_OFF_SOCINFO        0x2100
++#define SMEM_OFF_FREE           0x2200
++#define SMEM_VERSION_SBL        7       /* SBL's version word */
++#define SMEM_GLOBAL_HEAP_V11    0x000b0000
++
++#define SOCINFO_ID_APQ8064      109
++#define SOCINFO_FORMAT          7       /* socinfo_v7 */
++#define SOCINFO_SIZE            80
++
++void apq8064_smem_init(hwaddr base, uint32_t size)
++{
++    g_autofree uint32_t *smem = g_new0(uint32_t, SMEM_OFF_FREE / 4);
++    uint32_t *toc = &smem[SMEM_OFF_TOC / 4];
++    uint32_t *socinfo = &smem[SMEM_OFF_SOCINFO / 4];
++    int i;
++
++    smem[SMEM_OFF_VERSION / 4 + SMEM_VERSION_SBL] = SMEM_GLOBAL_HEAP_V11;
++
++    smem[SMEM_OFF_HEAP_INFO / 4 + 0] = 1;               /* initialized */
++    smem[SMEM_OFF_HEAP_INFO / 4 + 1] = SMEM_OFF_FREE;   /* free offset */
++    smem[SMEM_OFF_HEAP_INFO / 4 + 2] = size - SMEM_OFF_FREE;
++
++#define TOC(id, off, len) do {                  \
++        toc[(id) * 4 + 0] = 1;                  \
++        toc[(id) * 4 + 1] = (off);              \
++        toc[(id) * 4 + 2] = (len);              \
++    } while (0)
++    TOC(0, 0, SMEM_OFF_VERSION);                        /* proc_comm */
++    TOC(SMEM_HEAP_INFO, SMEM_OFF_HEAP_INFO, 16);
++    TOC(SMEM_ALLOCATION_TABLE, SMEM_OFF_TOC, SMEM_TOC_ENTRIES * 16);
++    TOC(SMEM_VERSION_INFO, SMEM_OFF_VERSION, 32 * 4);
++    TOC(SMEM_SPINLOCK_ARRAY, SMEM_OFF_SPINLOCKS, 32);
++    TOC(SMEM_MEMORY_BARRIER, SMEM_OFF_BARRIER, 8);
++    TOC(SMEM_HW_SW_BUILD_ID, SMEM_OFF_SOCINFO, SOCINFO_SIZE);
++#undef TOC
++
++    socinfo[0] = SOCINFO_FORMAT;
++    socinfo[1] = SOCINFO_ID_APQ8064;
++    socinfo[2] = 0x00020000;            /* version 2.0 */
++    memcpy(&socinfo[3], "QEMU", 4);     /* build id */
++    socinfo[11] = SOCINFO_ID_APQ8064;   /* raw id */
++    socinfo[12] = 2;                    /* raw version */
++
++    for (i = 0; i < SMEM_OFF_FREE / 4; i++) {
++        smem[i] = cpu_to_le32(smem[i]);
++    }
++    rom_add_blob_fixed("apq8064.smem", smem, SMEM_OFF_FREE, base);
++}
++
++/*
++ * SFPB hardware mutexes: writing a processor ID takes a free lock, writing
++ * 0 releases it; reading gives the owner.
++ */
++static uint64_t sfpb_mutex_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomApq8064State *s = opaque;
++
++    return s->sfpb_mutex[offset / 4];
++}
++
++static void sfpb_mutex_write(void *opaque, hwaddr offset, uint64_t value,
++                             unsigned size)
++{
++    QcomApq8064State *s = opaque;
++    uint32_t *lock = &s->sfpb_mutex[offset / 4];
++
++    if (!value || !*lock) {
++        *lock = value;
++    }
++}
++
++static const MemoryRegionOps sfpb_mutex_ops = {
++    .read = sfpb_mutex_read,
++    .write = sfpb_mutex_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
+ /* Linux has powered core @n up through its ACC: start it as TrustZone would */
+ static void apq8064_cpu_power(void *opaque, int n, int level)
+ {
+@@ -600,6 +698,12 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+                                 qdev_get_gpio_in_named(DEVICE(sbd), "power",
+                                                        0));
+ 
++    /* SFPB hardware mutexes, for spinlocks shared with the RPM and DSPs */
++    memory_region_init_io(&s->sfpb_mutex_mem, OBJECT(s), &sfpb_mutex_ops, s,
++                          "apq8064.sfpb-mutex", sizeof(s->sfpb_mutex));
++    memory_region_add_subregion(sysmem, APQ8064_SFPB_MUTEX,
++                                &s->sfpb_mutex_mem);
++
+     /* Plain register files: settings that only need to read back */
+     apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
+     apq8064_ram(s, &s->imem, "apq8064.imem", APQ8064_IMEM, 0x1000);
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 721c856..7441b68 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -86,6 +86,8 @@ struct QcomApq8064State {
+     MemoryRegion sps_sic;
+     MemoryRegion mmss_sfpb;
+     MemoryRegion qfprom;
++    MemoryRegion sfpb_mutex_mem;
++    uint32_t sfpb_mutex[64];
+ 
+     /* secure monitor state */
+     uint32_t scm_regs[9];
+@@ -98,6 +100,9 @@ struct QcomApq8064State {
+ /* PM8921 GPIOs that read high when nothing drives them (volume keys) */
+ #define APQ8064_PM8921_PULLUPS  (BIT_ULL(3) | BIT_ULL(37))
+ 
++/* Lay out shared memory (SMEM) at @base as the boot loader does */
++void apq8064_smem_init(hwaddr base, uint32_t size);
++
+ /* GIC input for shared peripheral interrupt @n (GIC_SPI n in the DT) */
+ qemu_irq apq8064_spi(QcomApq8064State *s, int n);
+ 

@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:59:23 +0100
+Subject: [PATCH] hw/misc: Add Maxim MAX17047 fuel gauge
+
+The MAX17047 reports a phone's battery state over I2C as 16-bit
+registers.  Model it reporting a healthy battery at room temperature,
+discharging slowly, with the state of charge (default 100%) set by a
+"charge" property and the cell voltage following it.  No power-on reset
+is pending, so Linux's max17042 driver does not reload the battery
+model; alerts are left out of reach.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig      |   4 +
+ hw/misc/max17047.c   | 244 +++++++++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build  |   1 +
+ hw/misc/trace-events |   4 +
+ 4 files changed, 253 insertions(+)
+ create mode 100644 hw/misc/max17047.c
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index add59ea..f005bd1 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -270,3 +270,7 @@ config MAX77686
+ config MAX77693
+     bool
+     depends on I2C
++
++config MAX17047
++    bool
++    depends on I2C
+diff --git a/hw/misc/max17047.c b/hw/misc/max17047.c
+new file mode 100644
+index 0000000..b36f373
+--- /dev/null
++++ b/hw/misc/max17047.c
+@@ -0,0 +1,244 @@
++/*
++ * Maxim MAX17047 ModelGauge m3 fuel gauge
++ *
++ * 16-bit registers, sent least significant byte first after the 8-bit
++ * register address.  The gauge reports a healthy battery at room
++ * temperature with the state of charge set by the "charge" property
++ * (percent, default 100); cell voltage follows the charge.  It is
++ * configured as after a previous boot (no power-on reset pending), so
++ * Linux does not reload the battery model.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_MAX17047 "max17047"
++OBJECT_DECLARE_SIMPLE_TYPE(Max17047State, MAX17047)
++
++#define REG_STATUS      0x00
++#define REG_VALRT_TH    0x01
++#define REG_TALRT_TH    0x02
++#define REG_SALRT_TH    0x03
++#define REG_REPCAP      0x05
++#define REG_REPSOC      0x06
++#define REG_TEMP        0x08
++#define REG_VCELL       0x09
++#define REG_CURRENT     0x0a
++#define REG_AVGCURRENT  0x0b
++#define REG_MIXSOC      0x0d
++#define REG_AVSOC       0x0e
++#define REG_REMCAP      0x0f
++#define REG_FULLCAP     0x10
++#define REG_TTE         0x11
++#define REG_CYCLES      0x17
++#define REG_DESIGNCAP   0x18
++#define REG_AVGVCELL    0x19
++#define REG_MINMAXVOLT  0x1b
++#define REG_CONFIG      0x1d
++#define REG_VERSION     0x21
++#define REG_FULLCAPNOM  0x23
++#define REG_TASKPERIOD  0x3c
++#define REG_QH          0x4d
++#define REG_VFOCV       0xfb
++#define REG_VFSOC       0xff
++
++/* Capacity in units of 0.5 mAh (5 uVh over a 10 mOhm sense resistor) */
++#define CAPACITY_MAH    2100
++
++struct Max17047State {
++    I2CSlave parent_obj;
++
++    uint16_t reg[256];
++    uint8_t ptr;
++    bool addr_phase;
++    bool high_byte;
++    uint8_t lsb;
++    qemu_irq irq;
++
++    uint8_t charge;
++};
++
++static void max17047_set_charge(Max17047State *s)
++{
++    uint32_t cap = CAPACITY_MAH * 2;
++    uint32_t rep = cap * s->charge / 100;
++    /* 3.4 V empty to 4.2 V full, in units of 78.125 uV */
++    uint32_t uv = 3400000 + 8000 * s->charge;
++    uint16_t vcell = uv * 8 / 625;
++
++    s->reg[REG_REPSOC] = s->charge << 8;
++    s->reg[REG_MIXSOC] = s->charge << 8;
++    s->reg[REG_AVSOC] = s->charge << 8;
++    s->reg[REG_VFSOC] = s->charge << 8;
++    s->reg[REG_QH] = rep;
++    s->reg[REG_REPCAP] = rep;
++    s->reg[REG_REMCAP] = rep;
++    s->reg[REG_VCELL] = vcell;
++    s->reg[REG_AVGVCELL] = vcell;
++    s->reg[REG_VFOCV] = vcell;
++}
++
++static int max17047_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Max17047State *s = MAX17047(i2c);
++
++    if (event == I2C_START_SEND) {
++        s->addr_phase = true;
++    }
++    s->high_byte = false;
++    return 0;
++}
++
++static uint8_t max17047_recv(I2CSlave *i2c)
++{
++    Max17047State *s = MAX17047(i2c);
++    uint16_t val = s->reg[s->ptr];
++
++    if (!s->high_byte) {
++        s->high_byte = true;
++        return val & 0xff;
++    }
++    trace_max17047_read(s->ptr, val);
++    s->high_byte = false;
++    s->ptr++;
++    return val >> 8;
++}
++
++static int max17047_send(I2CSlave *i2c, uint8_t data)
++{
++    Max17047State *s = MAX17047(i2c);
++
++    if (s->addr_phase) {
++        s->addr_phase = false;
++        s->ptr = data;
++        return 0;
++    }
++    if (!s->high_byte) {
++        s->lsb = data;
++        s->high_byte = true;
++        return 0;
++    }
++    trace_max17047_write(s->ptr, s->lsb | data << 8);
++    switch (s->ptr) {
++    case REG_VERSION:
++    case REG_VCELL:
++    case REG_AVGVCELL:
++    case REG_TEMP:
++    case REG_CURRENT:
++    case REG_AVGCURRENT:
++        break;
++    default:
++        s->reg[s->ptr] = s->lsb | data << 8;
++        break;
++    }
++    s->high_byte = false;
++    s->ptr++;
++    return 0;
++}
++
++static void max17047_reset_hold(Object *obj, ResetType type)
++{
++    Max17047State *s = MAX17047(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->ptr = 0;
++    s->high_byte = false;
++
++    s->reg[REG_STATUS] = 0;                 /* no POR, battery present */
++    s->reg[REG_VALRT_TH] = 0xff00;          /* alerts out of reach */
++    s->reg[REG_TALRT_TH] = 0x7f80;
++    s->reg[REG_SALRT_TH] = 0xff00;
++    s->reg[REG_TEMP] = 25 << 8;             /* 25 C */
++    s->reg[REG_CURRENT] = 0xfec0;           /* -50 mA: discharging */
++    s->reg[REG_AVGCURRENT] = 0xfec0;
++    s->reg[REG_FULLCAP] = CAPACITY_MAH * 2;
++    s->reg[REG_FULLCAPNOM] = CAPACITY_MAH * 2;
++    s->reg[REG_DESIGNCAP] = CAPACITY_MAH * 2;
++    s->reg[REG_TTE] = 0xffff;
++    s->reg[REG_CYCLES] = 0x0060;
++    s->reg[REG_MINMAXVOLT] = 0xd5aa;        /* 4.26 V max, 3.4 V min */
++    s->reg[REG_CONFIG] = 0x2210;
++    s->reg[REG_VERSION] = 0x00ac;           /* MAX17047 */
++    s->reg[REG_TASKPERIOD] = 0x1680;
++    max17047_set_charge(s);
++}
++
++static void max17047_reset_exit(Object *obj, ResetType type)
++{
++    /* Alert output is active low; nothing to report */
++    qemu_set_irq(MAX17047(obj)->irq, 1);
++}
++
++static void max17047_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &MAX17047(obj)->irq, "alert", 1);
++}
++
++static void max17047_realize(DeviceState *dev, Error **errp)
++{
++    if (MAX17047(dev)->charge > 100) {
++        error_setg(errp, "charge must be a percentage");
++    }
++}
++
++static const VMStateDescription vmstate_max17047 = {
++    .name = TYPE_MAX17047,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Max17047State),
++        VMSTATE_UINT16_ARRAY(reg, Max17047State, 256),
++        VMSTATE_UINT8(ptr, Max17047State),
++        VMSTATE_BOOL(addr_phase, Max17047State),
++        VMSTATE_BOOL(high_byte, Max17047State),
++        VMSTATE_UINT8(lsb, Max17047State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property max17047_properties[] = {
++    DEFINE_PROP_UINT8("charge", Max17047State, charge, 100),
++};
++
++static void max17047_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Maxim MAX17047 fuel gauge";
++    dc->realize = max17047_realize;
++    dc->vmsd = &vmstate_max17047;
++    device_class_set_props(dc, max17047_properties);
++    k->event = max17047_event;
++    k->recv = max17047_recv;
++    k->send = max17047_send;
++    rc->phases.hold = max17047_reset_hold;
++    rc->phases.exit = max17047_reset_exit;
++}
++
++static const TypeInfo max17047_info = {
++    .name          = TYPE_MAX17047,
++    .parent        = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Max17047State),
++    .instance_init = max17047_init,
++    .class_init    = max17047_class_init,
++};
++
++static void max17047_register_types(void)
++{
++    type_register_static(&max17047_info);
++}
++
++type_init(max17047_register_types)
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index be708a9..c75deb8 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -67,6 +67,7 @@ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos
+   'exynos4412_pmu.c', 'exynos4412_cmu.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
++system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos_sysmmu.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_ANALOG', if_true: files('imx8mp_analog.c'))
+ system_ss.add(when: 'CONFIG_FSL_IMX8MP_CCM', if_true: files('imx8mp_ccm.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 61fe8db..1fa0eec 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -463,3 +463,7 @@ max77693_write(const char *dev, uint8_t reg, uint8_t val) "%s reg 0x%02x <- 0x%0
+ exynos_sysmmu_read(uint32_t id, uint64_t offset, uint32_t val) "sysmmu%u 0x%03" PRIx64 " -> 0x%08" PRIx32
+ exynos_sysmmu_write(uint32_t id, uint64_t offset, uint64_t val) "sysmmu%u 0x%03" PRIx64 " <- 0x%08" PRIx64
+ exynos_sysmmu_fault(uint32_t id, uint64_t iova, bool write) "sysmmu%u fault at 0x%08" PRIx64 " write %d"
++
++# max17047.c
++max17047_read(uint8_t reg, uint16_t val) "reg 0x%02x -> 0x%04x"
++max17047_write(uint8_t reg, uint16_t val) "reg 0x%02x <- 0x%04x"

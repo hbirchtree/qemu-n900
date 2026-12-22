@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:01:49 +0100
+Subject: [PATCH] hw/misc/adreno3xx: GMEM pitch from the bin width, A8 and L8
+ textures
+
+In GMEM mode the colour, depth and stencil rows are a bin wide.
+Qualcomm's driver programs a quarter of the bin width in
+RB_MRT_BUF_INFO and RB_DEPTH_PITCH whenever a depth buffer is bound,
+and its rendering then only works if the RB ignores those pitches; Mesa
+programs the bin width, so take it from RB_RENDER_CONTROL.
+
+TFMT_A8_UNORM, TFMT_L8_UNORM and TFMT_L8_A8_UNORM (the driver's text
+uses A8) place their channels in alpha and luminance before the
+swizzle.  Mesa uses 8_UNORM and 8_8_UNORM with a swizzle instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 19 +++++++++++++++++++
+ hw/misc/adreno3xx_tex.c  | 27 +++++++++++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 50ec3da..3a84029 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -1723,6 +1723,25 @@ static void setup_rb_state(A3xxGpu *g, A3xxJob *j)
+     }
+     j->sbase = (R(g, REG_RB_STENCIL_INFO) >> 11) << 12;
+     j->spitch = R(g, REG_RB_STENCIL_PITCH) << 3;
++    if (!j->bypass) {
++        /*
++         * GMEM rows are a bin wide: the RB takes the pitch of GMEM colour,
++         * depth and stencil from the bin width.  Qualcomm's driver often
++         * programs a quarter of it in RB_MRT_BUF_INFO and RB_DEPTH_PITCH
++         * (whenever a depth buffer is bound); Mesa programs the bin width.
++         */
++        uint32_t bin_w = ((rc >> 4) & 0xff) << 5;
++
++        if (bin_w) {
++            for (int i = 0; i < j->nmrt; i++) {
++                j->mrt[i].pitch = bin_w * j->mrt[i].cpp;
++            }
++            j->zpitch = bin_w * (j->zfmt == 0 ? 2 : 4);
++            if (j->spitch) {
++                j->spitch = bin_w;
++            }
++        }
++    }
+     j->stencil_sep = j->zfmt != 1 && j->spitch != 0;
+     j->depth_any = j->z_test || j->stencil;
+     j->poly_offset = R(g, REG_GRAS_SU_MODE_CONTROL) & (1u << 11);
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 1db7fe1..ff4b76a 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1658,6 +1658,33 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     }
+ 
+ swizzle:
++    /*
++     * The alpha and luminance formats (Qualcomm's driver uses them, Mesa
++     * uses 8_UNORM and 8_8_UNORM with a swizzle) place their channels
++     * before TEX_CONST_0's swizzle applies.
++     */
++    if (v.tf.cpp && !gather) {
++        switch (v.fmt) {
++        case 0x2c:              /* A8: 0, 0, 0, a */
++            res[3] = res[0];
++            ires[3] = ires[0];
++            res[0] = res[1] = res[2] = 0;
++            ires[0] = ires[1] = ires[2] = 0;
++            break;
++        case 0x2d:              /* L8: l, l, l, 1 */
++            res[1] = res[2] = res[0];
++            ires[1] = ires[2] = ires[0];
++            res[3] = 1;
++            ires[3] = 1;
++            break;
++        case 0x2f:              /* L8A8: l, l, l, a */
++            res[3] = res[1];
++            ires[3] = ires[1];
++            res[1] = res[2] = res[0];
++            ires[1] = ires[2] = ires[0];
++            break;
++        }
++    }
+     for (int c = 0; c < 4; c++) {
+         uint32_t sw = (v.swiz >> (3 * c)) & 7;
+         bool raw = want_int && v.noconv;

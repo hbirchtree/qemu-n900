@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:42:36 +0100
+Subject: [PATCH] hw/misc/qcom_apq8064_clk: Report the GPU footswitch state
+
+The Adreno 320 is powered by a footswitch in the MMCC (GFX3D_GFS_CTL:
+enable bit 8, clamp bit 5) that Linux's GFX3D power domain driver turns
+on and off around the GPU's clocks and resets.  Start it off and
+clamped, as after reset, and drive a "power" GPIO output that is high
+while the switch is on and unclamped, for a GPU model to follow.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_apq8064_clk.c         | 53 +++++++++++++++++++++++++++---
+ include/hw/misc/qcom_apq8064_clk.h |  6 ++++
+ 2 files changed, 54 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+index 7ebc034..09e4ae8 100644
+--- a/hw/misc/qcom_apq8064_clk.c
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -6,7 +6,8 @@
+  * they keep what is written, PLLs report lock at once, and each branch
+  * clock's halt status bit follows its enable bit, so that Linux sees
+  * clocks start and stop.  PLLs that the boot loader leaves running start
+- * out configured for their usual rates.
++ * out configured for their usual rates.  The MMCC's GPU footswitch
++ * drives a GPIO output ("power" 0) for the GPU model.
+  *
+  * The branch and PLL tables are taken from Linux's gcc-msm8960.c,
+  * mmcc-msm8960.c and lcc-msm8960.c (APQ8064 clock lists).
+@@ -18,6 +19,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "hw/misc/qcom_apq8064_clk.h"
++#include "hw/core/irq.h"
+ #include "migration/vmstate.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+@@ -40,6 +42,13 @@ typedef struct QcomClkReset {
+     uint32_t value;
+ } QcomClkReset;
+ 
++/* A power switch: on while (reg & mask) == value; drives a GPIO output */
++typedef struct QcomClkPowerSwitch {
++    uint16_t reg;
++    uint32_t mask;
++    uint32_t value;
++} QcomClkPowerSwitch;
++
+ typedef struct QcomClkCtlClass {
+     SysBusDeviceClass parent_class;
+ 
+@@ -50,6 +59,8 @@ typedef struct QcomClkCtlClass {
+     size_t num_locks;
+     const QcomClkReset *resets;
+     size_t num_resets;
++    const QcomClkPowerSwitch *switches;
++    size_t num_switches;
+ } QcomClkCtlClass;
+ 
+ DECLARE_CLASS_CHECKERS(QcomClkCtlClass, QCOM_CLKCTL, TYPE_QCOM_CLKCTL)
+@@ -82,12 +93,26 @@ static uint64_t qcom_clkctl_read(void *opaque, hwaddr offset, unsigned size)
+     return val;
+ }
+ 
++static void qcom_clkctl_update_power(QcomClkCtlState *s)
++{
++    QcomClkCtlClass *c = QCOM_CLKCTL_GET_CLASS(s);
++    size_t i;
++
++    for (i = 0; i < c->num_switches; i++) {
++        const QcomClkPowerSwitch *p = &c->switches[i];
++
++        qemu_set_irq(s->power[i],
++                     (s->regs[p->reg / 4] & p->mask) == p->value);
++    }
++}
++
+ static void qcom_clkctl_write(void *opaque, hwaddr offset, uint64_t value,
+                               unsigned size)
+ {
+     QcomClkCtlState *s = opaque;
+ 
+     s->regs[offset / 4] = value;
++    qcom_clkctl_update_power(s);
+ }
+ 
+ static const MemoryRegionOps qcom_clkctl_ops = {
+@@ -108,6 +133,7 @@ static void qcom_clkctl_reset(DeviceState *dev)
+     for (i = 0; i < c->num_resets; i++) {
+         s->regs[c->resets[i].reg / 4] = c->resets[i].value;
+     }
++    qcom_clkctl_update_power(s);
+ }
+ 
+ static void qcom_clkctl_init(Object *obj)
+@@ -120,6 +146,9 @@ static void qcom_clkctl_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &qcom_clkctl_ops, s,
+                           object_get_typename(obj), c->size);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    assert(c->num_switches <= QCOM_CLKCTL_MAX_SWITCHES);
++    qdev_init_gpio_out_named(DEVICE(obj), s->power, "power",
++                             c->num_switches);
+ }
+ 
+ static void qcom_clkctl_finalize(Object *obj)
+@@ -148,6 +177,10 @@ static void qcom_clkctl_class_init(ObjectClass *klass, const void *data)
+     dc->vmsd = &vmstate_qcom_clkctl;
+ }
+ 
++/* MMCC GFX3D_GFS_CTL: the GPU's power switch (footswitch) */
++#define GFX3D_GFS_ENABLE    BIT(8)
++#define GFX3D_GFS_CLAMP     BIT(5)
++
+ /* PLL mode: output enabled, out of bypass and reset */
+ #define PLL_RUNNING 7
+ 
+@@ -161,6 +194,8 @@ static const QcomClkReset gcc_resets[] = {
+ static const QcomClkReset mmcc_resets[] = {
+     { 0x031c, PLL_RUNNING }, { 0x0320, 29 }, { 0x0324, 17 }, { 0x0328, 27 },
+     { 0x0338, PLL_RUNNING }, { 0x033c, 36 }, { 0x0340, 1 }, { 0x0344, 9 },
++    /* GPU footswitch off and clamped */
++    { 0x0188, GFX3D_GFS_CLAMP },
+     /* DSI1 clocks from the DSI1 PLL, as a boot loader showing a logo leaves */
+     { 0x0054, 3 },          /* dsi1_src: DSI1 PLL */
+     { 0x00b0, 1 },          /* dsi1_byte_src: DSI1 PLL byte clock */
+@@ -168,6 +203,12 @@ static const QcomClkReset mmcc_resets[] = {
+     { 0x0138, 3 },          /* dsi1_pixel_src: DSI1 PLL */
+ };
+ 
++/* "power" outputs: 0, the GPU (GFX3D) footswitch */
++static const QcomClkPowerSwitch mmcc_switches[] = {
++    { 0x0188, GFX3D_GFS_ENABLE | GFX3D_GFS_CLAMP, GFX3D_GFS_ENABLE },
++};
++
++
+ static const QcomClkReset lcc_resets[] = {
+     /* 393.216 MHz */
+     { 0x0000, PLL_RUNNING }, { 0x0004, 14 }, { 0x0008, 0x7d0 },
+@@ -344,7 +385,7 @@ static const QcomClkLock lcc_locks[] = {
+     { 0x0018, 16 }, /* pll4 */
+ };
+ 
+-#define QCOM_CLKCTL_CLASS(name, sz)                                     \
++#define QCOM_CLKCTL_CLASS(name, sz, sw, nsw)                            \
+ static void name##_class_init(ObjectClass *klass, const void *data)     \
+ {                                                                       \
+     QcomClkCtlClass *c = QCOM_CLKCTL_CLASS(klass);                      \
+@@ -356,11 +397,13 @@ static void name##_class_init(ObjectClass *klass, const void *data)     \
+     c->num_locks = ARRAY_SIZE(name##_locks);                            \
+     c->resets = name##_resets;                                          \
+     c->num_resets = ARRAY_SIZE(name##_resets);                          \
++    c->switches = sw;                                                   \
++    c->num_switches = nsw;                                              \
+ }
+ 
+-QCOM_CLKCTL_CLASS(gcc, 0x4000)
+-QCOM_CLKCTL_CLASS(mmcc, 0x1000)
+-QCOM_CLKCTL_CLASS(lcc, 0x1000)
++QCOM_CLKCTL_CLASS(gcc, 0x4000, NULL, 0)
++QCOM_CLKCTL_CLASS(mmcc, 0x1000, mmcc_switches, ARRAY_SIZE(mmcc_switches))
++QCOM_CLKCTL_CLASS(lcc, 0x1000, NULL, 0)
+ 
+ static const TypeInfo qcom_clkctl_types[] = {
+     {
+diff --git a/include/hw/misc/qcom_apq8064_clk.h b/include/hw/misc/qcom_apq8064_clk.h
+index 53e88b2..6645fbc 100644
+--- a/include/hw/misc/qcom_apq8064_clk.h
++++ b/include/hw/misc/qcom_apq8064_clk.h
+@@ -19,10 +19,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomClkCtlState, QCOM_CLKCTL)
+ #define TYPE_QCOM_APQ8064_MMCC  "qcom-apq8064-mmcc"
+ #define TYPE_QCOM_APQ8064_LCC   "qcom-apq8064-lcc"
+ 
++#define QCOM_CLKCTL_MAX_SWITCHES 1
++
++/* MMCC GPIO output "power" 0: the GPU footswitch is on */
++#define QCOM_APQ8064_MMCC_POWER_GFX3D 0
++
+ struct QcomClkCtlState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion iomem;
++    qemu_irq power[QCOM_CLKCTL_MAX_SWITCHES];
+     uint32_t num_regs;
+     uint32_t *regs;
+ };

@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:54:46 +0100
+Subject: [PATCH] hw/misc/exynos4412_pmu: Report power domain state on GPIO
+ outputs
+
+Add a "power-domain" GPIO output per power domain (CAM, TV, MFC, G3D,
+LCD0, ISP, MAUDIO, GPS, GPS alive), high while the domain is on, so that
+models of the blocks inside can tell when they lose power.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos4412_pmu.c         | 20 +++++++++++++++++++-
+ include/hw/misc/exynos4412_pmu.h | 18 ++++++++++++++++++
+ 2 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/exynos4412_pmu.c b/hw/misc/exynos4412_pmu.c
+index 769de78..cd54961 100644
+--- a/hw/misc/exynos4412_pmu.c
++++ b/hw/misc/exynos4412_pmu.c
+@@ -5,7 +5,9 @@
+  *  - ARM_CORE<n>_CONFIGURATION powers a core up; the matching STATUS
+  *    register follows, and a core that was off starts from its reset
+  *    vector (the boot ROM), as on hardware;
+- *  - power domain STATUS registers follow their CONFIGURATION;
++ *  - power domain STATUS registers follow their CONFIGURATION, and the
++ *    "power-domain" GPIO outputs tell the blocks inside whether they
++ *    are powered;
+  *  - SWRESET resets the system, clearing PS_HOLD powers it off.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+@@ -17,6 +19,7 @@
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+ #include "qapi/error.h"
++#include "hw/core/irq.h"
+ #include "hw/core/sysbus.h"
+ #include "hw/core/qdev-properties.h"
+ #include "migration/vmstate.h"
+@@ -120,6 +123,8 @@ static void exynos4412_pmu_write(void *opaque, hwaddr offset,
+             }
+             /* Power domains switch at once */
+             s->reg[(offset + 4) >> 2] = val & PMU_PD_LOCAL_PWR_EN;
++            qemu_set_irq(s->pd_out[(offset - PMU_PD_FIRST) / PMU_PD_STRIDE],
++                         (val & PMU_PD_LOCAL_PWR_EN) == PMU_PD_LOCAL_PWR_EN);
+         }
+         break;
+     }
+@@ -156,6 +161,16 @@ static void exynos4412_pmu_reset_hold(Object *obj, ResetType type)
+     s->reg[PMU_PS_HOLD_CONTROL >> 2] = 0x5300;
+ }
+ 
++static void exynos4412_pmu_reset_exit(Object *obj, ResetType type)
++{
++    Exynos4412PmuState *s = EXYNOS4412_PMU(obj);
++    int i;
++
++    for (i = 0; i < EXYNOS4412_NUM_PD; i++) {
++        qemu_set_irq(s->pd_out[i], 1);
++    }
++}
++
+ static void exynos4412_pmu_init(Object *obj)
+ {
+     Exynos4412PmuState *s = EXYNOS4412_PMU(obj);
+@@ -163,6 +178,8 @@ static void exynos4412_pmu_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &exynos4412_pmu_ops, s,
+                           TYPE_EXYNOS4412_PMU, EXYNOS4412_PMU_SIZE);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    qdev_init_gpio_out_named(DEVICE(obj), s->pd_out, "power-domain",
++                             EXYNOS4412_NUM_PD);
+ }
+ 
+ static void exynos4412_pmu_realize(DeviceState *dev, Error **errp)
+@@ -199,6 +216,7 @@ static void exynos4412_pmu_class_init(ObjectClass *klass, const void *data)
+     dc->realize = exynos4412_pmu_realize;
+     dc->vmsd = &exynos4412_pmu_vmstate;
+     rc->phases.hold = exynos4412_pmu_reset_hold;
++    rc->phases.exit = exynos4412_pmu_reset_exit;
+     device_class_set_props(dc, exynos4412_pmu_properties);
+ }
+ 
+diff --git a/include/hw/misc/exynos4412_pmu.h b/include/hw/misc/exynos4412_pmu.h
+index c1ae311..414f38e 100644
+--- a/include/hw/misc/exynos4412_pmu.h
++++ b/include/hw/misc/exynos4412_pmu.h
+@@ -18,11 +18,29 @@ OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412PmuState, EXYNOS4412_PMU)
+ /* 0x10020000 - 0x1002ffff; Linux pokes as far as 0xf008 */
+ #define EXYNOS4412_PMU_SIZE 0x10000
+ 
++/*
++ * Power domains, in register order from 0x3c00; the PMU's "power-domain"
++ * GPIO output n is high while domain n is on.
++ */
++enum {
++    EXYNOS4412_PD_CAM,
++    EXYNOS4412_PD_TV,
++    EXYNOS4412_PD_MFC,
++    EXYNOS4412_PD_G3D,
++    EXYNOS4412_PD_LCD0,
++    EXYNOS4412_PD_ISP,
++    EXYNOS4412_PD_MAUDIO,
++    EXYNOS4412_PD_GPS,
++    EXYNOS4412_PD_GPS_ALIVE,
++    EXYNOS4412_NUM_PD
++};
++
+ struct Exynos4412PmuState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion iomem;
+     uint32_t reg[EXYNOS4412_PMU_SIZE / 4];
++    qemu_irq pd_out[EXYNOS4412_NUM_PD];
+     uint32_t num_cpu;
+     uint64_t mp_affinity_base;
+ };

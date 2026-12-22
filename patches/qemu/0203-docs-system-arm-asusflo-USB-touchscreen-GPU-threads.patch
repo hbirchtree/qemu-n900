@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:55:45 +0100
+Subject: [PATCH] docs/system/arm/asusflo: USB touchscreen, GPU threads
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 0e5aca4..6621365 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -130,6 +130,12 @@ The power and volume keys take QEMU's keyboard input: ``sendkey power
+ the screen after Android's screen timeout (Android ignores the default
+ 100 ms press).  While Linux has the panel off, the display is black.
+ 
+-QEMU's USB keyboard and mouse work next to other devices on the OTG
+-host (``-device usb-kbd -device usb-mouse``; QEMU adds a hub), for
+-example to use Android without the touchscreen, which is not modelled.
++QEMU's USB keyboard, mouse and touchscreen work next to other devices
++on the OTG host (``-device usb-kbd -device usb-touchscreen``; QEMU adds a
++hub), for example to use Android without the tablet's own touchscreen,
++which is not modelled.  ``usb-touchscreen`` takes absolute pointer events
++(like ``usb-tablet``) and Android sees a touchscreen.
++
++The GPU renders on host threads, four by default;
++``-global adreno320.threads=8`` gives it more where the host has the
++cores.

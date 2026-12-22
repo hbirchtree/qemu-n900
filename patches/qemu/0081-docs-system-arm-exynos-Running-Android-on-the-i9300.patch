@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:47 +0100
+Subject: [PATCH] docs/system/arm/exynos: Running Android on the i9300
+
+List the new devices (TMU, ADC, DRAM controller registers) and Mali's
+own driver, and describe booting an Android image: kernel and ramdisk
+from boot.img, eMMC with the partitions fstab expects, the display state
+the board starts with.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 26 ++++++++++++++++++++++++--
+ 1 file changed, 24 insertions(+), 2 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index 32643ee..96d8118 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -35,11 +35,12 @@ Supported devices
+ * SD host controllers (microSD slot) and DesignWare MMC host (eMMC)
+ * Display controller (FIMD) behind its System MMU, MIPI DSI master and the
+   command interface of the S6E8AA0 720x1280 AMOLED panel
+-* ARM Mali-400 MP4 GPU (drm/lima, Mesa lima)
++* ARM Mali-400 MP4 GPU (drm/lima with Mesa, or Mali's own r3p2 driver)
+ * MAX77686 PMIC with its RTC, MAX77693 charger and micro-USB interface
+   controller, MAX17047 fuel gauge (on GPIO bit-banged I2C), MELFAS MMS114
+   touchscreen (driven by the host pointer)
+ * EHCI USB host controller
++* Thermal management unit, general purpose ADC, DRAM controller registers
+ 
+ Missing devices
+ """""""""""""""
+@@ -47,7 +48,7 @@ Missing devices
+ * USB OTG (DesignWare HS OTG), OHCI, audio (I2S, WM1811 codec)
+ * Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator, G2D
+ * HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors, keys
+-* Thermal management unit, watchdog, ADC
++* Watchdog
+ 
+ The rest of the peripheral space reads as zero and ignores writes.
+ 
+@@ -79,3 +80,24 @@ console, or disconnect, when driving it from a script.  Programs that
+ watch their standard input, such as ``kmscube``, quit when commands are
+ typed on the console they run from; give them other input, for example
+ ``sleep 1000 | kmscube``.
++
++Running Android
++"""""""""""""""
++
++Android images built for the phone boot with their own kernel and
++ramdisk, unpacked from ``boot.img`` (kernel at offset 0x8000 of RAM,
++ATAGs; the machine passes the SMDK4412 machine number that Samsung's boot
++loader passes) and an eMMC image on ``-drive if=sd,index=1`` with the
++partition table the image's ``fstab`` expects:
++
++.. code-block:: bash
++
++  $ qemu-system-arm -M i9300 -kernel boot/kernel -initrd boot/ramdisk \
++      -append "console=ttySAC2,115200" \
++      -drive if=sd,index=1,format=raw,file=emmc.img,snapshot=on
++
++The machine starts the display as Samsung's boot loader leaves it, with
++red and blue swapped in every window; Samsung's kernels keep that state,
++mainline Linux programs the windows itself.  SurfaceFlinger runs on the
++emulated Mali-400 with the image's own Mali driver.  The modem, Wi-Fi and
++sensors are absent; Android boots without them.

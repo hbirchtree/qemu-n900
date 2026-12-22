@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:44:25 +0100
+Subject: [PATCH] docs/system/arm/asusflo: Turning the screen
+
+Android's motion sensors sit behind the DSPS, which is not modelled:
+say how to turn the screen with adb, and that the panel stays portrait.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 6621365..842eb5a 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -136,6 +136,17 @@ hub), for example to use Android without the tablet's own touchscreen,
+ which is not modelled.  ``usb-touchscreen`` takes absolute pointer events
+ (like ``usb-tablet``) and Android sees a touchscreen.
+ 
++Android's accelerometer, gyroscope and compass sit behind the DSPS sensor
++processor, which is not modelled, so Android cannot turn the screen by
++itself.  It turns it when told to, for instance with adb::
++
++    adb shell settings put system accelerometer_rotation 0
++    adb shell settings put system user_rotation 1     # 0 to 3 quarter turns
++
++The panel stays portrait, as on the tablet: QEMU's display shows the
++1200x1920 picture the way the panel does, with Android's own picture
++turned on it.
++
+ The GPU renders on host threads, four by default;
+ ``-global adreno320.threads=8`` gives it more where the host has the
+ cores.

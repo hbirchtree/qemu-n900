@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:02:22 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Address mip levels by the base level's
+ size
+
+An Adreno 320 scales texture coordinates for level l by the base level's
+width and height divided by 2^l, not by the level's own size rounded
+down: level 3 of a 300 row texture has 37 rows but is addressed as if it
+had 37.5.  Repeat wrapping still uses the level's size.  Fitted to all
+2560 samples of the probe's large textures; the comparison now matches
+for 16 more of them, and mip_npot halves its differences.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_tex.c | 11 ++++++++---
+ 1 file changed, 8 insertions(+), 3 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 6d721ab..95e10d4 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1525,13 +1525,18 @@ static void sample_level(Ir3Env *env, const TexView *v, const SampState *ss,
+                          uint32_t cfunc, int gather, float out[4],
+                          uint32_t iout[4])
+ {
+-    int w = minify(v->width, l), h = minify(v->height, l);
+     bool unnorm = ss->s0 & (1u << 31);
+-    float u = unnorm ? s : s * w, vv = unnorm ? t : t * h;
++    /*
++     * Coordinates scale by the base level's size divided by 2^level, not
++     * by the level's own (rounded down) size: level 3 of 300 rows is 37
++     * rows that are addressed as if there were 37.5.  Wrapping uses the
++     * level's size.
++     */
++    float u = unnorm ? s : s * ldexpf(v->width, -l);
++    float vv = unnorm ? t : t * ldexpf(v->height, -l);
+ 
+     if (v->type == 0) {
+         vv = 0.5f;
+-        h = 1;
+     }
+     if (gather) {
+         linear = true;

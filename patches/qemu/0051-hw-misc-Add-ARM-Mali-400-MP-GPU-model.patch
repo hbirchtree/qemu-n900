@@ -1,0 +1,5625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:27:53 +0100
+Subject: [PATCH] hw/misc: Add ARM Mali-400 MP GPU model
+
+Add a hardware-level model of the ARM Mali-400 MP (Utgard) GPU, laid out
+like the Mali-400 MP4 of the Exynos 4412: GP at 0x0000, L2 cache at
+0x1000, PMU at 0x2000, GP MMU at 0x3000, PP MMUs at 0x4000-0x7000 and
+four PPs at 0x8000-0xe000 of a 64 KiB window.  The registers follow what
+the mainline drm/lima driver and ARM's Utgard driver program; version
+registers report a Mali-400 r1p1 by default.
+
+- MMUs: two level page tables walked per job, page faults reported with
+  address, direction and interrupt, stall/paging/zap/hard reset commands.
+- GP: vertex shader command lists and a VLIW interpreter for the 128 bit
+  vertex shader instructions (multipliers, adders, complex unit, pass
+  unit, bypass network of the last two instructions, register, attribute,
+  uniform and temporary access, branches) in single precision; the
+  polygon list builder: viewport, scissor, culling, points, lines,
+  triangle lists/strips/fans, the rectangles drivers use for blits,
+  indexed draws, binning into per-block polygon lists with the tile heap
+  and PLBU_OUT_OF_MEM handling so the driver can grow the heap.
+- PP: the PP command stream (tile position, polygon list call, end),
+  rasterisation with a top-left fill rule, the fragment shader ISA
+  (varying, sampler, uniform, vec4/scalar mul and add, combiner, temporary
+  write and framebuffer read, branch and discard, constants) executed on
+  2x2 quads with derivatives, registers rounded to binary16 as the
+  hardware's mediump-only fragment pipeline does, while texture
+  coordinates taken straight from varyings keep full precision.
+  Texturing (tiled and linear layouts, the common texel formats and ETC1,
+  wrap modes, nearest/bilinear/trilinear filtering with level of detail
+  from the quad), depth/stencil/alpha tests, polygon offset, blending and
+  logic ops in the tile buffer, and writeback in linear or 16x16 tiled
+  layouts.
+- L2 cache and PMU registers, with the PMU power-up/down interrupts.
+
+The polygon lists the PLBU writes use a private encoding: only this
+model's PPs read them.  Each core runs jobs in its own thread and reports
+completion through a bottom half.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig            |    3 +
+ hw/misc/mali400.c          | 1083 ++++++++++++++
+ hw/misc/mali400_gp.c       | 1199 ++++++++++++++++
+ hw/misc/mali400_internal.h |  313 ++++
+ hw/misc/mali400_plb.h      |   35 +
+ hw/misc/mali400_pp.c       | 2778 ++++++++++++++++++++++++++++++++++++
+ hw/misc/meson.build        |    3 +
+ hw/misc/trace-events       |   11 +
+ include/hw/misc/mali400.h  |   77 +
+ 9 files changed, 5502 insertions(+)
+ create mode 100644 hw/misc/mali400.c
+ create mode 100644 hw/misc/mali400_gp.c
+ create mode 100644 hw/misc/mali400_internal.h
+ create mode 100644 hw/misc/mali400_plb.h
+ create mode 100644 hw/misc/mali400_pp.c
+ create mode 100644 include/hw/misc/mali400.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index f005bd1..4398cbc 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -274,3 +274,6 @@ config MAX77693
+ config MAX17047
+     bool
+     depends on I2C
++
++config MALI400
++    bool
+diff --git a/hw/misc/mali400.c b/hw/misc/mali400.c
+new file mode 100644
+index 0000000..9b61225
+--- /dev/null
++++ b/hw/misc/mali400.c
+@@ -0,0 +1,1083 @@
++/*
++ * ARM Mali-400 MP GPU: registers, MMUs, PMU, L2 cache and job dispatch
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The register interface follows what the mainline drm/lima driver and
++ * ARM's Utgard kernel driver program: one GP and up to four PPs, each
++ * behind its own MMU with a two level page table, an L2 cache controller
++ * and a power management unit.  Jobs run in one thread per core; their
++ * completion is reported from a bottom half so the guest sees interrupts
++ * in the order the work finished.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/rcu.h"
++#include "qemu/main-loop.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/blocker.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++#include "mali400_internal.h"
++
++const char *const mali400_irq_names[MALI400_NUM_IRQS] = {
++    "gp", "gpmmu", "pp0", "ppmmu0", "pp1", "ppmmu1",
++    "pp2", "ppmmu2", "pp3", "ppmmu3", "pmu",
++};
++
++/* ------------------------------------------------------------------ */
++/* Half precision                                                      */
++
++uint16_t mali_f32_to_f16(float f)
++{
++    uint32_t x;
++    uint32_t sign, mant;
++    int exp;
++
++    memcpy(&x, &f, 4);
++    sign = (x >> 16) & 0x8000;
++    exp = (int)((x >> 23) & 0xff) - 127 + 15;
++    mant = x & 0x7fffff;
++
++    if (((x >> 23) & 0xff) == 0xff) {
++        /* inf / nan */
++        return sign | 0x7c00 | (mant ? 0x200 : 0);
++    }
++    if (exp >= 31) {
++        return sign | 0x7c00;
++    }
++    if (exp <= 0) {
++        /* subnormal or zero */
++        uint32_t m, rem, half, r;
++        int shift;
++
++        if (exp < -10) {
++            return sign;
++        }
++        m = mant | 0x800000;
++        shift = 14 - exp;
++        r = m >> shift;
++        rem = m & ((1u << shift) - 1);
++        half = 1u << (shift - 1);
++        if (rem > half || (rem == half && (r & 1))) {
++            r++;
++        }
++        return sign | r;
++    } else {
++        uint32_t r = (exp << 10) | (mant >> 13);
++        uint32_t rem = mant & 0x1fff;
++
++        if (rem > 0x1000 || (rem == 0x1000 && (r & 1))) {
++            r++;            /* may carry into the exponent, which is right */
++        }
++        return sign | r;
++    }
++}
++
++float mali_f16_to_f32(uint16_t h)
++{
++    uint32_t sign = (uint32_t)(h & 0x8000) << 16;
++    uint32_t exp = (h >> 10) & 0x1f;
++    uint32_t mant = h & 0x3ff;
++    uint32_t x;
++    float f;
++
++    if (exp == 0) {
++        if (mant == 0) {
++            x = sign;
++        } else {
++            /* subnormal */
++            int e = -1;
++            do {
++                e++;
++                mant <<= 1;
++            } while (!(mant & 0x400));
++            x = sign | ((uint32_t)(127 - 15 - e) << 23) |
++                ((mant & 0x3ff) << 13);
++        }
++    } else if (exp == 31) {
++        x = sign | 0x7f800000 | (mant << 13);
++    } else {
++        x = sign | ((exp + 127 - 15) << 23) | (mant << 13);
++    }
++    memcpy(&f, &x, 4);
++    return f;
++}
++
++/* ------------------------------------------------------------------ */
++/* GPU memory access through the MMUs                                  */
++
++void mali_mem_begin(MaliMem *m, AddressSpace *as, bool paging, uint32_t dte)
++{
++    memset(m->tlb, 0, sizeof(m->tlb));
++    m->as = as;
++    m->paging = paging;
++    m->dte = dte;
++    m->fault = false;
++    m->fault_write = false;
++    m->fault_addr = 0;
++}
++
++static void mali_tlb_flush_entry(MaliTlbEntry *e)
++{
++    if (e->vpn && e->dirty && e->mr) {
++        memory_region_set_dirty(e->mr, e->xlat, 4096);
++    }
++    e->vpn = 0;
++    e->dirty = false;
++}
++
++void mali_mem_end(MaliMem *m)
++{
++    for (int i = 0; i < MALI_TLB_SIZE; i++) {
++        mali_tlb_flush_entry(&m->tlb[i]);
++    }
++}
++
++/* Walk the page table.  Returns the PTE (with flags) or 0 on fault. */
++static uint32_t mali_walk(MaliMem *m, uint32_t va)
++{
++    MemTxResult res;
++    uint32_t pde, pte;
++
++    if (!m->paging) {
++        return (va & ~0xfffu) | 0x7;
++    }
++    pde = address_space_ldl_le(m->as, m->dte + (va >> 22) * 4,
++                               MEMTXATTRS_UNSPECIFIED, &res);
++    if (res != MEMTX_OK || !(pde & 1)) {
++        return 0;
++    }
++    pte = address_space_ldl_le(m->as, (pde & ~0xfffu) +
++                               ((va >> 12) & 0x3ff) * 4,
++                               MEMTXATTRS_UNSPECIFIED, &res);
++    if (res != MEMTX_OK || !(pte & 1)) {
++        return 0;
++    }
++    return pte;
++}
++
++static void mali_fault(MaliMem *m, uint32_t va, bool write)
++{
++    if (!m->fault) {
++        m->fault = true;
++        m->fault_addr = va;
++        m->fault_write = write;
++    }
++}
++
++static MaliTlbEntry *mali_tlb_lookup(MaliMem *m, uint32_t va, bool write)
++{
++    uint32_t vpn = (va >> 12) + 1;
++    MaliTlbEntry *e = &m->tlb[(va >> 12) % MALI_TLB_SIZE];
++    uint32_t pte;
++
++    if (m->fault) {
++        return NULL;
++    }
++    if (e->vpn == vpn) {
++        if (write) {
++            e->dirty = true;
++        }
++        return e;
++    }
++    pte = mali_walk(m, va);
++    /* bit 1: read permission, bit 2: write permission */
++    if (!pte || !(pte & (write ? 4 : 2))) {
++        mali_fault(m, va, write);
++        return NULL;
++    }
++    mali_tlb_flush_entry(e);
++    e->vpn = vpn;
++    e->pa = pte & ~0xfffu;
++    e->host = NULL;
++    e->mr = NULL;
++    WITH_RCU_READ_LOCK_GUARD() {
++        hwaddr xlat, len = 4096;
++        MemoryRegion *mr = address_space_translate(m->as, e->pa, &xlat, &len,
++                                                   true,
++                                                   MEMTXATTRS_UNSPECIFIED);
++        if (memory_region_is_ram(mr) && !memory_region_is_rom(mr) &&
++            len >= 4096) {
++            e->host = (uint8_t *)memory_region_get_ram_ptr(mr) + xlat;
++            e->mr = mr;
++            e->xlat = xlat;
++        }
++    }
++    e->dirty = write;
++    return e;
++}
++
++void *mali_ptr(MaliMem *m, uint32_t va, uint32_t len, bool write)
++{
++    MaliTlbEntry *e;
++
++    if ((va & 0xfff) + len > 4096) {
++        return NULL;
++    }
++    e = mali_tlb_lookup(m, va, write);
++    if (!e || !e->host) {
++        return NULL;
++    }
++    return e->host + (va & 0xfff);
++}
++
++static bool mali_access(MaliMem *m, uint32_t va, void *buf, uint32_t len,
++                        bool write)
++{
++    uint8_t *b = buf;
++
++    while (len) {
++        uint32_t chunk = MIN(len, 4096 - (va & 0xfff));
++        MaliTlbEntry *e = mali_tlb_lookup(m, va, write);
++
++        if (!e) {
++            if (!write) {
++                memset(b, 0, len);
++            }
++            return false;
++        }
++        if (e->host) {
++            if (write) {
++                memcpy(e->host + (va & 0xfff), b, chunk);
++            } else {
++                memcpy(b, e->host + (va & 0xfff), chunk);
++            }
++        } else {
++            address_space_rw(m->as, e->pa + (va & 0xfff),
++                             MEMTXATTRS_UNSPECIFIED, b, chunk, write);
++        }
++        va += chunk;
++        b += chunk;
++        len -= chunk;
++    }
++    return true;
++}
++
++bool mali_read(MaliMem *m, uint32_t va, void *buf, uint32_t len)
++{
++    return mali_access(m, va, buf, len, false);
++}
++
++bool mali_write(MaliMem *m, uint32_t va, const void *buf, uint32_t len)
++{
++    return mali_access(m, va, (void *)buf, len, true);
++}
++
++/* ------------------------------------------------------------------ */
++/* Interrupts                                                          */
++
++static void mali_update_irqs(Mali400Priv *p)
++{
++    Mali400State *s = p->s;
++
++    qemu_set_irq(s->irq[MALI400_IRQ_GP], !!(p->gp_rawstat & p->gp_mask));
++    qemu_set_irq(s->irq[MALI400_IRQ_GPMMU],
++                 !!(p->mmu[0].rawstat & p->mmu[0].mask));
++    for (int i = 0; i < s->num_pp; i++) {
++        qemu_set_irq(s->irq[MALI400_IRQ_PP0 + 2 * i],
++                     !!(p->pp_rawstat[i] & p->pp_mask[i]));
++        qemu_set_irq(s->irq[MALI400_IRQ_PPMMU0 + 2 * i],
++                     !!(p->mmu[1 + i].rawstat & p->mmu[1 + i].mask));
++    }
++    qemu_set_irq(s->irq[MALI400_IRQ_PMU], !!(p->pmu_rawstat & p->pmu_mask));
++}
++
++/* ------------------------------------------------------------------ */
++/* Core threads                                                        */
++
++static void *mali_core_thread(void *opaque)
++{
++    MaliCore *c = opaque;
++    Mali400State *s = c->p->s;
++
++    rcu_register_thread();
++    qemu_mutex_lock(&c->lock);
++    while (!c->quit) {
++        if (!c->job_pending || !qatomic_read(&s->powered)) {
++            qemu_cond_wait(&c->cond, &c->lock);
++            continue;
++        }
++        c->job_pending = false;
++        c->busy = true;
++        c->running_gen = c->job_generation;
++        qemu_mutex_unlock(&c->lock);
++
++        mali_mem_begin(&c->mem, &s->dram_as, c->mmu_paging, c->mmu_dte);
++        c->result = MALI_JOB_DONE;
++        c->result_irq = 0;
++        if (c->index == 0) {
++            mali_gp_run(c);
++        } else {
++            mali_pp_run(c);
++        }
++        if (c->mem.fault) {
++            c->result = MALI_JOB_MMU_FAULT;
++            c->fault_addr = c->mem.fault_addr;
++            c->fault_write = c->mem.fault_write;
++        }
++        mali_mem_end(&c->mem);
++
++        qemu_mutex_lock(&c->lock);
++        c->busy = false;
++        c->result_gen = c->running_gen;
++        qemu_bh_schedule(c->done_bh);
++    }
++    qemu_mutex_unlock(&c->lock);
++    rcu_unregister_thread();
++    return NULL;
++}
++
++/* Called with BQL held: post the job already stored in the core */
++static void mali_core_post(Mali400Priv *p, MaliCore *c, MaliMMU *mmu)
++{
++    qemu_mutex_lock(&c->lock);
++    c->mmu_paging = mmu->status & MMU_STATUS_PAGING;
++    c->mmu_dte = mmu->dte;
++    c->job_generation = c->generation;
++    c->job_pending = true;
++    qemu_cond_broadcast(&c->cond);
++    qemu_mutex_unlock(&c->lock);
++}
++
++/* Called with BQL held: stop whatever the core is doing */
++static void mali_core_abort(MaliCore *c)
++{
++    qemu_mutex_lock(&c->lock);
++    c->generation++;
++    c->job_pending = false;
++    c->waiting_heap = false;
++    qemu_cond_broadcast(&c->cond);
++    qemu_mutex_unlock(&c->lock);
++}
++
++bool mali_gp_wait_heap(MaliCore *c, uint32_t *start, uint32_t *end)
++{
++    bool ok;
++
++    qemu_mutex_lock(&c->lock);
++    c->heap_updated = false;
++    c->waiting_heap = true;
++    qemu_bh_schedule(c->oom_bh);
++    while (!c->heap_updated && c->generation == c->running_gen && !c->quit) {
++        qemu_cond_wait(&c->cond, &c->lock);
++    }
++    ok = c->heap_updated && c->generation == c->running_gen;
++    c->waiting_heap = false;
++    *start = c->heap_start;
++    *end = c->heap_end;
++    qemu_mutex_unlock(&c->lock);
++    return ok;
++}
++
++static void mali_oom_bh(void *opaque)
++{
++    MaliCore *c = opaque;
++    Mali400Priv *p = c->p;
++    bool waiting;
++
++    qemu_mutex_lock(&c->lock);
++    waiting = c->waiting_heap && c->generation == c->running_gen;
++    qemu_mutex_unlock(&c->lock);
++    if (waiting) {
++        p->gp_rawstat |= GP_IRQ_PLBU_OOM;
++        mali_update_irqs(p);
++    }
++}
++
++static void mali_done_bh(void *opaque)
++{
++    MaliCore *c = opaque;
++    Mali400Priv *p = c->p;
++    MaliJobResult result;
++    uint32_t irq, fault_addr;
++    bool fault_write, stale;
++
++    qemu_mutex_lock(&c->lock);
++    stale = c->result_gen != c->generation || c->busy || c->job_pending;
++    result = c->result;
++    irq = c->result_irq;
++    fault_addr = c->fault_addr;
++    fault_write = c->fault_write;
++    qemu_mutex_unlock(&c->lock);
++    trace_mali400_job_done(c->name, stale ? -1 : result, irq);
++    if (stale) {
++        return;
++    }
++
++    if (result == MALI_JOB_MMU_FAULT) {
++        MaliMMU *mmu = &p->mmu[c->index];
++
++        /* The core stays stalled on the fault until it gets reset */
++        mmu->status |= MMU_STATUS_PF_ACTIVE;
++        mmu->status &= ~(MMU_STATUS_PF_WRITE | (0x1f << 6));
++        if (fault_write) {
++            mmu->status |= MMU_STATUS_PF_WRITE;
++        }
++        mmu->pf_addr = fault_addr;
++        mmu->rawstat |= MMU_IRQ_PAGE_FAULT;
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "mali400: %s page fault at 0x%08x (%s)\n",
++                      c->name, fault_addr, fault_write ? "write" : "read");
++    } else if (c->index == 0) {
++        p->gp_status &= ~(GP_STATUS_VS_ACTIVE | GP_STATUS_PLBU_ACTIVE);
++        p->gp_rawstat |= irq;
++    } else {
++        int i = c->index - 1;
++
++        p->pp_status[i] &= ~PP_STATUS_ACTIVE;
++        p->pp_rawstat[i] |= irq;
++    }
++    mali_update_irqs(p);
++}
++
++/* ------------------------------------------------------------------ */
++/* MMU                                                                 */
++
++static uint64_t mali_mmu_read(Mali400Priv *p, int n, hwaddr off)
++{
++    MaliMMU *mmu = &p->mmu[n];
++    MaliCore *c = &p->core[n];
++
++    switch (off) {
++    case MMU_DTE_ADDR:
++        return mmu->dte;
++    case MMU_STATUS: {
++        uint32_t v = mmu->status | MMU_STATUS_REPLAY_EMPTY;
++        bool busy;
++
++        qemu_mutex_lock(&c->lock);
++        busy = c->busy || c->job_pending;
++        qemu_mutex_unlock(&c->lock);
++        if (!busy) {
++            v |= MMU_STATUS_IDLE;
++        }
++        return v;
++    }
++    case MMU_PF_ADDR:
++        return mmu->pf_addr;
++    case MMU_INT_RAWSTAT:
++        return mmu->rawstat;
++    case MMU_INT_MASK:
++        return mmu->mask;
++    case MMU_INT_STATUS:
++        return mmu->rawstat & mmu->mask;
++    default:
++        return 0;
++    }
++}
++
++static void mali_mmu_write(Mali400Priv *p, int n, hwaddr off, uint32_t v)
++{
++    MaliMMU *mmu = &p->mmu[n];
++
++    switch (off) {
++    case MMU_DTE_ADDR:
++        mmu->dte = v & ~0xfffu;
++        break;
++    case MMU_COMMAND:
++        switch (v) {
++        case 0: /* enable paging */
++            mmu->status |= MMU_STATUS_PAGING;
++            break;
++        case 1: /* disable paging */
++            mmu->status &= ~MMU_STATUS_PAGING;
++            break;
++        case 2: /* enable stall */
++            mmu->status |= MMU_STATUS_STALL;
++            break;
++        case 3: /* disable stall */
++            mmu->status &= ~MMU_STATUS_STALL;
++            break;
++        case 4: /* zap cache: page tables are walked per job */
++            break;
++        case 5: /* page fault done */
++            mmu->status &= ~(MMU_STATUS_PF_ACTIVE | MMU_STATUS_PF_WRITE);
++            break;
++        case 6: /* hard reset */
++            mmu->dte = 0;
++            mmu->status = 0;
++            mmu->pf_addr = 0;
++            mmu->rawstat = 0;
++            mmu->mask = 0;
++            break;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR, "mali400: bad MMU command %u\n", v);
++        }
++        break;
++    case MMU_ZAP_ONE_LINE:
++        break;
++    case MMU_INT_CLEAR:
++        mmu->rawstat &= ~v;
++        break;
++    case MMU_INT_MASK:
++        mmu->mask = v & 3;
++        break;
++    case MMU_INT_RAWSTAT:
++        /* writing the raw status raises interrupts, as on hardware */
++        mmu->rawstat |= v & 3;
++        break;
++    default:
++        break;
++    }
++    mali_update_irqs(p);
++}
++
++/* ------------------------------------------------------------------ */
++/* GP                                                                  */
++
++static uint64_t mali_gp_read(Mali400Priv *p, hwaddr off)
++{
++    Mali400State *s = p->s;
++
++    switch (off) {
++    case GP_INT_RAWSTAT:
++        return p->gp_rawstat;
++    case GP_INT_MASK:
++        return p->gp_mask;
++    case GP_INT_STAT:
++        return p->gp_rawstat & p->gp_mask;
++    case GP_STATUS:
++        return p->gp_status;
++    case GP_VERSION:
++        return s->gp_version;
++    case GP_VSCL_START_READ:
++        return p->gp_regs[GP_VSCL_START / 4];
++    case GP_PLBCL_START_READ:
++        return p->gp_regs[GP_PLBUCL_START / 4];
++    case GP_CMD:
++        return 0;
++    default:
++        if (off < GP_NUM_REGS * 4) {
++            return p->gp_regs[off / 4];
++        }
++        return 0;
++    }
++}
++
++static void mali_gp_cmd(Mali400Priv *p, uint32_t v)
++{
++    MaliCore *c = &p->core[0];
++
++    if (v & (GP_CMD_RESET | GP_CMD_SOFT_RESET)) {
++        mali_core_abort(c);
++        p->gp_status &= ~(GP_STATUS_VS_ACTIVE | GP_STATUS_PLBU_ACTIVE |
++                          GP_STATUS_BUS_STOPPED);
++        if (v & GP_CMD_RESET) {
++            p->gp_rawstat = 0;
++        }
++        p->gp_rawstat |= GP_IRQ_RESET_DONE;
++    }
++    if (v & GP_CMD_STOP_BUS) {
++        p->gp_status |= GP_STATUS_BUS_STOPPED;
++    }
++    if (v & GP_CMD_FORCE_HANG) {
++        p->gp_rawstat |= GP_IRQ_FORCE_HANG;
++    }
++    if (v & GP_CMD_UPDATE_ALLOC) {
++        qemu_mutex_lock(&c->lock);
++        c->heap_start = p->gp_regs[GP_ALLOC_START / 4];
++        c->heap_end = p->gp_regs[GP_ALLOC_END / 4];
++        c->heap_updated = true;
++        qemu_cond_broadcast(&c->cond);
++        qemu_mutex_unlock(&c->lock);
++    }
++    if (v & (GP_CMD_START_VS | GP_CMD_START_PLBU)) {
++        MaliGPJob *j = &c->gp_job;
++        bool busy;
++
++        qemu_mutex_lock(&c->lock);
++        busy = c->job_pending || (c->busy && c->running_gen == c->generation);
++        qemu_mutex_unlock(&c->lock);
++        if (busy) {
++            qemu_log_mask(LOG_GUEST_ERROR, "mali400: GP started while busy\n");
++            return;
++        }
++        j->vscl_start = p->gp_regs[GP_VSCL_START / 4];
++        j->vscl_end = p->gp_regs[GP_VSCL_END / 4];
++        j->plbucl_start = p->gp_regs[GP_PLBUCL_START / 4];
++        j->plbucl_end = p->gp_regs[GP_PLBUCL_END / 4];
++        j->run_vs = v & GP_CMD_START_VS;
++        j->run_plbu = v & GP_CMD_START_PLBU;
++        p->gp_status &= ~GP_STATUS_BUS_STOPPED;
++        if (j->run_vs) {
++            p->gp_status |= GP_STATUS_VS_ACTIVE;
++        }
++        if (j->run_plbu) {
++            p->gp_status |= GP_STATUS_PLBU_ACTIVE;
++        }
++        mali_core_post(p, c, &p->mmu[0]);
++    }
++}
++
++static void mali_gp_write(Mali400Priv *p, hwaddr off, uint32_t v)
++{
++    switch (off) {
++    case GP_CMD:
++        mali_gp_cmd(p, v);
++        break;
++    case GP_INT_CLEAR:
++        p->gp_rawstat &= ~v;
++        break;
++    case GP_INT_MASK:
++        p->gp_mask = v;
++        break;
++    case GP_INT_RAWSTAT:
++    case GP_INT_STAT:
++    case GP_STATUS:
++    case GP_VERSION:
++        break;
++    default:
++        if (off < GP_NUM_REGS * 4) {
++            p->gp_regs[off / 4] = v;
++        }
++        break;
++    }
++    mali_update_irqs(p);
++}
++
++/* ------------------------------------------------------------------ */
++/* PP                                                                  */
++
++static uint64_t mali_pp_read(Mali400Priv *p, int i, hwaddr off)
++{
++    Mali400State *s = p->s;
++
++    if (off < 0x1000) {
++        if (off < PP_FRAME_REGS * 4) {
++            return p->pp_frame[i][off / 4];
++        }
++        if (off >= 0x100 && off < 0x400 && (off & 0xff) < PP_WB_REGS * 4) {
++            return p->pp_wb[i][(off >> 8) - 1][(off & 0xff) / 4];
++        }
++        return 0;
++    }
++    switch (off) {
++    case PP_VERSION:
++        return s->pp_version;
++    case PP_CUR_REND_LIST:
++        return p->core[1 + i].cur_list_addr;
++    case PP_STATUS:
++        return p->pp_status[i];
++    case PP_CTRL:
++        return 0;
++    case PP_INT_RAWSTAT:
++        return p->pp_rawstat[i];
++    case PP_INT_MASK:
++        return p->pp_mask[i];
++    case PP_INT_STATUS:
++        return p->pp_rawstat[i] & p->pp_mask[i];
++    default:
++        if (off - 0x1000 < PP_MGMT_REGS * 4) {
++            return p->pp_mgmt[i][(off - 0x1000) / 4];
++        }
++        return 0;
++    }
++}
++
++static void mali_pp_ctrl(Mali400Priv *p, int i, uint32_t v)
++{
++    MaliCore *c = &p->core[1 + i];
++
++    if (v & (PP_CTRL_FORCE_RESET | PP_CTRL_SOFT_RESET)) {
++        mali_core_abort(c);
++        p->pp_status[i] = 0;
++        if (v & PP_CTRL_SOFT_RESET) {
++            p->pp_rawstat[i] = PP_IRQ_RESET_DONE;
++        } else {
++            p->pp_rawstat[i] = 0;
++        }
++    }
++    if (v & PP_CTRL_STOP_BUS) {
++        p->pp_status[i] |= PP_STATUS_BUS_STOPPED;
++    }
++    if (v & PP_CTRL_START) {
++        bool busy;
++
++        qemu_mutex_lock(&c->lock);
++        busy = c->job_pending || (c->busy && c->running_gen == c->generation);
++        qemu_mutex_unlock(&c->lock);
++        if (busy) {
++            qemu_log_mask(LOG_GUEST_ERROR, "mali400: PP%d started while busy\n",
++                          i);
++            return;
++        }
++        memcpy(c->pp_job.frame, p->pp_frame[i], sizeof(c->pp_job.frame));
++        memcpy(c->pp_job.wb, p->pp_wb[i], sizeof(c->pp_job.wb));
++        c->cur_list_addr = p->pp_frame[i][0];
++        p->pp_status[i] = PP_STATUS_ACTIVE;
++        mali_core_post(p, c, &p->mmu[1 + i]);
++    }
++}
++
++static void mali_pp_write(Mali400Priv *p, int i, hwaddr off, uint32_t v)
++{
++    if (off < 0x1000) {
++        if (off < PP_FRAME_REGS * 4) {
++            p->pp_frame[i][off / 4] = v;
++        } else if (off >= 0x100 && off < 0x400 &&
++                   (off & 0xff) < PP_WB_REGS * 4) {
++            p->pp_wb[i][(off >> 8) - 1][(off & 0xff) / 4] = v;
++        }
++        return;
++    }
++    switch (off) {
++    case PP_CTRL:
++        mali_pp_ctrl(p, i, v);
++        break;
++    case PP_INT_CLEAR:
++        p->pp_rawstat[i] &= ~v;
++        break;
++    case PP_INT_MASK:
++        p->pp_mask[i] = v;
++        break;
++    case PP_INT_RAWSTAT:
++    case PP_INT_STATUS:
++    case PP_STATUS:
++    case PP_VERSION:
++    case PP_CUR_REND_LIST:
++        break;
++    default:
++        if (off - 0x1000 < PP_MGMT_REGS * 4) {
++            p->pp_mgmt[i][(off - 0x1000) / 4] = v;
++        }
++        break;
++    }
++    mali_update_irqs(p);
++}
++
++/* ------------------------------------------------------------------ */
++/* PMU and L2                                                          */
++
++static uint32_t mali_pmu_domains(Mali400State *s)
++{
++    /* GP, L2 and one domain per PP */
++    return 0x3 | (((1u << s->num_pp) - 1) << 2);
++}
++
++static uint64_t mali_pmu_read(Mali400Priv *p, hwaddr off)
++{
++    switch (off) {
++    case PMU_STATUS:
++        return p->pmu_status;
++    case PMU_INT_MASK:
++        return p->pmu_mask;
++    case PMU_INT_RAWSTAT:
++        return p->pmu_rawstat;
++    case PMU_SW_DELAY:
++        return p->pmu_sw_delay;
++    default:
++        return 0;
++    }
++}
++
++static void mali_pmu_write(Mali400Priv *p, hwaddr off, uint32_t v)
++{
++    uint32_t all = mali_pmu_domains(p->s);
++
++    switch (off) {
++    case PMU_POWER_UP:
++        p->pmu_status &= ~v;
++        p->pmu_rawstat |= 1;
++        break;
++    case PMU_POWER_DOWN:
++        p->pmu_status |= v & all;
++        /* no completion interrupt once everything is off */
++        if ((p->pmu_status & all) != all) {
++            p->pmu_rawstat |= 1;
++        }
++        break;
++    case PMU_INT_MASK:
++        p->pmu_mask = v & 1;
++        break;
++    case PMU_INT_CLEAR:
++        p->pmu_rawstat &= ~v;
++        break;
++    case PMU_SW_DELAY:
++        p->pmu_sw_delay = v;
++        break;
++    default:
++        break;
++    }
++    mali_update_irqs(p);
++}
++
++static uint64_t mali_l2_read(Mali400Priv *p, hwaddr off)
++{
++    switch (off) {
++    case L2_SIZE:
++        return p->s->l2_size_reg;
++    case L2_STATUS:
++        return 0;       /* never busy */
++    default:
++        return off < sizeof(p->l2_regs) ? p->l2_regs[off / 4] : 0;
++    }
++}
++
++static void mali_l2_write(Mali400Priv *p, hwaddr off, uint32_t v)
++{
++    switch (off) {
++    case L2_SIZE:
++    case L2_STATUS:
++    case L2_COMMAND:
++    case L2_CLEAR_PAGE:
++        break;
++    default:
++        if (off < sizeof(p->l2_regs)) {
++            p->l2_regs[off / 4] = v;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Register window                                                     */
++
++static uint64_t mali400_read(void *opaque, hwaddr addr, unsigned size)
++{
++    Mali400State *s = opaque;
++    Mali400Priv *p = s->priv;
++    uint64_t v = 0;
++
++    if (addr < MALI_L2_BASE) {
++        v = mali_gp_read(p, addr);
++    } else if (addr < MALI_PMU_BASE) {
++        v = mali_l2_read(p, addr - MALI_L2_BASE);
++    } else if (addr < MALI_GPMMU_BASE) {
++        v = mali_pmu_read(p, addr - MALI_PMU_BASE);
++    } else if (addr < MALI_PPMMU_BASE(0)) {
++        v = mali_mmu_read(p, 0, addr - MALI_GPMMU_BASE);
++    } else if (addr < MALI_PP_BASE(0)) {
++        int i = (addr - MALI_PPMMU_BASE(0)) >> 12;
++
++        if (i < s->num_pp) {
++            v = mali_mmu_read(p, 1 + i, addr & 0xfff);
++        }
++    } else {
++        int i = (addr - MALI_PP_BASE(0)) >> 13;
++
++        if (i < s->num_pp) {
++            v = mali_pp_read(p, i, addr & 0x1fff);
++        }
++    }
++    trace_mali400_read(addr, v);
++    return v;
++}
++
++static void mali400_write(void *opaque, hwaddr addr, uint64_t v,
++                          unsigned size)
++{
++    Mali400State *s = opaque;
++    Mali400Priv *p = s->priv;
++
++    trace_mali400_write(addr, v);
++    if (addr < MALI_L2_BASE) {
++        mali_gp_write(p, addr, v);
++    } else if (addr < MALI_PMU_BASE) {
++        mali_l2_write(p, addr - MALI_L2_BASE, v);
++    } else if (addr < MALI_GPMMU_BASE) {
++        mali_pmu_write(p, addr - MALI_PMU_BASE, v);
++    } else if (addr < MALI_PPMMU_BASE(0)) {
++        mali_mmu_write(p, 0, addr - MALI_GPMMU_BASE, v);
++    } else if (addr < MALI_PP_BASE(0)) {
++        int i = (addr - MALI_PPMMU_BASE(0)) >> 12;
++
++        if (i < s->num_pp) {
++            mali_mmu_write(p, 1 + i, addr & 0xfff, v);
++        }
++    } else {
++        int i = (addr - MALI_PP_BASE(0)) >> 13;
++
++        if (i < s->num_pp) {
++            mali_pp_write(p, i, addr & 0x1fff, v);
++        }
++    }
++}
++
++static const MemoryRegionOps mali400_ops = {
++    .read = mali400_read,
++    .write = mali400_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++/* ------------------------------------------------------------------ */
++/* Device                                                              */
++
++static void mali400_power(void *opaque, int n, int level)
++{
++    Mali400State *s = opaque;
++    Mali400Priv *p = s->priv;
++
++    qatomic_set(&s->powered, !!level);
++    if (level) {
++        for (int i = 0; i <= s->num_pp; i++) {
++            MaliCore *c = &p->core[i];
++
++            qemu_mutex_lock(&c->lock);
++            qemu_cond_broadcast(&c->cond);
++            qemu_mutex_unlock(&c->lock);
++        }
++    }
++}
++
++static void mali400_reset_hold(Object *obj, ResetType type)
++{
++    Mali400State *s = MALI400(obj);
++    Mali400Priv *p = s->priv;
++
++    for (int i = 0; i <= s->num_pp; i++) {
++        mali_core_abort(&p->core[i]);
++        p->core[i].cur_list_addr = 0;
++    }
++    memset(p->gp_regs, 0, sizeof(p->gp_regs));
++    p->gp_rawstat = p->gp_mask = p->gp_status = 0;
++    memset(p->pp_frame, 0, sizeof(p->pp_frame));
++    memset(p->pp_wb, 0, sizeof(p->pp_wb));
++    memset(p->pp_mgmt, 0, sizeof(p->pp_mgmt));
++    memset(p->pp_rawstat, 0, sizeof(p->pp_rawstat));
++    memset(p->pp_mask, 0, sizeof(p->pp_mask));
++    memset(p->pp_status, 0, sizeof(p->pp_status));
++    memset(p->mmu, 0, sizeof(p->mmu));
++    p->pmu_status = 0;
++    p->pmu_mask = p->pmu_rawstat = 0;
++    p->pmu_sw_delay = 0;
++    memset(p->l2_regs, 0, sizeof(p->l2_regs));
++    mali_update_irqs(p);
++}
++
++static Error *mali400_migration_blocker;
++
++static void mali400_realize(DeviceState *dev, Error **errp)
++{
++    Mali400State *s = MALI400(dev);
++    Mali400Priv *p;
++
++    if (s->num_pp < 1 || s->num_pp > MALI400_MAX_PP) {
++        error_setg(errp, "mali400: num-pp must be between 1 and %d",
++                   MALI400_MAX_PP);
++        return;
++    }
++    if (!mali400_migration_blocker) {
++        error_setg(&mali400_migration_blocker,
++                   "mali400: GPU jobs run in host threads; migration is not "
++                   "supported");
++        if (migrate_add_blocker(&mali400_migration_blocker, errp) < 0) {
++            return;
++        }
++    }
++
++    address_space_init(&s->dram_as,
++                       s->dram_mr ? s->dram_mr : get_system_memory(),
++                       "mali400-dram");
++
++    p = g_new0(Mali400Priv, 1);
++    p->s = s;
++    s->priv = p;
++
++    for (int i = 0; i <= s->num_pp; i++) {
++        MaliCore *c = &p->core[i];
++        g_autofree char *tname = NULL;
++
++        c->p = p;
++        c->index = i;
++        if (i == 0) {
++            snprintf(c->name, sizeof(c->name), "gp");
++        } else {
++            snprintf(c->name, sizeof(c->name), "pp%d", i - 1);
++        }
++        qemu_mutex_init(&c->lock);
++        qemu_cond_init(&c->cond);
++        c->done_bh = qemu_bh_new(mali_done_bh, c);
++        c->oom_bh = qemu_bh_new(mali_oom_bh, c);
++        tname = g_strdup_printf("mali-%s", c->name);
++        qemu_thread_create(&c->thread, tname, mali_core_thread, c,
++                           QEMU_THREAD_JOINABLE);
++    }
++}
++
++static void mali400_unrealize(DeviceState *dev)
++{
++    Mali400State *s = MALI400(dev);
++    Mali400Priv *p = s->priv;
++
++    for (int i = 0; i <= s->num_pp; i++) {
++        MaliCore *c = &p->core[i];
++
++        qemu_mutex_lock(&c->lock);
++        c->quit = true;
++        c->generation++;
++        qemu_cond_broadcast(&c->cond);
++        qemu_mutex_unlock(&c->lock);
++        qemu_thread_join(&c->thread);
++        qemu_bh_delete(c->done_bh);
++        qemu_bh_delete(c->oom_bh);
++        qemu_cond_destroy(&c->cond);
++        qemu_mutex_destroy(&c->lock);
++    }
++    address_space_destroy(&s->dram_as);
++    g_free(p);
++    s->priv = NULL;
++}
++
++static void mali400_init(Object *obj)
++{
++    Mali400State *s = MALI400(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &mali400_ops, s, "mali400",
++                          MALI400_MMIO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    for (int i = 0; i < MALI400_NUM_IRQS; i++) {
++        sysbus_init_irq(sbd, &s->irq[i]);
++    }
++    qdev_init_gpio_in_named(DEVICE(obj), mali400_power, "power", 1);
++    s->powered = true;
++}
++
++static const Property mali400_properties[] = {
++    DEFINE_PROP_UINT32("num-pp", Mali400State, num_pp, 4),
++    /* Mali-400 MP r1p1, as found in the Exynos 4412 */
++    DEFINE_PROP_UINT32("gp-version", Mali400State, gp_version, 0x0b070101),
++    DEFINE_PROP_UINT32("pp-version", Mali400State, pp_version, 0xcd070101),
++    /* 128 KiB, 8 ways, 64 byte lines, 128 bit bus */
++    DEFINE_PROP_UINT32("l2-size", Mali400State, l2_size_reg, 0x07110306),
++    DEFINE_PROP_LINK("dram", Mali400State, dram_mr, TYPE_MEMORY_REGION,
++                     MemoryRegion *),
++};
++
++static void mali400_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->realize = mali400_realize;
++    dc->unrealize = mali400_unrealize;
++    rc->phases.hold = mali400_reset_hold;
++    device_class_set_props(dc, mali400_properties);
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    dc->desc = "ARM Mali-400 MP GPU";
++}
++
++static const TypeInfo mali400_info = {
++    .name = TYPE_MALI400,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Mali400State),
++    .instance_init = mali400_init,
++    .class_init = mali400_class_init,
++};
++
++static void mali400_register_types(void)
++{
++    type_register_static(&mali400_info);
++}
++
++type_init(mali400_register_types)
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+new file mode 100644
+index 0000000..6530492
+--- /dev/null
++++ b/hw/misc/mali400_gp.c
+@@ -0,0 +1,1199 @@
++/*
++ * ARM Mali-400 MP GPU: GP (geometry processor)
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The GP has two command processors.  The vertex shader (VS) command list
++ * sets up attribute, varying and uniform buffers and runs the vertex
++ * shader over a range of vertices.  The polygon list builder unit (PLBU)
++ * command list assembles primitives from the shaded positions, culls them
++ * and bins them into per-block polygon lists that the PPs walk later.
++ *
++ * The vertex shader is a 128 bit VLIW: two multipliers, two adders, a
++ * complex unit, a pass unit, register/attribute/uniform fetch and a store
++ * unit, with results of the previous two instructions reachable through a
++ * bypass network.  It computes in single precision.
++ *
++ * The polygon lists use this model's own command encoding (only the GP and
++ * PP of this model read them); their memory comes from the block array and
++ * the tile heap the driver provides, with out-of-memory handled through the
++ * PLBU_OUT_OF_MEM interrupt as on hardware.
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/log.h"
++#include "mali400_internal.h"
++#include "mali400_plb.h"
++#include "trace.h"
++
++/* ------------------------------------------------------------------ */
++/* Vertex shader                                                       */
++
++enum {
++    GP_SRC_UNUSED = 21,
++    GP_SRC_IDENT = 22,      /* also p1 complex */
++};
++
++enum {
++    U_ACC0, U_ACC1, U_MUL0, U_MUL1, U_PASS, U_UNKNOWN, U_COMPLEX, U_NUM
++};
++
++typedef struct GPInstr {
++    uint8_t mul_src[2][2];
++    bool mul_neg[2];
++    uint8_t acc_src[2][2];
++    bool acc_neg[2][2];
++    uint16_t load_addr;
++    uint8_t load_offset;
++    uint8_t reg0_addr;
++    bool reg0_attr;
++    uint8_t reg1_addr;
++    bool store_temp[2];
++    bool branch;
++    uint16_t branch_target;
++    uint8_t store_src[4];   /* x, y (store0), z, w (store1) */
++    uint8_t acc_op;
++    uint8_t complex_op;
++    uint8_t store_addr[2];
++    bool store_varying[2];
++    uint8_t mul_op;
++    uint8_t pass_op;
++    uint8_t complex_src;
++    uint8_t pass_src;
++} GPInstr;
++
++#define GP_MAX_INSTR 512
++
++static uint32_t bits128(const uint32_t *w, int start, int len)
++{
++    uint64_t v = 0;
++    int word = start / 32, off = start % 32;
++
++    v = w[word];
++    if (word < 3) {
++        v |= (uint64_t)w[word + 1] << 32;
++    }
++    return (v >> off) & ((1ull << len) - 1);
++}
++
++static void gp_decode(const uint32_t *w, GPInstr *in)
++{
++    in->mul_src[0][0] = bits128(w, 0, 5);
++    in->mul_src[0][1] = bits128(w, 5, 5);
++    in->mul_src[1][0] = bits128(w, 10, 5);
++    in->mul_src[1][1] = bits128(w, 15, 5);
++    in->mul_neg[0] = bits128(w, 20, 1);
++    in->mul_neg[1] = bits128(w, 21, 1);
++    in->acc_src[0][0] = bits128(w, 22, 5);
++    in->acc_src[0][1] = bits128(w, 27, 5);
++    in->acc_src[1][0] = bits128(w, 32, 5);
++    in->acc_src[1][1] = bits128(w, 37, 5);
++    in->acc_neg[0][0] = bits128(w, 42, 1);
++    in->acc_neg[0][1] = bits128(w, 43, 1);
++    in->acc_neg[1][0] = bits128(w, 44, 1);
++    in->acc_neg[1][1] = bits128(w, 45, 1);
++    in->load_addr = bits128(w, 46, 9);
++    in->load_offset = bits128(w, 55, 3);
++    in->reg0_addr = bits128(w, 58, 4);
++    in->reg0_attr = bits128(w, 62, 1);
++    in->reg1_addr = bits128(w, 63, 4);
++    in->store_temp[0] = bits128(w, 67, 1);
++    in->store_temp[1] = bits128(w, 68, 1);
++    in->branch = bits128(w, 69, 1);
++    in->branch_target = bits128(w, 120, 8) |
++                        (bits128(w, 70, 1) ? 0 : 0x100);
++    in->store_src[0] = bits128(w, 71, 3);
++    in->store_src[1] = bits128(w, 74, 3);
++    in->store_src[2] = bits128(w, 77, 3);
++    in->store_src[3] = bits128(w, 80, 3);
++    in->acc_op = bits128(w, 83, 3);
++    in->complex_op = bits128(w, 86, 4);
++    in->store_addr[0] = bits128(w, 90, 4);
++    in->store_varying[0] = bits128(w, 94, 1);
++    in->store_addr[1] = bits128(w, 95, 4);
++    in->store_varying[1] = bits128(w, 99, 1);
++    in->mul_op = bits128(w, 100, 3);
++    in->pass_op = bits128(w, 103, 3);
++    in->complex_src = bits128(w, 106, 5);
++    in->pass_src = bits128(w, 111, 5);
++}
++
++typedef struct GPVertexState {
++    float regs[16][4];
++    float attr[16][4];
++    float out[16][4];
++    float *temp;            /* uniforms/temporaries, vec4 units */
++    uint32_t temp_vec4s;
++    int addr[4];
++} GPVertexState;
++
++typedef struct GPExec {
++    float cur[U_NUM], p1[U_NUM], p2[U_NUM];
++    float reg0[4], reg1[4], load[4], prev_reg0[4];
++} GPExec;
++
++static float gp_src(GPExec *x, int s, bool second_of_mul, bool second_of_acc)
++{
++    switch (s) {
++    case 0 ... 3:
++        return x->reg0[s];
++    case 4 ... 7:
++        return x->reg1[s - 4];
++    case 8 ... 11:
++        return 0.0f;
++    case 12 ... 15:
++        return x->load[s - 12];
++    case 16:
++        return x->p1[U_ACC0];
++    case 17:
++        return x->p1[U_ACC1];
++    case 18:
++        return x->p1[U_MUL0];
++    case 19:
++        return x->p1[U_MUL1];
++    case 20:
++        return x->p1[U_PASS];
++    case GP_SRC_UNUSED:
++        return 0.0f;
++    case GP_SRC_IDENT:
++        if (second_of_mul) {
++            return 1.0f;
++        }
++        if (second_of_acc) {
++            return 0.0f;
++        }
++        return x->p1[U_COMPLEX];
++    case 23:
++        return x->p2[U_PASS];
++    case 24:
++        return x->p2[U_ACC0];
++    case 25:
++        return x->p2[U_ACC1];
++    case 26:
++        return x->p2[U_MUL0];
++    case 27:
++        return x->p2[U_MUL1];
++    default: /* 28 ... 31 */
++        return x->prev_reg0[s - 28];
++    }
++}
++
++static void gp_load_temp(GPVertexState *vs, int idx, float *dst)
++{
++    if (idx >= 0 && idx < vs->temp_vec4s) {
++        memcpy(dst, &vs->temp[idx * 4], 16);
++    } else {
++        memset(dst, 0, 16);
++    }
++}
++
++static void gp_run_shader(const GPInstr *prog, int n, GPVertexState *vs)
++{
++    GPExec x;
++    int pc = 0, steps = 0;
++
++    memset(&x, 0, sizeof(x));
++    memset(vs->addr, 0, sizeof(vs->addr));
++
++    while (pc < n && steps++ < 65536) {
++        const GPInstr *in = &prog[pc];
++        float *c = x.cur;
++        int next = pc + 1;
++
++        memcpy(x.reg0, in->reg0_attr ? vs->attr[in->reg0_addr] :
++                                       vs->regs[in->reg0_addr], 16);
++        memcpy(x.reg1, vs->regs[in->reg1_addr], 16);
++        {
++            int idx = in->load_addr;
++
++            if (in->load_offset >= 1 && in->load_offset <= 3) {
++                idx += vs->addr[in->load_offset];
++            }
++            gp_load_temp(vs, idx, x.load);
++        }
++
++        memset(c, 0, sizeof(x.cur));
++
++        /* complex unit */
++        if (in->complex_src != GP_SRC_UNUSED && in->complex_op) {
++            float v = gp_src(&x, in->complex_src, false, false);
++
++            switch (in->complex_op) {
++            case 2:
++                c[U_COMPLEX] = exp2f(v);
++                break;
++            case 3:
++                c[U_COMPLEX] = log2f(v);
++                break;
++            case 4:
++                c[U_COMPLEX] = 1.0f / sqrtf(v);
++                break;
++            case 5:
++                c[U_COMPLEX] = 1.0f / v;
++                break;
++            case 12 ... 15:
++                c[U_COMPLEX] = v;
++                vs->addr[in->complex_op - 12] = (int)floorf(v);
++                break;
++            default:
++                c[U_COMPLEX] = v;
++                break;
++            }
++        }
++
++        /* pass unit */
++        if (in->pass_src != GP_SRC_UNUSED) {
++            float v = gp_src(&x, in->pass_src, false, false);
++
++            if (in->pass_op == 6) {
++                v = fminf(fmaxf(v, x.load[0]), x.load[1]);
++            }
++            /* preexp2 and postlog2 pair with the exact complex ops */
++            c[U_PASS] = v;
++        }
++
++        /* multipliers */
++        switch (in->mul_op) {
++        case 1: /* complex1: final step of rcp/rsqrt/exp2/log2 */
++            c[U_MUL0] = gp_src(&x, in->mul_src[0][0], false, false);
++            c[U_MUL1] = c[U_MUL0];
++            break;
++        case 4: { /* select */
++            float cond = gp_src(&x, in->mul_src[0][1], false, false);
++
++            c[U_MUL0] = cond != 0.0f ?
++                        gp_src(&x, in->mul_src[1][0], false, false) :
++                        gp_src(&x, in->mul_src[0][0], false, false);
++            c[U_MUL1] = c[U_MUL0];
++            break;
++        }
++        default:
++            for (int u = 0; u < 2; u++) {
++                float a, b, r;
++
++                if (in->mul_src[u][0] == GP_SRC_UNUSED ||
++                    in->mul_src[u][1] == GP_SRC_UNUSED) {
++                    continue;
++                }
++                a = gp_src(&x, in->mul_src[u][0], false, false);
++                if (u == 0 && in->mul_op == 3) {
++                    /* complex2: intermediate value only used by complex1 */
++                    r = a;
++                } else {
++                    b = gp_src(&x, in->mul_src[u][1], true, false);
++                    r = a * b;
++                }
++                c[U_MUL0 + u] = in->mul_neg[u] ? -r : r;
++            }
++            break;
++        }
++
++        /* adders */
++        for (int u = 0; u < 2; u++) {
++            float a, b, r;
++
++            if (in->acc_src[u][0] == GP_SRC_UNUSED) {
++                continue;
++            }
++            a = gp_src(&x, in->acc_src[u][0], false, false);
++            b = gp_src(&x, in->acc_src[u][1], false, true);
++            if (in->acc_neg[u][0]) {
++                a = -a;
++            }
++            if (in->acc_neg[u][1]) {
++                b = -b;
++            }
++            switch (in->acc_op) {
++            case 0:
++                r = a + b;
++                break;
++            case 1:
++                r = floorf(a);
++                break;
++            case 2:
++                r = a > 0.0f ? 1.0f : (a < 0.0f ? -1.0f : 0.0f);
++                break;
++            case 4:
++                r = a >= b ? 1.0f : 0.0f;
++                break;
++            case 5:
++                r = a < b ? 1.0f : 0.0f;
++                break;
++            case 6:
++                r = fminf(a, b);
++                break;
++            case 7:
++                r = fmaxf(a, b);
++                break;
++            default:
++                r = 0.0f;
++                break;
++            }
++            c[U_ACC0 + u] = r;
++        }
++
++        /* store unit: store0 writes .xy, store1 writes .zw */
++        for (int k = 0; k < 4; k++) {
++            int st = k / 2;
++            int src = in->store_src[k];
++            float v;
++
++            if (src == 7 || src == 5) {
++                continue;
++            }
++            v = c[src];
++            if (in->store_temp[st]) {
++                int idx = vs->addr[0];
++
++                if (idx >= 0 && idx < vs->temp_vec4s) {
++                    vs->temp[idx * 4 + k] = v;
++                }
++            } else if (in->store_varying[st]) {
++                vs->out[in->store_addr[st]][k] = v;
++            } else {
++                vs->regs[in->store_addr[st]][k] = v;
++            }
++        }
++
++        if (in->branch && c[U_PASS] != 0.0f) {
++            next = in->branch_target;
++        }
++
++        memcpy(x.p2, x.p1, sizeof(x.p1));
++        memcpy(x.p1, x.cur, sizeof(x.cur));
++        memcpy(x.prev_reg0, x.reg0, sizeof(x.reg0));
++        pc = next;
++    }
++}
++
++/* Attribute formats (attribute descriptor word 1, bits 2..10) */
++static void gp_fetch_attr(MaliMem *m, uint32_t base, uint32_t desc,
++                          uint32_t vtx, float *out)
++{
++    uint32_t stride = desc >> 11;
++    uint32_t type = (desc >> 2) & 0x1ff;
++    int n = (desc & 3) + 1;
++    uint32_t addr = base + vtx * stride;
++    uint8_t buf[16];
++    int size;
++
++    out[0] = out[1] = out[2] = 0.0f;
++    out[3] = 1.0f;
++
++    switch (type) {
++    case 0x0: case 0x1: case 0x2: case 0xd: case 0xe: case 0x101:
++        size = 4;
++        break;
++    case 0x3: case 0x4: case 0x5: case 0xa: case 0xb:
++        size = 2;
++        break;
++    default:
++        size = 1;
++        break;
++    }
++    mali_read(m, addr, buf, size * n);
++
++    for (int i = 0; i < n; i++) {
++        uint8_t *b = buf + i * size;
++        float f;
++
++        switch (type) {
++        case 0x0:
++            f = *(float *)b;
++            break;
++        case 0x1:
++            f = (float)(int32_t)ldl_le_p(b);
++            break;
++        case 0x2:
++            f = (float)ldl_le_p(b);
++            break;
++        case 0x3:
++            f = mali_f16_to_f32(lduw_le_p(b));
++            break;
++        case 0x4:
++            f = (int16_t)lduw_le_p(b);
++            break;
++        case 0x5:
++            f = lduw_le_p(b);
++            break;
++        case 0x6:
++            f = (int8_t)b[0];
++            break;
++        case 0x7:
++            f = b[0];
++            break;
++        case 0x8:
++            f = MAX((int8_t)b[0] / 127.0f, -1.0f);
++            break;
++        case 0x9:
++            f = b[0] / 255.0f;
++            break;
++        case 0xa:
++            f = MAX((int16_t)lduw_le_p(b) / 32767.0f, -1.0f);
++            break;
++        case 0xb:
++            f = lduw_le_p(b) / 65535.0f;
++            break;
++        case 0xd:
++            f = MAX((int32_t)ldl_le_p(b) / 2147483647.0f, -1.0f);
++            break;
++        case 0xe:
++            f = ldl_le_p(b) / 4294967295.0f;
++            break;
++        case 0x101:
++            f = (int32_t)ldl_le_p(b) / 65536.0f;
++            break;
++        default:
++            f = 0.0f;
++            break;
++        }
++        out[i] = f;
++    }
++}
++
++static void gp_store_output(MaliMem *m, uint32_t base, uint32_t desc,
++                            uint32_t vtx, const float *v)
++{
++    uint32_t stride = desc >> 11;
++    uint32_t addr = base + vtx * stride;
++    int n = (desc & 3) + 1;
++
++    if (desc & 0x20) {
++        /* position / point size: as many floats as the stride holds */
++        n = MIN(stride / 4, 4);
++        if (n == 0) {
++            n = 1;
++        }
++    }
++    if ((desc & 0xc) == 0xc) {
++        uint16_t h[4];
++
++        for (int i = 0; i < n; i++) {
++            h[i] = cpu_to_le16(mali_f32_to_f16(v[i]));
++        }
++        mali_write(m, addr, h, n * 2);
++    } else {
++        uint32_t w[4];
++
++        for (int i = 0; i < n; i++) {
++            memcpy(&w[i], &v[i], 4);
++            w[i] = cpu_to_le32(w[i]);
++        }
++        mali_write(m, addr, w, n * 4);
++    }
++}
++
++#define GP_MAX_DRAWS 4096
++
++typedef struct VSState {
++    /* point size output of each draw, for the PLBU */
++    uint32_t *psize_addr;
++    uint32_t ndraws;
++    uint32_t uniform_addr, uniform_size;
++    uint32_t shader_addr, shader_size;
++    uint32_t attr_addr, vary_addr;
++    int nr_attr, nr_vary;
++} VSState;
++
++static bool gp_vs_draw(MaliCore *c, VSState *st, uint32_t num)
++{
++    MaliMem *m = &c->mem;
++    g_autofree GPInstr *prog = NULL;
++    g_autofree float *temp = NULL;
++    uint32_t attr_desc[16][2], vary_desc[16][2];
++    int ninstr = MIN(st->shader_size / 16, GP_MAX_INSTR);
++    GPVertexState vs;
++
++    if (!ninstr) {
++        return true;
++    }
++    prog = g_new0(GPInstr, ninstr);
++    for (int i = 0; i < ninstr; i++) {
++        uint32_t w[4];
++
++        mali_read(m, st->shader_addr + i * 16, w, 16);
++        for (int k = 0; k < 4; k++) {
++            w[k] = le32_to_cpu(w[k]);
++        }
++        gp_decode(w, &prog[i]);
++    }
++
++    vs.temp_vec4s = MIN(st->uniform_size / 16 + 1, 4096);
++    temp = g_new0(float, vs.temp_vec4s * 4);
++    mali_read(m, st->uniform_addr, temp, MIN(st->uniform_size,
++                                            vs.temp_vec4s * 16));
++    for (int i = 0; i < vs.temp_vec4s * 4; i++) {
++        uint32_t w;
++
++        memcpy(&w, &temp[i], 4);
++        w = le32_to_cpu(w);
++        memcpy(&temp[i], &w, 4);
++    }
++    vs.temp = temp;
++
++    for (int i = 0; i < st->nr_attr && i < 16; i++) {
++        attr_desc[i][0] = mali_ld32(m, st->attr_addr + i * 8);
++        attr_desc[i][1] = mali_ld32(m, st->attr_addr + i * 8 + 4);
++    }
++    for (int i = 0; i < st->nr_vary && i < 16; i++) {
++        vary_desc[i][0] = mali_ld32(m, st->vary_addr + i * 8);
++        vary_desc[i][1] = mali_ld32(m, st->vary_addr + i * 8 + 4);
++    }
++    /* remember where point sizes go: one float per vertex, flagged 0x20 */
++    if (st->ndraws < GP_MAX_DRAWS) {
++        uint32_t ps = 0;
++
++        for (int i = 0; i < st->nr_vary && i < 16; i++) {
++            if ((vary_desc[i][1] & 0x20) && (vary_desc[i][1] >> 11) == 4) {
++                ps = vary_desc[i][0];
++            }
++        }
++        st->psize_addr[st->ndraws++] = ps;
++    }
++
++    for (uint32_t v = 0; v < num; v++) {
++        if ((v & 63) == 0 && mali_core_aborted(c)) {
++            return false;
++        }
++        memset(vs.regs, 0, sizeof(vs.regs));
++        memset(vs.attr, 0, sizeof(vs.attr));
++        memset(vs.out, 0, sizeof(vs.out));
++        for (int i = 0; i < st->nr_attr && i < 16; i++) {
++            gp_fetch_attr(m, attr_desc[i][0], attr_desc[i][1], v, vs.attr[i]);
++        }
++        gp_run_shader(prog, ninstr, &vs);
++        for (int i = 0; i < st->nr_vary && i < 16; i++) {
++            gp_store_output(m, vary_desc[i][0], vary_desc[i][1], v, vs.out[i]);
++        }
++    }
++    return true;
++}
++
++static bool gp_run_vs(MaliCore *c, uint32_t start, uint32_t end,
++                      VSState *vst)
++{
++    MaliMem *m = &c->mem;
++    VSState st = *vst;
++    uint32_t addr = start;
++    int guard = 0;
++
++    while (addr < end && guard++ < 1000000) {
++        uint32_t lo = mali_ld32(m, addr);
++        uint32_t hi = mali_ld32(m, addr + 4);
++
++        if (mali_core_aborted(c)) {
++            return false;
++        }
++        addr += 8;
++        if ((hi & 0xffff0000) == 0) {
++            uint32_t num = (lo >> 24) | ((hi & 0xffff) << 8);
++
++            if (num && !gp_vs_draw(c, &st, num)) {
++                return false;
++            }
++        } else if ((hi & 0xff0000ff) == 0x10000040) {
++            st.shader_size = (((lo & 0xfffff) >> 10) + 1) << 4;
++        } else if ((hi & 0xff0000ff) == 0x10000041) {
++            /* unknown, always 3 */
++        } else if ((hi & 0xff0000ff) == 0x10000042) {
++            st.nr_vary = ((lo & 0xffffff) >> 8) + 1;
++            st.nr_attr = (lo >> 24) + 1;
++        } else if ((hi & 0xff0000ff) == 0x20000000) {
++            st.attr_addr = lo;
++            st.nr_attr = MIN((hi & 0x0fffffff) >> 17, 16);
++        } else if ((hi & 0xff0000ff) == 0x20000008) {
++            st.vary_addr = lo;
++            st.nr_vary = MIN((hi & 0x0fffffff) >> 17, 16);
++        } else if ((hi & 0xff000000) == 0x30000000) {
++            st.uniform_addr = lo;
++            st.uniform_size = (hi & 0x0fffffff) >> 12;
++        } else if ((hi & 0xff000000) == 0x40000000) {
++            st.shader_addr = lo;
++            if (!st.shader_size) {
++                st.shader_size = (hi & 0x0fffffff) >> 12;
++            }
++        } else if ((hi & 0xff000000) == 0x50000000 ||
++                   (hi & 0xff000000) == 0x60000000) {
++            /* semaphores: VS and PLBU run one after the other here */
++        } else if ((hi & 0xff000000) == 0xf0000000) {
++            addr = lo;
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "mali400: unknown VS command %08x %08x\n", lo, hi);
++            c->result_irq |= GP_IRQ_VS_INVALID;
++            return false;
++        }
++    }
++    vst->ndraws = st.ndraws;
++    return true;
++}
++
++/* ------------------------------------------------------------------ */
++/* Polygon list builder                                                */
++
++typedef struct PLBBlock {
++    uint32_t ptr, end;
++    uint32_t rsw, vbase;
++    uint32_t clip_gen;
++    bool started;
++} PLBBlock;
++
++typedef struct PLBU {
++    MaliCore *c;
++    uint32_t shift_min, shift_w, shift_h;
++    uint32_t tiled_w, tiled_h;
++    uint32_t block_w;
++    uint32_t array_addr, block_num;
++    PLBBlock *blocks;
++
++    float vp_left, vp_right, vp_bottom, vp_top;
++    float depth_near, depth_far;
++    float prim_size;
++    uint32_t cull;
++    uint32_t index_size;
++    bool force_point_size;
++
++    uint32_t rsw, vbase;
++    uint32_t indexed_dest, pt_size_addr, indices;
++    int sc_minx, sc_maxx, sc_miny, sc_maxy;
++    uint32_t clip_gen;
++    int clip[4];            /* x0, x1, y0, y1, exclusive max */
++
++    uint32_t heap_ptr, heap_end;
++
++    /* point size outputs of the vertex shader runs, by draw */
++    const uint32_t *psize_addr;
++    uint32_t ndraws, draw;
++} PLBU;
++
++static bool plb_alloc(PLBU *pl, uint32_t *chunk)
++{
++    MaliCore *c = pl->c;
++
++    while (pl->heap_ptr + PLB_HEAP_CHUNK > pl->heap_end) {
++        uint32_t start, end;
++
++        trace_mali400_gp_heap_oom(pl->heap_ptr, pl->heap_end);
++        if (!mali_gp_wait_heap(c, &start, &end)) {
++            return false;
++        }
++        pl->heap_ptr = ROUND_UP(start, 8);
++        pl->heap_end = end;
++    }
++    *chunk = pl->heap_ptr;
++    pl->heap_ptr += PLB_HEAP_CHUNK;
++    return true;
++}
++
++static bool plb_emit(PLBU *pl, PLBBlock *b, uint32_t lo, uint32_t hi)
++{
++    MaliMem *m = &pl->c->mem;
++
++    if (!b->started) {
++        uint32_t idx = b - pl->blocks;
++
++        b->started = true;
++        b->ptr = mali_ld32(m, pl->array_addr + idx * 4);
++        b->end = b->ptr + PLB_BLOCK_INITIAL - 8;
++        b->rsw = b->vbase = 0;
++        b->clip_gen = 0;
++    }
++    if (b->ptr >= b->end) {
++        uint32_t chunk;
++
++        if (!plb_alloc(pl, &chunk)) {
++            return false;
++        }
++        mali_st32(m, b->ptr, chunk);
++        mali_st32(m, b->ptr + 4, PLB_CMD_JUMP);
++        b->ptr = chunk;
++        b->end = chunk + PLB_HEAP_CHUNK - 8;
++    }
++    mali_st32(m, b->ptr, lo);
++    mali_st32(m, b->ptr + 4, hi);
++    b->ptr += 8;
++    return !mali_core_aborted(pl->c);
++}
++
++static void plb_update_clip(PLBU *pl)
++{
++    int fb_w = pl->tiled_w * 16, fb_h = pl->tiled_h * 16;
++    int x0 = MAX(pl->sc_minx, (int)floorf(MAX(pl->vp_left, 0)));
++    int x1 = MIN(pl->sc_maxx, (int)ceilf(MIN(pl->vp_right, 65535.0f)));
++    int y0 = MAX(pl->sc_miny, (int)floorf(MAX(pl->vp_bottom, 0)));
++    int y1 = MIN(pl->sc_maxy, (int)ceilf(MIN(pl->vp_top, 65535.0f)));
++
++    x0 = MAX(x0, 0);
++    y0 = MAX(y0, 0);
++    x1 = MIN(x1, fb_w);
++    y1 = MIN(y1, fb_h);
++    if (x0 != pl->clip[0] || x1 != pl->clip[1] ||
++        y0 != pl->clip[2] || y1 != pl->clip[3]) {
++        pl->clip[0] = x0;
++        pl->clip[1] = x1;
++        pl->clip[2] = y0;
++        pl->clip[3] = y1;
++        pl->clip_gen++;
++    }
++}
++
++/* Append a primitive covering pixels [x0,x1) x [y0,y1) */
++static bool plb_add_prim(PLBU *pl, float fx0, float fx1, float fy0, float fy1,
++                         const uint32_t *cmd, int ncmd)
++{
++    int x0 = MAX((int)floorf(fx0), pl->clip[0]);
++    int x1 = MIN((int)ceilf(fx1) + 1, pl->clip[1]);
++    int y0 = MAX((int)floorf(fy0), pl->clip[2]);
++    int y1 = MIN((int)ceilf(fy1) + 1, pl->clip[3]);
++    int bx0, bx1, by0, by1;
++
++    if (x0 >= x1 || y0 >= y1) {
++        return true;
++    }
++    bx0 = (x0 >> 4) >> pl->shift_w;
++    bx1 = ((x1 - 1) >> 4) >> pl->shift_w;
++    by0 = (y0 >> 4) >> pl->shift_h;
++    by1 = ((y1 - 1) >> 4) >> pl->shift_h;
++
++    for (int by = by0; by <= by1; by++) {
++        for (int bx = bx0; bx <= bx1; bx++) {
++            uint32_t idx = by * pl->block_w + bx;
++            PLBBlock *b;
++
++            if (bx >= pl->block_w || idx >= pl->block_num) {
++                continue;
++            }
++            b = &pl->blocks[idx];
++            if (!b->started || b->rsw != pl->rsw) {
++                if (!plb_emit(pl, b, pl->rsw, PLB_CMD_RSW)) {
++                    return false;
++                }
++                b->rsw = pl->rsw;
++            }
++            if (b->vbase != pl->vbase) {
++                if (!plb_emit(pl, b, pl->vbase, PLB_CMD_VBASE)) {
++                    return false;
++                }
++                b->vbase = pl->vbase;
++            }
++            if (b->clip_gen != pl->clip_gen) {
++                if (!plb_emit(pl, b, pl->clip[0] | (pl->clip[1] << 16),
++                              PLB_CMD_CLIP_X) ||
++                    !plb_emit(pl, b, pl->clip[2] | (pl->clip[3] << 16),
++                              PLB_CMD_CLIP_Y)) {
++                    return false;
++                }
++                b->clip_gen = pl->clip_gen;
++            }
++            for (int i = 0; i < ncmd; i++) {
++                if (!plb_emit(pl, b, cmd[2 * i], cmd[2 * i + 1])) {
++                    return false;
++                }
++            }
++        }
++    }
++    return true;
++}
++
++static void plb_vertex(PLBU *pl, uint32_t idx, float *v)
++{
++    mali_read(&pl->c->mem, pl->vbase + idx * 16, v, 16);
++}
++
++static bool plb_valid(const float *v)
++{
++    return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]) &&
++           isfinite(v[3]) && v[3] > 0.0f;
++}
++
++static bool plb_triangle(PLBU *pl, uint32_t i0, uint32_t i1, uint32_t i2)
++{
++    float a[4], b[4], c[4], area;
++    uint32_t cmd[4];
++
++    plb_vertex(pl, i0, a);
++    plb_vertex(pl, i1, b);
++    plb_vertex(pl, i2, c);
++    if (!plb_valid(a) || !plb_valid(b) || !plb_valid(c)) {
++        return true;
++    }
++    area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
++    if (area == 0.0f) {
++        return true;
++    }
++    /*
++     * 0x20000 culls clockwise, 0x40000 counter-clockwise triangles.  With
++     * y growing downwards a counter-clockwise triangle has negative area.
++     */
++    if ((pl->cull & 0x40000) && area < 0.0f) {
++        return true;
++    }
++    if ((pl->cull & 0x20000) && area > 0.0f) {
++        return true;
++    }
++    cmd[0] = i1;
++    cmd[1] = PLB_CMD_TRI0 | (i0 & 0xffffff);
++    cmd[2] = 0;
++    cmd[3] = PLB_CMD_TRI1 | (i2 & 0xffffff);
++    return plb_add_prim(pl, MIN(MIN(a[0], b[0]), c[0]),
++                        MAX(MAX(a[0], b[0]), c[0]),
++                        MIN(MIN(a[1], b[1]), c[1]),
++                        MAX(MAX(a[1], b[1]), c[1]), cmd, 2);
++}
++
++/* Axis aligned rectangle (used for blits): v0, v1, v2 and v0 + v2 - v1 */
++static bool plb_rect(PLBU *pl, uint32_t i0, uint32_t i1, uint32_t i2)
++{
++    float a[4], b[4], c[4], d[2];
++    uint32_t cmd[4];
++
++    plb_vertex(pl, i0, a);
++    plb_vertex(pl, i1, b);
++    plb_vertex(pl, i2, c);
++    if (!plb_valid(a) || !plb_valid(b) || !plb_valid(c)) {
++        return true;
++    }
++    d[0] = a[0] + c[0] - b[0];
++    d[1] = a[1] + c[1] - b[1];
++    cmd[0] = i1;
++    cmd[1] = PLB_CMD_TRI0 | (i0 & 0xffffff);
++    cmd[2] = 1;         /* rectangle */
++    cmd[3] = PLB_CMD_TRI1 | (i2 & 0xffffff);
++    return plb_add_prim(pl, MIN(MIN(a[0], b[0]), MIN(c[0], d[0])),
++                        MAX(MAX(a[0], b[0]), MAX(c[0], d[0])),
++                        MIN(MIN(a[1], b[1]), MIN(c[1], d[1])),
++                        MAX(MAX(a[1], b[1]), MAX(c[1], d[1])), cmd, 2);
++}
++
++static bool plb_line(PLBU *pl, uint32_t i0, uint32_t i1)
++{
++    float a[4], b[4], w = pl->prim_size > 0 ? pl->prim_size : 1.0f;
++    uint32_t cmd[4], wb;
++
++    plb_vertex(pl, i0, a);
++    plb_vertex(pl, i1, b);
++    if (!plb_valid(a) || !plb_valid(b)) {
++        return true;
++    }
++    memcpy(&wb, &w, 4);
++    cmd[0] = i1;
++    cmd[1] = PLB_CMD_LINE0 | (i0 & 0xffffff);
++    cmd[2] = wb;
++    cmd[3] = PLB_CMD_LINE1;
++    return plb_add_prim(pl, MIN(a[0], b[0]) - w, MAX(a[0], b[0]) + w,
++                        MIN(a[1], b[1]) - w, MAX(a[1], b[1]) + w, cmd, 2);
++}
++
++static bool plb_point(PLBU *pl, uint32_t idx, uint32_t elem)
++{
++    float a[4], size = pl->prim_size;
++    uint32_t cmd[2], sb;
++
++    plb_vertex(pl, idx, a);
++    if (!plb_valid(a)) {
++        return true;
++    }
++    if (!pl->force_point_size && pl->pt_size_addr) {
++        uint32_t w = mali_ld32(&pl->c->mem, pl->pt_size_addr + idx * 4);
++
++        memcpy(&size, &w, 4);
++    }
++    if (!(size > 0.0f)) {
++        size = 1.0f;
++    }
++    size = MIN(size, 256.0f);
++    memcpy(&sb, &size, 4);
++    cmd[0] = sb;
++    cmd[1] = PLB_CMD_POINT | (idx & 0xffffff);
++    return plb_add_prim(pl, a[0] - size / 2, a[0] + size / 2,
++                        a[1] - size / 2, a[1] + size / 2, cmd, 1);
++}
++
++static uint32_t plb_index(PLBU *pl, bool indexed, uint32_t start, uint32_t i)
++{
++    MaliMem *m = &pl->c->mem;
++    uint32_t v;
++
++    if (!indexed) {
++        return i;
++    }
++    switch ((pl->index_size >> 1) & 3) {
++    case 0: {
++        uint8_t b;
++
++        mali_read(m, pl->indices + i, &b, 1);
++        v = b;
++        break;
++    }
++    case 1: {
++        uint16_t h;
++
++        mali_read(m, pl->indices + i * 2, &h, 2);
++        v = le16_to_cpu(h);
++        break;
++    }
++    default:
++        v = mali_ld32(m, pl->indices + i * 4);
++        break;
++    }
++    return v - start;
++}
++
++static bool plb_draw(PLBU *pl, uint32_t mode, uint32_t start, uint32_t count,
++                     bool indexed)
++{
++    /* rectangles are blits set up by the driver without a vertex shader */
++    uint32_t draw = mode == 0xf ? UINT32_MAX : pl->draw++;
++
++    if (indexed) {
++        pl->vbase = pl->indexed_dest;
++    } else if (!pl->force_point_size && draw < pl->ndraws) {
++        /* arrays: the sizes are where the vertex shader wrote them */
++        pl->pt_size_addr = pl->psize_addr[draw];
++    }
++    plb_update_clip(pl);
++
++#define IDX(i) plb_index(pl, indexed, start, (i))
++    switch (mode) {
++    case 0: /* points */
++        for (uint32_t i = 0; i < count; i++) {
++            if (!plb_point(pl, IDX(i), i)) {
++                return false;
++            }
++        }
++        break;
++    case 1: /* lines */
++        for (uint32_t i = 0; i + 1 < count; i += 2) {
++            if (!plb_line(pl, IDX(i), IDX(i + 1))) {
++                return false;
++            }
++        }
++        break;
++    case 2: /* line loop */
++    case 3: /* line strip */
++        for (uint32_t i = 0; i + 1 < count; i++) {
++            if (!plb_line(pl, IDX(i), IDX(i + 1))) {
++                return false;
++            }
++        }
++        if (mode == 2 && count > 2 && !plb_line(pl, IDX(count - 1), IDX(0))) {
++            return false;
++        }
++        break;
++    case 4: /* triangles */
++        for (uint32_t i = 0; i + 2 < count; i += 3) {
++            if (!plb_triangle(pl, IDX(i), IDX(i + 1), IDX(i + 2))) {
++                return false;
++            }
++        }
++        break;
++    case 5: /* triangle strip */
++        for (uint32_t i = 0; i + 2 < count; i++) {
++            bool ok = (i & 1) ?
++                plb_triangle(pl, IDX(i + 1), IDX(i), IDX(i + 2)) :
++                plb_triangle(pl, IDX(i), IDX(i + 1), IDX(i + 2));
++            if (!ok) {
++                return false;
++            }
++        }
++        break;
++    case 6: /* triangle fan */
++        for (uint32_t i = 1; i + 1 < count; i++) {
++            if (!plb_triangle(pl, IDX(0), IDX(i), IDX(i + 1))) {
++                return false;
++            }
++        }
++        break;
++    case 0xf: /* rectangles */
++        for (uint32_t i = 0; i + 2 < count; i += 3) {
++            if (!plb_rect(pl, IDX(i), IDX(i + 1), IDX(i + 2))) {
++                return false;
++            }
++        }
++        break;
++    default:
++        qemu_log_mask(LOG_GUEST_ERROR, "mali400: PLBU draw mode %u\n", mode);
++        break;
++    }
++#undef IDX
++    return true;
++}
++
++static void plb_finish(PLBU *pl)
++{
++    MaliMem *m = &pl->c->mem;
++
++    if (!pl->blocks) {
++        return;
++    }
++    for (uint32_t i = 0; i < pl->block_num; i++) {
++        PLBBlock *b = &pl->blocks[i];
++        uint32_t at = b->started ? b->ptr :
++                      mali_ld32(m, pl->array_addr + i * 4);
++
++        mali_st32(m, at, 0);
++        mali_st32(m, at + 4, PLB_CMD_END);
++    }
++    g_free(pl->blocks);
++    pl->blocks = NULL;
++}
++
++static float f32(uint32_t v)
++{
++    float f;
++
++    memcpy(&f, &v, 4);
++    return f;
++}
++
++static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
++                        const VSState *vst)
++{
++    MaliMem *m = &c->mem;
++    PLBU pl = { .c = c, .psize_addr = vst->psize_addr, .ndraws = vst->ndraws };
++    uint32_t addr = start;
++    int guard = 0;
++    bool ok = true;
++
++    qemu_mutex_lock(&c->lock);
++    pl.heap_ptr = c->heap_start;
++    pl.heap_end = c->heap_end;
++    qemu_mutex_unlock(&c->lock);
++    pl.sc_maxx = pl.sc_maxy = 0x10000;
++    pl.vp_right = pl.vp_top = 65535.0f;
++    pl.clip_gen = 1;
++
++    while (ok && addr < end && guard++ < 4000000) {
++        uint32_t lo = mali_ld32(m, addr);
++        uint32_t hi = mali_ld32(m, addr + 4);
++
++        if (mali_core_aborted(c)) {
++            ok = false;
++            break;
++        }
++        addr += 8;
++        if ((hi & 0xffe00000) == 0) {
++            if (lo || hi) {
++                uint32_t count = (lo >> 24) | ((hi & 0xff) << 8);
++
++                ok = plb_draw(&pl, (hi >> 16) & 0x1f, lo & 0xffffff, count,
++                              false);
++            }
++        } else if ((hi & 0xffe00000) == 0x00200000) {
++            uint32_t count = (lo >> 24) | ((hi & 0xff) << 8);
++
++            ok = plb_draw(&pl, (hi >> 16) & 0x1f, lo & 0xffffff, count, true);
++        } else if ((hi & 0xff000000) == 0x10000000) {
++            switch (hi & 0xfff) {
++            case 0x100:
++                pl.indexed_dest = lo;
++                break;
++            case 0x101:
++                pl.indices = lo;
++                break;
++            case 0x102:
++                pl.pt_size_addr = lo;
++                break;
++            case 0x105:
++                pl.vp_bottom = f32(lo);
++                break;
++            case 0x106:
++                pl.vp_top = f32(lo);
++                break;
++            case 0x107:
++                pl.vp_left = f32(lo);
++                break;
++            case 0x108:
++                pl.vp_right = f32(lo);
++                break;
++            case 0x109:
++                pl.tiled_w = (lo >> 24) + 1;
++                pl.tiled_h = ((lo >> 8) & 0xffff) + 1;
++                break;
++            case 0x10a:
++                break;
++            case 0x10b:
++                pl.cull = lo & 0xf0000;
++                pl.index_size = (lo >> 9) & 7;
++                pl.force_point_size = lo & 0x1000;
++                pl.pt_size_addr = 0;
++                break;
++            case 0x10c:
++                pl.shift_min = lo >> 28;
++                pl.shift_h = (lo >> 16) & 0xfff;
++                pl.shift_w = lo & 0xffff;
++                break;
++            case 0x10d:
++                pl.prim_size = f32(lo);
++                break;
++            case 0x10e:
++                pl.depth_near = f32(lo);
++                break;
++            case 0x10f:
++                pl.depth_far = f32(lo);
++                break;
++            default:
++                qemu_log_mask(LOG_GUEST_ERROR,
++                              "mali400: unknown PLBU command %08x %08x\n",
++                              lo, hi);
++                break;
++            }
++        } else if ((hi & 0xff000000) == 0x28000000) {
++            plb_finish(&pl);
++            pl.array_addr = lo;
++            pl.block_num = MIN((hi & 0xffffff) + 1, 65536);
++            pl.blocks = g_new0(PLBBlock, pl.block_num);
++        } else if ((hi & 0xf0000000) == 0x30000000) {
++            pl.block_w = lo & 0xff;
++        } else if (hi == 0x50000000) {
++            break;
++        } else if ((hi & 0xf0000000) == 0x60000000) {
++            /* semaphore */
++        } else if ((hi & 0xf0000000) == 0x70000000) {
++            pl.sc_minx = (lo >> 30) | ((hi & 0x1fff) << 2);
++            pl.sc_maxx = ((hi >> 13) & 0x7fff) + 1;
++            pl.sc_miny = lo & 0x3fff;
++            pl.sc_maxy = ((lo >> 15) & 0x7fff) + 1;
++        } else if ((hi & 0xf0000000) == 0x80000000) {
++            pl.rsw = lo;
++            pl.vbase = (hi & 0x0fffffff) << 4;
++        } else if ((hi & 0xf0000000) == 0xf0000000) {
++            addr = lo;
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "mali400: unknown PLBU command %08x %08x\n", lo, hi);
++            c->result_irq |= GP_IRQ_PLB_INVALID;
++            ok = false;
++        }
++    }
++    if (ok) {
++        plb_finish(&pl);
++    }
++    g_free(pl.blocks);
++    return ok;
++}
++
++void mali_gp_run(MaliCore *c)
++{
++    MaliGPJob *j = &c->gp_job;
++    g_autofree uint32_t *psize = g_new0(uint32_t, GP_MAX_DRAWS);
++    VSState vst = { .psize_addr = psize };
++
++    trace_mali400_gp_job(j->run_vs ? j->vscl_start : 0, j->vscl_end,
++                         j->run_plbu ? j->plbucl_start : 0, j->plbucl_end);
++    if (j->run_vs) {
++        if (!gp_run_vs(c, j->vscl_start, j->vscl_end, &vst)) {
++            return;
++        }
++        c->result_irq |= GP_IRQ_VS_END;
++    }
++    if (j->run_plbu) {
++        if (!gp_run_plbu(c, j->plbucl_start, j->plbucl_end, &vst)) {
++            return;
++        }
++        c->result_irq |= GP_IRQ_PLBU_END;
++    }
++}
+diff --git a/hw/misc/mali400_internal.h b/hw/misc/mali400_internal.h
+new file mode 100644
+index 0000000..fbd7714
+--- /dev/null
++++ b/hw/misc/mali400_internal.h
+@@ -0,0 +1,313 @@
++/*
++ * ARM Mali-400 MP GPU: model internals shared by the register front end,
++ * the GP (vertex shader + polygon list builder) and the PP (fragment
++ * processor) back ends.
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_MALI400_INTERNAL_H
++#define HW_MISC_MALI400_INTERNAL_H
++
++#include "hw/misc/mali400.h"
++#include "qemu/thread.h"
++#include "system/memory.h"
++
++/* Offsets of the units inside the 64 KiB window */
++#define MALI_GP_BASE        0x0000
++#define MALI_L2_BASE        0x1000
++#define MALI_PMU_BASE       0x2000
++#define MALI_GPMMU_BASE     0x3000
++#define MALI_PPMMU_BASE(i)  (0x4000 + (i) * 0x1000)
++#define MALI_PP_BASE(i)     (0x8000 + (i) * 0x2000)
++
++/* GP registers */
++#define GP_VSCL_START       0x00
++#define GP_VSCL_END         0x04
++#define GP_PLBUCL_START     0x08
++#define GP_PLBUCL_END       0x0c
++#define GP_ALLOC_START      0x10
++#define GP_ALLOC_END        0x14
++#define GP_CMD              0x20
++#define   GP_CMD_START_VS        (1 << 0)
++#define   GP_CMD_START_PLBU      (1 << 1)
++#define   GP_CMD_UPDATE_ALLOC    (1 << 4)
++#define   GP_CMD_RESET           (1 << 5)
++#define   GP_CMD_FORCE_HANG      (1 << 6)
++#define   GP_CMD_STOP_BUS        (1 << 9)
++#define   GP_CMD_SOFT_RESET      (1 << 10)
++#define GP_INT_RAWSTAT      0x24
++#define GP_INT_CLEAR        0x28
++#define GP_INT_MASK         0x2c
++#define GP_INT_STAT         0x30
++#define   GP_IRQ_VS_END          (1 << 0)
++#define   GP_IRQ_PLBU_END        (1 << 1)
++#define   GP_IRQ_PLBU_OOM        (1 << 2)
++#define   GP_IRQ_HANG            (1 << 5)
++#define   GP_IRQ_FORCE_HANG      (1 << 6)
++#define   GP_IRQ_WRITE_BOUND     (1 << 9)
++#define   GP_IRQ_AXI_STOPPED     (1 << 12)
++#define   GP_IRQ_VS_INVALID      (1 << 13)
++#define   GP_IRQ_PLB_INVALID     (1 << 14)
++#define   GP_IRQ_RESET_DONE      (1 << 19)
++#define GP_WRITE_BOUND_LOW  0x34
++#define GP_PERF_CNT_0_LIMIT 0x54
++#define GP_STATUS           0x68
++#define   GP_STATUS_VS_ACTIVE    (1 << 1)
++#define   GP_STATUS_BUS_STOPPED  (1 << 2)
++#define   GP_STATUS_PLBU_ACTIVE  (1 << 3)
++#define GP_VERSION          0x6c
++#define GP_VSCL_START_READ  0x80
++#define GP_PLBCL_START_READ 0x84
++#define GP_NUM_REGS         (0x100 / 4)
++
++/* PP registers */
++#define PP_FRAME_REGS       23
++#define PP_WB_REGS          12
++#define PP_VERSION          0x1000
++#define PP_CUR_REND_LIST    0x1004
++#define PP_STATUS           0x1008
++#define   PP_STATUS_ACTIVE       (1 << 0)
++#define   PP_STATUS_BUS_STOPPED  (1 << 4)
++#define PP_CTRL             0x100c
++#define   PP_CTRL_STOP_BUS       (1 << 0)
++#define   PP_CTRL_FLUSH_CACHES   (1 << 3)
++#define   PP_CTRL_FORCE_RESET    (1 << 5)
++#define   PP_CTRL_START          (1 << 6)
++#define   PP_CTRL_SOFT_RESET     (1 << 7)
++#define PP_INT_RAWSTAT      0x1020
++#define PP_INT_CLEAR        0x1024
++#define PP_INT_MASK         0x1028
++#define PP_INT_STATUS       0x102c
++#define   PP_IRQ_END_OF_FRAME    (1 << 0)
++#define   PP_IRQ_HANG            (1 << 2)
++#define   PP_IRQ_BUS_ERROR       (1 << 4)
++#define   PP_IRQ_INVALID_PLIST   (1 << 9)
++#define   PP_IRQ_RESET_DONE      (1 << 12)
++#define PP_PERF_CNT_0_LIMIT 0x1088
++#define PP_MGMT_REGS        (0x100 / 4)
++
++/* MMU registers */
++#define MMU_DTE_ADDR        0x00
++#define MMU_STATUS          0x04
++#define   MMU_STATUS_PAGING      (1 << 0)
++#define   MMU_STATUS_PF_ACTIVE   (1 << 1)
++#define   MMU_STATUS_STALL       (1 << 2)
++#define   MMU_STATUS_IDLE        (1 << 3)
++#define   MMU_STATUS_REPLAY_EMPTY (1 << 4)
++#define   MMU_STATUS_PF_WRITE    (1 << 5)
++#define MMU_COMMAND         0x08
++#define MMU_PF_ADDR         0x0c
++#define MMU_ZAP_ONE_LINE    0x10
++#define MMU_INT_RAWSTAT     0x14
++#define MMU_INT_CLEAR       0x18
++#define MMU_INT_MASK        0x1c
++#define MMU_INT_STATUS      0x20
++#define   MMU_IRQ_PAGE_FAULT     (1 << 0)
++#define   MMU_IRQ_READ_BUS_ERROR (1 << 1)
++
++/* PMU registers */
++#define PMU_POWER_UP        0x00
++#define PMU_POWER_DOWN      0x04
++#define PMU_STATUS          0x08
++#define PMU_INT_MASK        0x0c
++#define PMU_INT_RAWSTAT     0x10
++#define PMU_INT_CLEAR       0x18
++#define PMU_SW_DELAY        0x1c
++
++/* L2 cache registers */
++#define L2_SIZE             0x04
++#define L2_STATUS           0x08
++#define L2_COMMAND          0x10
++#define L2_CLEAR_PAGE       0x14
++#define L2_MAX_READS        0x18
++#define L2_ENABLE           0x1c
++
++/*
++ * Memory access through one of the MMUs, from a worker thread.  Pages are
++ * looked up in the guest's two level page table on first use and cached
++ * as host pointers for the duration of a job.
++ */
++#define MALI_TLB_SIZE 512
++
++typedef struct MaliTlbEntry {
++    uint32_t vpn;           /* virtual page number + 1, 0 = invalid */
++    uint8_t *host;          /* NULL: not RAM, use the slow path */
++    hwaddr pa;
++    MemoryRegion *mr;
++    hwaddr xlat;
++    bool dirty;
++} MaliTlbEntry;
++
++typedef struct MaliMem {
++    AddressSpace *as;
++    bool paging;
++    uint32_t dte;
++    /* set when a translation failed; the job must stop */
++    bool fault;
++    bool fault_write;
++    uint32_t fault_addr;
++    MaliTlbEntry tlb[MALI_TLB_SIZE];
++} MaliMem;
++
++void mali_mem_begin(MaliMem *m, AddressSpace *as, bool paging, uint32_t dte);
++void mali_mem_end(MaliMem *m);
++/* Returns false (and zero-fills reads) after a fault */
++bool mali_read(MaliMem *m, uint32_t va, void *buf, uint32_t len);
++bool mali_write(MaliMem *m, uint32_t va, const void *buf, uint32_t len);
++/*
++ * Host pointer to @len bytes at @va if they lie within one RAM page,
++ * NULL otherwise (fault, MMIO or page crossing; use mali_read/write).
++ */
++void *mali_ptr(MaliMem *m, uint32_t va, uint32_t len, bool write);
++
++static inline uint32_t mali_ld32(MaliMem *m, uint32_t va)
++{
++    uint32_t *p = mali_ptr(m, va, 4, false);
++    uint32_t v;
++
++    if (p) {
++        return le32_to_cpu(*p);
++    }
++    mali_read(m, va, &v, 4);
++    return le32_to_cpu(v);
++}
++
++static inline void mali_st32(MaliMem *m, uint32_t va, uint32_t v)
++{
++    uint32_t *p = mali_ptr(m, va, 4, true);
++
++    v = cpu_to_le32(v);
++    if (p) {
++        *p = v;
++    } else {
++        mali_write(m, va, &v, 4);
++    }
++}
++
++/* Half precision helpers (IEEE binary16, round to nearest even) */
++uint16_t mali_f32_to_f16(float f);
++float mali_f16_to_f32(uint16_t h);
++static inline float mali_round_f16(float f)
++{
++    return mali_f16_to_f32(mali_f32_to_f16(f));
++}
++
++/*
++ * A GPU core (the GP or one PP) runs jobs in its own thread.  The register
++ * front end posts a job, the thread runs it and hands the result back to
++ * the main loop through a bottom half, so interrupts are raised with the
++ * BQL held and in the order the jobs finished.
++ */
++typedef enum MaliJobResult {
++    MALI_JOB_DONE,
++    MALI_JOB_MMU_FAULT,
++    MALI_JOB_ERROR,
++    MALI_JOB_ABORTED,
++} MaliJobResult;
++
++typedef struct MaliGPJob {
++    uint32_t vscl_start, vscl_end;
++    uint32_t plbucl_start, plbucl_end;
++    bool run_vs, run_plbu;
++} MaliGPJob;
++
++typedef struct MaliPPJob {
++    uint32_t frame[PP_FRAME_REGS];
++    uint32_t wb[3][PP_WB_REGS];
++} MaliPPJob;
++
++typedef struct Mali400Priv Mali400Priv;
++
++struct MaliCore {
++    Mali400Priv *p;
++    int index;              /* 0 = GP, 1.. = PP0.. */
++    char name[8];
++
++    QemuThread thread;
++    QemuMutex lock;
++    QemuCond cond;
++    QEMUBH *done_bh;
++    QEMUBH *oom_bh;
++
++    /* protected by lock */
++    bool job_pending;
++    bool busy;
++    bool quit;
++    uint32_t generation;    /* bumped by resets: running jobs stop */
++    uint32_t job_generation;    /* generation of the posted job */
++    uint32_t running_gen;       /* generation of the job being run */
++    uint32_t result_gen;        /* generation of the last result */
++    MaliGPJob gp_job;
++    MaliPPJob pp_job;
++    /* GP heap: updated by UPDATE_PLBU_ALLOC while the PLBU waits */
++    uint32_t heap_start, heap_end;
++    bool heap_updated;
++    bool waiting_heap;
++
++    /* job result, handed to the done bottom half */
++    MaliJobResult result;
++    uint32_t result_irq;    /* rawstat bits to raise on completion */
++    bool fault_write;
++    uint32_t fault_addr;
++    uint32_t cur_list_addr;
++
++    /* MMU snapshot taken at job start (BQL) */
++    bool mmu_paging;
++    uint32_t mmu_dte;
++
++    MaliMem mem;
++};
++
++typedef struct MaliMMU {
++    uint32_t dte;
++    uint32_t status;
++    uint32_t pf_addr;
++    uint32_t rawstat;
++    uint32_t mask;
++} MaliMMU;
++
++struct Mali400Priv {
++    Mali400State *s;
++
++    /* GP */
++    uint32_t gp_regs[GP_NUM_REGS];
++    uint32_t gp_rawstat, gp_mask, gp_status;
++
++    /* PPs */
++    uint32_t pp_frame[MALI400_MAX_PP][PP_FRAME_REGS];
++    uint32_t pp_wb[MALI400_MAX_PP][3][PP_WB_REGS];
++    uint32_t pp_mgmt[MALI400_MAX_PP][PP_MGMT_REGS];
++    uint32_t pp_rawstat[MALI400_MAX_PP], pp_mask[MALI400_MAX_PP];
++    uint32_t pp_status[MALI400_MAX_PP];
++
++    /* MMUs: 0 = GP, 1..4 = PP0..3 */
++    MaliMMU mmu[1 + MALI400_MAX_PP];
++
++    /* PMU */
++    uint32_t pmu_status, pmu_mask, pmu_rawstat, pmu_sw_delay;
++
++    /* L2 */
++    uint32_t l2_regs[0x40 / 4];
++
++    MaliCore core[1 + MALI400_MAX_PP];
++};
++
++/* Back ends, called from the core threads */
++void mali_gp_run(MaliCore *c);
++void mali_pp_run(MaliCore *c);
++
++/*
++ * GP: wait in the PLBU for the driver to grow the tile heap after an
++ * out-of-memory interrupt.  Returns false if the job got aborted.
++ */
++bool mali_gp_wait_heap(MaliCore *c, uint32_t *start, uint32_t *end);
++
++static inline bool mali_core_aborted(MaliCore *c)
++{
++    return qatomic_read(&c->generation) != c->running_gen || c->mem.fault;
++}
++
++#endif
+diff --git a/hw/misc/mali400_plb.h b/hw/misc/mali400_plb.h
+new file mode 100644
+index 0000000..4458ffb
+--- /dev/null
++++ b/hw/misc/mali400_plb.h
+@@ -0,0 +1,35 @@
++/*
++ * ARM Mali-400 MP GPU: polygon list encoding of this model
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * The PLBU writes one list per block of tiles; the PP walks the list of
++ * the block a tile lies in when the PP command stream calls it.  Only this
++ * model reads these lists, so the encoding is private: 64 bit entries
++ * (low word first) with the command in the top byte of the high word.
++ */
++
++#ifndef HW_MISC_MALI400_PLB_H
++#define HW_MISC_MALI400_PLB_H
++
++/* Space used in each block's slot of the PLB before taking heap chunks */
++#define PLB_BLOCK_INITIAL   128
++/* Heap chunk size taken from the tile heap when a block list fills up */
++#define PLB_HEAP_CHUNK      512
++
++#define PLB_CMD_MASK        0xff000000u
++#define PLB_CMD_RSW         0xc1000000u /* lo: render state address */
++#define PLB_CMD_VBASE       0xc2000000u /* lo: position array address */
++#define PLB_CMD_CLIP_X      0xc3000000u /* lo: x0 | x1 << 16 (x1 excl.) */
++#define PLB_CMD_CLIP_Y      0xc4000000u /* lo: y0 | y1 << 16 (y1 excl.) */
++#define PLB_CMD_TRI0        0xc5000000u /* hi[23:0]: i0, lo: i1 */
++#define PLB_CMD_TRI1        0xc6000000u /* hi[23:0]: i2 */
++#define PLB_CMD_POINT       0xc7000000u /* hi[23:0]: i0, lo: size (float) */
++#define PLB_CMD_LINE0       0xc8000000u /* hi[23:0]: i0, lo: i1 */
++#define PLB_CMD_LINE1       0xc9000000u /* lo: width (float) */
++#define PLB_CMD_END         0xce000000u /* end of this block's list */
++#define PLB_CMD_JUMP        0xcf000000u /* lo: continue here */
++
++#endif
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+new file mode 100644
+index 0000000..3c30a78
+--- /dev/null
++++ b/hw/misc/mali400_pp.c
+@@ -0,0 +1,2778 @@
++/*
++ * ARM Mali-400 MP GPU: PP (pixel processor)
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Each PP renders the 16x16 pixel tiles its command stream names: it
++ * clears an on-chip tile buffer, walks the polygon list of the block the
++ * tile belongs to, rasterises the primitives, runs the fragment shader on
++ * 2x2 quads, does depth/stencil/alpha tests and blending in the tile
++ * buffer, and writes the tile back through up to three writeback units.
++ *
++ * The fragment shader ISA is variable length VLIW: a control word, then
++ * any of the varying, sampler, uniform, vec4 mul, scalar mul, vec4 add,
++ * scalar add, combiner, temporary write, branch and two constant fields.
++ * Registers hold half precision values: every result written to a
++ * register is rounded to binary16, which is what makes "mediump"
++ * fragment shaders on this GPU lose precision.  Texture coordinates that
++ * go straight from the varying unit to the sampler keep full precision.
++ */
++
++#include "qemu/osdep.h"
++#include <math.h>
++#include "qemu/log.h"
++#include "mali400_internal.h"
++#include "mali400_plb.h"
++#include "trace.h"
++
++/* ------------------------------------------------------------------ */
++/* Fragment shader decoding                                            */
++
++enum {
++    F_VARYING, F_SAMPLER, F_UNIFORM, F_VEC4_MUL, F_FLOAT_MUL, F_VEC4_ACC,
++    F_FLOAT_ACC, F_COMBINE, F_TEMP_WRITE, F_BRANCH, F_CONST0, F_CONST1,
++    F_NUM
++};
++
++static const int pp_field_size[F_NUM] = {
++    34, 62, 41, 43, 30, 44, 31, 30, 41, 73, 64, 64
++};
++
++typedef struct PPVecSrc {
++    uint8_t reg;
++    uint8_t swz[4];
++    bool abs, neg;
++} PPVecSrc;
++
++typedef struct PPSclSrc {
++    uint8_t idx;            /* reg * 4 + component */
++    bool abs, neg;
++} PPSclSrc;
++
++typedef struct PPInstr {
++    uint32_t off;           /* word offset in the program */
++    uint32_t fields;
++    bool stop;
++
++    /* varying */
++    uint8_t v_persp, v_type, v_align, v_offvec, v_offscl, v_index;
++    uint8_t v_dest, v_mask;
++    bool v_normalize;
++    PPVecSrc v_src;
++
++    /* sampler */
++    uint8_t s_lod_reg, s_index_off_reg, s_type;
++    bool s_explicit_lod, s_lod_bias_en, s_offset_en;
++    uint16_t s_index;
++
++    /* uniform */
++    uint8_t u_source, u_align, u_offreg;
++    bool u_offen;
++    uint16_t u_index;
++
++    /* vec4 mul / acc */
++    PPVecSrc vm_a, vm_b, va_a, va_b;
++    uint8_t vm_dest, vm_mask, vm_mod, vm_op;
++    uint8_t va_dest, va_mask, va_mod, va_op;
++    bool va_mul_in;
++
++    /* scalar mul / acc */
++    PPSclSrc fm_a, fm_b, fa_a, fa_b;
++    uint8_t fm_dest, fm_mod, fm_op, fa_dest, fa_mod, fa_op;
++    bool fm_out, fa_out, fa_mul_in;
++
++    /* combiner */
++    bool c_dest_vec, c_src_vec;
++    uint8_t c_op, c_mod, c_dest, c_mask;
++    PPSclSrc c_a, c_b;
++    PPVecSrc c_vsrc;
++
++    /* temporary write / framebuffer read */
++    bool t_fb_read, t_fb_color;
++    uint8_t t_fb_dest;
++    uint8_t t_source, t_align, t_offreg;
++    bool t_offen;
++    uint16_t t_index;
++
++    /* branch */
++    bool b_discard;
++    bool b_lt, b_eq, b_gt;
++    PPSclSrc b_a, b_b;
++    int32_t b_target;       /* word offset relative to this instruction */
++    int b_target_idx;
++
++    float const0[4], const1[4];
++} PPInstr;
++
++typedef struct PPProgram {
++    uint32_t addr;
++    int n;
++    PPInstr *in;
++} PPProgram;
++
++static uint64_t pp_bits(const uint32_t *w, int nwords, int start, int len)
++{
++    uint64_t v = 0;
++
++    for (int i = 0; i < len; i++) {
++        int b = start + i;
++        int word = b / 32;
++
++        if (word < nwords && (w[word] >> (b % 32)) & 1) {
++            v |= 1ull << i;
++        }
++    }
++    return v;
++}
++
++static void pp_decode_vsrc(uint64_t f, int at, PPVecSrc *s, bool absneg)
++{
++    uint8_t swz;
++
++    s->reg = (f >> at) & 0xf;
++    swz = (f >> (at + 4)) & 0xff;
++    for (int i = 0; i < 4; i++) {
++        s->swz[i] = (swz >> (2 * i)) & 3;
++    }
++    s->abs = absneg ? (f >> (at + 12)) & 1 : false;
++    s->neg = absneg ? (f >> (at + 13)) & 1 : false;
++}
++
++static void pp_decode_ssrc(uint64_t f, int at, PPSclSrc *s)
++{
++    s->idx = (f >> at) & 0x3f;
++    s->abs = (f >> (at + 6)) & 1;
++    s->neg = (f >> (at + 7)) & 1;
++}
++
++static bool pp_decode_instr(const uint32_t *w, int nwords, PPInstr *in)
++{
++    uint32_t ctrl = w[0];
++    int pos = 32;
++
++    in->fields = (ctrl >> 7) & 0xfff;
++    in->stop = (ctrl >> 5) & 1;
++
++    for (int f = 0; f < F_NUM; f++) {
++        uint64_t v, v2 = 0;
++
++        if (!(in->fields & (1 << f))) {
++            continue;
++        }
++        v = pp_bits(w, nwords, pos, MIN(pp_field_size[f], 64));
++        if (pp_field_size[f] > 64) {
++            v2 = pp_bits(w, nwords, pos + 64, pp_field_size[f] - 64);
++        }
++        switch (f) {
++        case F_VARYING:
++            in->v_persp = v & 3;
++            in->v_type = (v >> 2) & 3;
++            in->v_align = (v >> 5) & 3;
++            in->v_offvec = (v >> 10) & 0xf;
++            in->v_offscl = (v >> 16) & 3;
++            in->v_index = (v >> 18) & 0x3f;
++            in->v_dest = (v >> 24) & 0xf;
++            in->v_mask = (v >> 28) & 0xf;
++            in->v_normalize = (v >> 6) & 1;
++            in->v_src.reg = (v >> 10) & 0xf;
++            in->v_src.neg = (v >> 14) & 1;
++            in->v_src.abs = (v >> 15) & 1;
++            for (int i = 0; i < 4; i++) {
++                in->v_src.swz[i] = (v >> (16 + 2 * i)) & 3;
++            }
++            break;
++        case F_SAMPLER:
++            in->s_lod_reg = v & 0x3f;
++            in->s_index_off_reg = (v >> 6) & 0x3f;
++            in->s_explicit_lod = (v >> 17) & 1;
++            in->s_lod_bias_en = (v >> 18) & 1;
++            in->s_type = (v >> 24) & 0x1f;
++            in->s_offset_en = (v >> 29) & 1;
++            in->s_index = (v >> 30) & 0xfff;
++            break;
++        case F_UNIFORM:
++            in->u_source = v & 3;
++            in->u_align = (v >> 10) & 3;
++            in->u_offreg = (v >> 18) & 0x3f;
++            in->u_offen = (v >> 24) & 1;
++            in->u_index = (v >> 25) & 0xffff;
++            break;
++        case F_VEC4_MUL:
++        case F_VEC4_ACC: {
++            PPVecSrc *a = f == F_VEC4_MUL ? &in->vm_a : &in->va_a;
++            PPVecSrc *b = f == F_VEC4_MUL ? &in->vm_b : &in->va_b;
++
++            pp_decode_vsrc(v, 0, a, true);
++            pp_decode_vsrc(v, 14, b, true);
++            if (f == F_VEC4_MUL) {
++                in->vm_dest = (v >> 28) & 0xf;
++                in->vm_mask = (v >> 32) & 0xf;
++                in->vm_mod = (v >> 36) & 3;
++                in->vm_op = (v >> 38) & 0x1f;
++            } else {
++                in->va_dest = (v >> 28) & 0xf;
++                in->va_mask = (v >> 32) & 0xf;
++                in->va_mod = (v >> 36) & 3;
++                in->va_op = (v >> 38) & 0x1f;
++                in->va_mul_in = (v >> 43) & 1;
++            }
++            break;
++        }
++        case F_FLOAT_MUL:
++            pp_decode_ssrc(v, 0, &in->fm_a);
++            pp_decode_ssrc(v, 8, &in->fm_b);
++            in->fm_dest = (v >> 16) & 0x3f;
++            in->fm_out = (v >> 22) & 1;
++            in->fm_mod = (v >> 23) & 3;
++            in->fm_op = (v >> 25) & 0x1f;
++            break;
++        case F_FLOAT_ACC:
++            pp_decode_ssrc(v, 0, &in->fa_a);
++            pp_decode_ssrc(v, 8, &in->fa_b);
++            in->fa_dest = (v >> 16) & 0x3f;
++            in->fa_out = (v >> 22) & 1;
++            in->fa_mod = (v >> 23) & 3;
++            in->fa_op = (v >> 25) & 0x1f;
++            in->fa_mul_in = (v >> 30) & 1;
++            break;
++        case F_COMBINE:
++            in->c_dest_vec = v & 1;
++            in->c_src_vec = (v >> 1) & 1;
++            in->c_op = (v >> 2) & 0xf;
++            in->c_b.abs = (v >> 6) & 1;
++            in->c_b.neg = (v >> 7) & 1;
++            in->c_b.idx = (v >> 8) & 0x3f;
++            in->c_a.abs = (v >> 14) & 1;
++            in->c_a.neg = (v >> 15) & 1;
++            in->c_a.idx = (v >> 16) & 0x3f;
++            in->c_mod = (v >> 22) & 3;
++            in->c_dest = (v >> 24) & 0x3f;
++            /* vector forms */
++            for (int i = 0; i < 4; i++) {
++                in->c_vsrc.swz[i] = (v >> (2 + 2 * i)) & 3;
++            }
++            in->c_vsrc.reg = (v >> 10) & 0xf;
++            in->c_vsrc.abs = in->c_vsrc.neg = false;
++            in->c_mask = (v >> 22) & 0xf;
++            if (in->c_dest_vec) {
++                in->c_dest = (v >> 26) & 0xf;
++            }
++            break;
++        case F_TEMP_WRITE:
++            if (((v >> 1) & 0x1f) == 7) {
++                in->t_fb_read = true;
++                in->t_fb_color = v & 1;
++                in->t_fb_dest = (v >> 6) & 0xf;
++            } else {
++                in->t_source = (v >> 4) & 0x3f;
++                in->t_align = (v >> 10) & 3;
++                in->t_offreg = (v >> 18) & 0x3f;
++                in->t_offen = (v >> 24) & 1;
++                in->t_index = (v >> 25) & 0xffff;
++            }
++            break;
++        case F_BRANCH:
++            if ((v & 0xffffffff) == 0x007f0003 && (v >> 32) == 0 &&
++                (v2 & 0x1ff) == 0) {
++                in->b_discard = true;
++            } else {
++                uint32_t t;
++
++                in->b_b.idx = (v >> 4) & 0x3f;
++                in->b_a.idx = (v >> 10) & 0x3f;
++                in->b_gt = (v >> 16) & 1;
++                in->b_eq = (v >> 17) & 1;
++                in->b_lt = (v >> 18) & 1;
++                t = pp_bits(w, nwords, pos + 41, 27);
++                in->b_target = sextract32(t, 0, 27);
++            }
++            break;
++        case F_CONST0:
++        case F_CONST1: {
++            float *c = f == F_CONST0 ? in->const0 : in->const1;
++
++            for (int i = 0; i < 4; i++) {
++                c[i] = mali_f16_to_f32((v >> (16 * i)) & 0xffff);
++            }
++            break;
++        }
++        }
++        pos += pp_field_size[f];
++    }
++    return pos <= nwords * 32;
++}
++
++#define PP_MAX_PROG_WORDS 16384
++
++static PPProgram *pp_load_program(MaliMem *m, uint32_t addr)
++{
++    PPProgram *p = g_new0(PPProgram, 1);
++    int cap = 16;
++    uint32_t off = 0;
++
++    p->addr = addr;
++    p->in = g_new0(PPInstr, cap);
++    while (off < PP_MAX_PROG_WORDS) {
++        uint32_t w[32];
++        uint32_t ctrl = mali_ld32(m, addr + off * 4);
++        int count = ctrl & 0x1f;
++        PPInstr *in;
++
++        if (count == 0 || m->fault) {
++            break;
++        }
++        mali_read(m, addr + off * 4, w, count * 4);
++        for (int i = 0; i < count; i++) {
++            w[i] = le32_to_cpu(w[i]);
++        }
++        if (p->n == cap) {
++            cap *= 2;
++            p->in = g_renew(PPInstr, p->in, cap);
++        }
++        in = &p->in[p->n++];
++        memset(in, 0, sizeof(*in));
++        in->off = off;
++        pp_decode_instr(w, count, in);
++        off += count;
++        if (!((ctrl >> 19) & 0x3f)) {
++            break;          /* no next instruction */
++        }
++    }
++    /* resolve branch targets to instruction indices */
++    for (int i = 0; i < p->n; i++) {
++        PPInstr *in = &p->in[i];
++
++        in->b_target_idx = p->n;
++        if ((in->fields & (1 << F_BRANCH)) && !in->b_discard) {
++            uint32_t t = in->off + in->b_target;
++
++            for (int k = 0; k < p->n; k++) {
++                if (p->in[k].off == t) {
++                    in->b_target_idx = k;
++                    break;
++                }
++            }
++        }
++    }
++    return p;
++}
++
++static void pp_free_program(gpointer data)
++{
++    PPProgram *p = data;
++
++    g_free(p->in);
++    g_free(p);
++}
++
++/* ------------------------------------------------------------------ */
++/* Render state and textures                                           */
++
++typedef struct PPTexDesc {
++    uint32_t format;
++    bool swap_rb, reverse, unnorm, cube, tiled;
++    int dim;
++    float min_lod, max_lod, lod_bias;
++    bool mip_linear, min_nearest, mag_nearest;
++    int wrap[3];
++    uint32_t width, height, depth;
++    float border[4];
++    uint32_t stride;
++    uint32_t mip[11];
++    bool valid;
++} PPTexDesc;
++
++#define PP_MAX_TEX 16
++
++typedef struct PPRsw {
++    uint32_t addr;
++    uint32_t w[16];
++    PPProgram *prog;
++    int nvary;
++    int vary_type[12];
++    int vary_off[12];
++    uint32_t vary_stride, vary_addr;
++    uint32_t uniform_addr;      /* address of the fp16 uniform data */
++    uint32_t tex_addr;
++    int ntex;
++    PPTexDesc tex[PP_MAX_TEX];
++} PPRsw;
++
++static uint32_t rsw_bits(const PPRsw *r, int word, int start, int len)
++{
++    return (r->w[word] >> start) & ((1u << len) - 1);
++}
++
++static float lod_fixed(uint32_t v, int bits, bool is_signed)
++{
++    if (is_signed) {
++        return sextract32(v, 0, bits) / 16.0f;
++    }
++    return v / 16.0f;
++}
++
++static void pp_parse_texdesc(MaliMem *m, uint32_t addr, PPTexDesc *t)
++{
++    uint32_t w[16];
++    uint32_t v;
++
++    mali_read(m, addr, w, 64);
++    for (int i = 0; i < 16; i++) {
++        w[i] = le32_to_cpu(w[i]);
++    }
++#define TB(start, len) ((uint32_t)extract64(((uint64_t)w[(start) / 32 + 1] << \
++                         32) | w[(start) / 32], (start) % 32, (len)))
++    t->format = TB(0, 6);
++    t->reverse = TB(6, 1);
++    t->swap_rb = TB(7, 1);
++    t->stride = TB(16, 15);
++    t->unnorm = TB(32 + 7, 1);
++    t->cube = TB(32 + 9, 1);
++    t->dim = TB(32 + 10, 2);
++    t->min_lod = lod_fixed(TB(32 + 12, 8), 8, false);
++    t->max_lod = lod_fixed(TB(32 + 20, 8), 8, false);
++    t->lod_bias = lod_fixed(TB(32 + 28, 9), 9, true);
++    t->mip_linear = TB(64 + 9, 2) == 3;
++    t->min_nearest = TB(64 + 11, 1);
++    t->mag_nearest = TB(64 + 12, 1);
++    t->wrap[0] = TB(64 + 13, 3);
++    t->wrap[1] = TB(64 + 16, 3);
++    t->wrap[2] = TB(64 + 19, 3);
++    t->width = TB(64 + 22, 13);
++    t->height = TB(96 + 3, 13);
++    t->depth = TB(96 + 16, 13);
++    t->border[0] = TB(96 + 29, 16) / 65535.0f;
++    t->border[1] = TB(128 + 13, 16) / 65535.0f;
++    t->border[2] = TB(128 + 29, 16) / 65535.0f;
++    t->border[3] = TB(160 + 13, 16) / 65535.0f;
++    t->tiled = TB(192 + 13, 2) == 3;
++    {
++        static const int mip_start[11] = {
++            6 * 32 + 30, 7 * 32 + 24, 8 * 32 + 18, 9 * 32 + 12, 10 * 32 + 6,
++            11 * 32 + 0, 11 * 32 + 26, 12 * 32 + 20, 13 * 32 + 14,
++            14 * 32 + 8, 15 * 32 + 2,
++        };
++        for (int i = 0; i < 11; i++) {
++            int s = mip_start[i];
++
++            if (s / 32 + 1 < 16) {
++                v = TB(s, 26);
++            } else {
++                v = extract32(w[s / 32], s % 32, 26);
++            }
++            t->mip[i] = v << 6;
++        }
++    }
++#undef TB
++    trace_mali400_pp_tex(addr, t->format, t->width, t->height, t->tiled,
++                         t->mip[0], t->mip[1], (int)(t->min_lod * 16),
++                         (int)(t->max_lod * 16), (int)(t->lod_bias * 16));
++    if (!t->width) {
++        t->width = 1;
++    }
++    if (!t->height) {
++        t->height = 1;
++    }
++    t->valid = true;
++}
++
++static void pp_load_rsw(MaliCore *c, GHashTable *progs, uint32_t addr,
++                        PPRsw *r)
++{
++    MaliMem *m = &c->mem;
++    uint32_t shader;
++    int off = 0;
++
++    r->addr = addr;
++    mali_read(m, addr, r->w, 64);
++    for (int i = 0; i < 16; i++) {
++        r->w[i] = le32_to_cpu(r->w[i]);
++    }
++
++    shader = r->w[9] & ~0x1fu;
++    trace_mali400_pp_rsw(addr, shader, r->w[2], r->w[3], r->w[8], r->w[13]);
++    r->prog = NULL;
++    if (shader) {
++        r->prog = g_hash_table_lookup(progs, GUINT_TO_POINTER(shader));
++        if (!r->prog) {
++            r->prog = pp_load_program(m, shader);
++            g_hash_table_insert(progs, GUINT_TO_POINTER(shader), r->prog);
++        }
++    }
++
++    /* varyings: packed in order, single precision ones 16 byte aligned */
++    r->vary_stride = (r->w[13] & 0x1f) << 3;
++    r->vary_addr = r->w[15] & ~0xfu;
++    r->nvary = 12;
++    for (int i = 0; i < 12; i++) {
++        int t;
++        int size, align;
++
++        if (i < 10) {
++            t = (r->w[10] >> (3 * i)) & 7;
++        } else if (i == 10) {
++            t = (r->w[10] >> 30) | ((r->w[15] & 1) << 2);
++        } else {
++            t = (r->w[15] >> 1) & 7;
++        }
++        switch (t) {
++        case 0:
++            size = 16;
++            align = 16;
++            break;
++        case 1:
++            size = 8;
++            align = 16;
++            break;
++        case 2:
++            size = 8;
++            align = 8;
++            break;
++        default:
++            size = 4;
++            align = 4;
++            break;
++        }
++        off = ROUND_UP(off, align);
++        r->vary_type[i] = t;
++        r->vary_off[i] = off;
++        off += size;
++    }
++
++    r->uniform_addr = 0;
++    if (r->w[11] & ~0xfu) {
++        r->uniform_addr = mali_ld32(m, r->w[11] & ~0xfu);
++    }
++
++    r->tex_addr = r->w[12] & ~0xfu;
++    r->ntex = MIN((r->w[13] >> 14) & 0x3fff, PP_MAX_TEX);
++    for (int i = 0; i < PP_MAX_TEX; i++) {
++        r->tex[i].valid = false;
++    }
++}
++
++static PPTexDesc *pp_get_tex(MaliMem *m, PPRsw *r, int idx)
++{
++    PPTexDesc *t;
++
++    if (idx < 0 || idx >= PP_MAX_TEX || !r->tex_addr) {
++        return NULL;
++    }
++    t = &r->tex[idx];
++    if (!t->valid) {
++        uint32_t d = mali_ld32(m, r->tex_addr + idx * 4);
++
++        if (!d) {
++            return NULL;
++        }
++        pp_parse_texdesc(m, d, t);
++    }
++    return t;
++}
++
++/* 16x16 tiles of pixels in u-interleaved order */
++static inline uint32_t pp_uinterleave(uint32_t x, uint32_t y)
++{
++    static const uint8_t space4[16] = {
++        0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15,
++        0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
++    };
++    return space4[x & 15] ^ (space4[y & 15] * 3);
++}
++
++static int pp_texel_bpp(uint32_t fmt)
++{
++    switch (fmt) {
++    case 0x09: case 0x0a: case 0x0b:
++        return 1;
++    case 0x0e: case 0x0f: case 0x10: case 0x11: case 0x12: case 0x13:
++    case 0x14: case 0x22: case 0x23: case 0x24:
++        return 2;
++    case 0x15:
++        return 3;
++    case 0x2f:
++        return 6;
++    case 0x26:
++        return 8;
++    default:
++        return 4;
++    }
++}
++
++static void pp_etc1_texel(const uint8_t *b, int px, int py, float *out)
++{
++    static const int tbl[8][4] = {
++        { 2, 8, -2, -8 }, { 5, 17, -5, -17 }, { 9, 29, -9, -29 },
++        { 13, 42, -13, -42 }, { 18, 60, -18, -60 }, { 24, 80, -24, -80 },
++        { 33, 106, -33, -106 }, { 47, 183, -47, -183 },
++    };
++    uint64_t v = ((uint64_t)b[0] << 56) | ((uint64_t)b[1] << 48) |
++                 ((uint64_t)b[2] << 40) | ((uint64_t)b[3] << 32) |
++                 ((uint32_t)b[4] << 24) | (b[5] << 16) | (b[6] << 8) | b[7];
++    bool diff = (v >> 33) & 1, flip = (v >> 32) & 1;
++    int sub = flip ? (py >= 2) : (px >= 2);
++    int base[3], cw = (v >> (sub ? 34 : 37)) & 7;
++    int idx = px * 4 + py;
++    int msb = (v >> (16 + idx)) & 1, lsb = (v >> idx) & 1;
++    int mod = tbl[cw][(msb << 1) | lsb];
++
++    for (int ch = 0; ch < 3; ch++) {
++        int shift = 59 - ch * 8;
++
++        if (diff) {
++            int c5 = (v >> shift) & 0x1f;
++            int d = sextract32((v >> (shift - 3)) & 7, 0, 3);
++
++            if (sub) {
++                c5 += d;
++            }
++            c5 &= 0x1f;
++            base[ch] = (c5 << 3) | (c5 >> 2);
++        } else {
++            int c4 = (v >> (sub ? shift - 3 : shift + 1)) & 0xf;
++
++            base[ch] = c4 * 17;
++        }
++    }
++    for (int ch = 0; ch < 3; ch++) {
++        out[ch] = MIN(MAX(base[ch] + mod, 0), 255) / 255.0f;
++    }
++    out[3] = 1.0f;
++}
++
++static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
++                           int x, int y, int face, float *out)
++{
++    uint32_t w = MAX(t->width >> level, 1u), h = MAX(t->height >> level, 1u);
++    uint32_t base = t->mip[MIN(level, 10)];
++    int bpp = pp_texel_bpp(t->format);
++    uint32_t addr;
++    uint8_t b[8] = { 0 };
++    float r = 0, g = 0, bl = 0, a = 1;
++
++    if (t->format == 0x20) {
++        /* ETC1: 4x4 blocks of 8 bytes, 16x16 blocks per tile */
++        uint32_t bw = DIV_ROUND_UP(w, 4), bh = DIV_ROUND_UP(h, 4);
++        uint32_t bx = x / 4, by = y / 4;
++        uint32_t face_size = ROUND_UP(bw, 16) * ROUND_UP(bh, 16) * 8;
++
++        addr = base + face * face_size;
++        if (t->tiled) {
++            uint32_t tpr = DIV_ROUND_UP(bw, 16);
++
++            addr += ((by / 16) * tpr + bx / 16) * 256 * 8 +
++                    pp_uinterleave(bx, by) * 8;
++        } else {
++            addr += by * t->stride + bx * 8;
++        }
++        mali_read(m, addr, b, 8);
++        pp_etc1_texel(b, x & 3, y & 3, out);
++        return;
++    }
++
++    if (t->tiled) {
++        uint32_t tpr = DIV_ROUND_UP(w, 16);
++        uint32_t face_size = tpr * DIV_ROUND_UP(h, 16) * 256 * bpp;
++
++        addr = base + face * face_size +
++               (((y / 16) * tpr + x / 16) * 256 + pp_uinterleave(x, y)) * bpp;
++    } else {
++        uint32_t stride = level ? MAX(t->stride >> level, w * bpp) : t->stride;
++
++        if (!stride) {
++            stride = w * bpp;
++        }
++        addr = base + face * stride * h + y * stride + x * bpp;
++    }
++    {
++        uint8_t *p = mali_ptr(m, addr, bpp, false);
++
++        if (p) {
++            memcpy(b, p, bpp);
++        } else {
++            mali_read(m, addr, b, bpp);
++        }
++    }
++
++    switch (t->format) {
++    case 0x09: /* L8 */
++        r = g = bl = b[0] / 255.0f;
++        break;
++    case 0x0a: /* A8 */
++        r = g = bl = 0;
++        a = b[0] / 255.0f;
++        break;
++    case 0x0b: /* I8 */
++        r = g = bl = a = b[0] / 255.0f;
++        break;
++    case 0x0e: { /* BGR 565 */
++        uint16_t v = lduw_le_p(b);
++
++        bl = (v & 0x1f) / 31.0f;
++        g = ((v >> 5) & 0x3f) / 63.0f;
++        r = (v >> 11) / 31.0f;
++        break;
++    }
++    case 0x0f: { /* BGRA 5551 */
++        uint16_t v = lduw_le_p(b);
++
++        bl = (v & 0x1f) / 31.0f;
++        g = ((v >> 5) & 0x1f) / 31.0f;
++        r = ((v >> 10) & 0x1f) / 31.0f;
++        a = v >> 15;
++        break;
++    }
++    case 0x10: { /* BGRA 4444 */
++        uint16_t v = lduw_le_p(b);
++
++        bl = (v & 0xf) / 15.0f;
++        g = ((v >> 4) & 0xf) / 15.0f;
++        r = ((v >> 8) & 0xf) / 15.0f;
++        a = (v >> 12) / 15.0f;
++        break;
++    }
++    case 0x11: /* L8A8 */
++        r = g = bl = b[0] / 255.0f;
++        a = b[1] / 255.0f;
++        break;
++    case 0x12: /* L16 */
++        r = g = bl = lduw_le_p(b) / 65535.0f;
++        break;
++    case 0x13: /* A16 */
++        r = g = bl = 0;
++        a = lduw_le_p(b) / 65535.0f;
++        break;
++    case 0x14: /* I16 */
++        r = g = bl = a = lduw_le_p(b) / 65535.0f;
++        break;
++    case 0x15: /* RGB 888, stored B, G, R */
++        bl = b[0] / 255.0f;
++        g = b[1] / 255.0f;
++        r = b[2] / 255.0f;
++        break;
++    case 0x16: /* RGBA 8888, stored B, G, R, A */
++        bl = b[0] / 255.0f;
++        g = b[1] / 255.0f;
++        r = b[2] / 255.0f;
++        a = b[3] / 255.0f;
++        break;
++    case 0x17: /* RGBX 8888 */
++        bl = b[0] / 255.0f;
++        g = b[1] / 255.0f;
++        r = b[2] / 255.0f;
++        break;
++    case 0x22: /* L16F */
++        r = g = bl = mali_f16_to_f32(lduw_le_p(b));
++        break;
++    case 0x23: /* A16F */
++        r = g = bl = 0;
++        a = mali_f16_to_f32(lduw_le_p(b));
++        break;
++    case 0x24: /* I16F */
++        r = g = bl = a = mali_f16_to_f32(lduw_le_p(b));
++        break;
++    case 0x25: /* L16A16F */
++        r = g = bl = mali_f16_to_f32(lduw_le_p(b));
++        a = mali_f16_to_f32(lduw_le_p(b + 2));
++        break;
++    case 0x26: /* RGBA16F, stored B, G, R, A */
++        bl = mali_f16_to_f32(lduw_le_p(b));
++        g = mali_f16_to_f32(lduw_le_p(b + 2));
++        r = mali_f16_to_f32(lduw_le_p(b + 4));
++        a = mali_f16_to_f32(lduw_le_p(b + 6));
++        break;
++    case 0x2f: /* RGB16F */
++        bl = mali_f16_to_f32(lduw_le_p(b));
++        g = mali_f16_to_f32(lduw_le_p(b + 2));
++        r = mali_f16_to_f32(lduw_le_p(b + 4));
++        break;
++    case 0x2c: /* Z24X8: depth in red */
++        r = g = bl = (ldl_le_p(b) & 0xffffff) / 16777215.0f;
++        a = 1.0f;
++        break;
++    case 0x32: /* Z24S8 for reload: the raw bytes */
++        r = b[0] / 255.0f;
++        g = b[1] / 255.0f;
++        bl = b[2] / 255.0f;
++        a = b[3] / 255.0f;
++        break;
++    default:
++        break;
++    }
++    if (t->swap_rb) {
++        float tmp = r;
++
++        r = bl;
++        bl = tmp;
++    }
++    if (t->reverse) {
++        float o[4] = { a, bl, g, r };
++
++        r = o[0];
++        g = o[1];
++        bl = o[2];
++        a = o[3];
++    }
++    out[0] = r;
++    out[1] = g;
++    out[2] = bl;
++    out[3] = a;
++}
++
++/* Apply a wrap mode; returns -1 for "use border colour" */
++static int pp_wrap(int mode, int i, int size)
++{
++    switch (mode) {
++    case 0: /* repeat */
++        i %= size;
++        return i < 0 ? i + size : i;
++    case 1: /* clamp to edge */
++    case 2: /* clamp */
++        return MIN(MAX(i, 0), size - 1);
++    case 3: /* clamp to border */
++    case 7:
++        return (i < 0 || i >= size) ? -1 : i;
++    case 4: { /* mirrored repeat */
++        int p = i % (2 * size);
++
++        if (p < 0) {
++            p += 2 * size;
++        }
++        return p < size ? p : 2 * size - 1 - p;
++    }
++    default: { /* mirror clamp variants */
++        int p = i < 0 ? -1 - i : i;
++
++        return MIN(p, size - 1);
++    }
++    }
++}
++
++static void pp_sample_level(MaliMem *m, const PPTexDesc *t, int level,
++                            float s, float tt, bool nearest, int face,
++                            float *out)
++{
++    int w = MAX(t->width >> level, 1u), h = MAX(t->height >> level, 1u);
++    float u, v;
++
++    if (t->unnorm) {
++        u = s / (1 << level);
++        v = tt / (1 << level);
++    } else {
++        u = s * w;
++        v = tt * h;
++    }
++    if (t->wrap[0] == 2) {
++        u = MIN(MAX(u, 0.0f), (float)w);
++    }
++    if (t->wrap[1] == 2) {
++        v = MIN(MAX(v, 0.0f), (float)h);
++    }
++    if (nearest) {
++        int x = pp_wrap(t->wrap[0], (int)floorf(u), w);
++        int y = pp_wrap(t->wrap[1], (int)floorf(v), h);
++
++        if (x < 0 || y < 0) {
++            memcpy(out, t->border, 16);
++        } else {
++            pp_fetch_texel(m, t, level, x, y, face, out);
++        }
++    } else {
++        float fu = u - 0.5f, fv = v - 0.5f;
++        int x0 = (int)floorf(fu), y0 = (int)floorf(fv);
++        /* 8 bit sub-texel precision for the weights */
++        float a = floorf((fu - x0) * 256.0f) / 256.0f;
++        float b = floorf((fv - y0) * 256.0f) / 256.0f;
++        float tx[4][4];
++        int xs[2] = {
++            pp_wrap(t->wrap[0], x0, w), pp_wrap(t->wrap[0], x0 + 1, w)
++        };
++        int ys[2] = {
++            pp_wrap(t->wrap[1], y0, h), pp_wrap(t->wrap[1], y0 + 1, h)
++        };
++
++        for (int j = 0; j < 2; j++) {
++            for (int i = 0; i < 2; i++) {
++                if (xs[i] < 0 || ys[j] < 0) {
++                    memcpy(tx[j * 2 + i], t->border, 16);
++                } else {
++                    pp_fetch_texel(m, t, level, xs[i], ys[j], face,
++                                   tx[j * 2 + i]);
++                }
++            }
++        }
++        for (int c = 0; c < 4; c++) {
++            float top = tx[0][c] + (tx[1][c] - tx[0][c]) * a;
++            float bot = tx[2][c] + (tx[3][c] - tx[2][c]) * a;
++
++            out[c] = top + (bot - top) * b;
++        }
++    }
++}
++
++static void pp_cube_coords(const float *d, float *s, float *t, int *face)
++{
++    float ax = fabsf(d[0]), ay = fabsf(d[1]), az = fabsf(d[2]);
++    float ma, sc, tc;
++
++    if (ax >= ay && ax >= az) {
++        ma = ax;
++        *face = d[0] >= 0 ? 0 : 1;
++        sc = d[0] >= 0 ? -d[2] : d[2];
++        tc = -d[1];
++    } else if (ay >= az) {
++        ma = ay;
++        *face = d[1] >= 0 ? 2 : 3;
++        sc = d[0];
++        tc = d[1] >= 0 ? d[2] : -d[2];
++    } else {
++        ma = az;
++        *face = d[2] >= 0 ? 4 : 5;
++        sc = d[2] >= 0 ? d[0] : -d[0];
++        tc = -d[1];
++    }
++    if (ma == 0.0f) {
++        ma = 1.0f;
++    }
++    *s = (sc / ma + 1.0f) * 0.5f;
++    *t = (tc / ma + 1.0f) * 0.5f;
++}
++
++/*
++ * Sample one quad: coordinates for the four lanes give the level of
++ * detail through their differences, as on hardware.
++ */
++static void pp_sample_quad(MaliMem *m, const PPTexDesc *t,
++                           float coord[4][4], bool cube, const float *bias,
++                           bool explicit_lod, float out[4][4])
++{
++    float s[4], tt[4];
++    int face[4] = { 0, 0, 0, 0 };
++    float lod;
++    int maxlevel;
++
++    for (int l = 0; l < 4; l++) {
++        if (cube) {
++            pp_cube_coords(coord[l], &s[l], &tt[l], &face[l]);
++        } else {
++            s[l] = coord[l][0];
++            tt[l] = coord[l][1];
++        }
++    }
++
++    if (explicit_lod) {
++        lod = bias[0];
++    } else {
++        float sw = t->unnorm ? 1.0f : t->width;
++        float th = t->unnorm ? 1.0f : t->height;
++        float dsx = (s[1] - s[0]) * sw, dtx = (tt[1] - tt[0]) * th;
++        float dsy = (s[2] - s[0]) * sw, dty = (tt[2] - tt[0]) * th;
++        float rho = MAX(sqrtf(dsx * dsx + dtx * dtx),
++                        sqrtf(dsy * dsy + dty * dty));
++
++        lod = rho > 0.0f ? log2f(rho) : -100.0f;
++        lod += bias[0];
++    }
++    lod += t->lod_bias;
++    lod = MIN(MAX(lod, t->min_lod), t->max_lod);
++    maxlevel = 0;
++    for (int i = 1; i < 11; i++) {
++        if ((t->width >> i) == 0 && (t->height >> i) == 0) {
++            break;
++        }
++        maxlevel = i;
++    }
++
++    for (int l = 0; l < 4; l++) {
++        if (lod <= 0.0f) {
++            pp_sample_level(m, t, 0, s[l], tt[l], t->mag_nearest, face[l],
++                            out[l]);
++        } else if (!t->mip_linear || t->min_lod == t->max_lod) {
++            /* nearest level: rounded */
++            int lv = MIN((int)floorf(lod + 0.5f), maxlevel);
++
++            pp_sample_level(m, t, lv, s[l], tt[l], t->min_nearest, face[l],
++                            out[l]);
++        } else {
++            int l0 = MIN((int)floorf(lod), maxlevel);
++            int l1 = MIN(l0 + 1, maxlevel);
++            float f = lod - floorf(lod), a[4], b[4];
++
++            pp_sample_level(m, t, l0, s[l], tt[l], t->min_nearest, face[l], a);
++            pp_sample_level(m, t, l1, s[l], tt[l], t->min_nearest, face[l], b);
++            for (int c = 0; c < 4; c++) {
++                out[l][c] = a[c] + (b[c] - a[c]) * f;
++            }
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Fragment shader execution                                           */
++
++#define PP_NREG 16
++#define PP_NTEMP 256
++
++typedef struct PPQuad {
++    /* per lane */
++    float reg[4][PP_NREG][4];
++    float vmul[4][4], fmul[4];
++    float tex[4][4], unif[4][4], coord[4][4];
++    bool active[4];         /* still running */
++    bool killed[4];         /* discarded */
++    bool covered[4];        /* written back if not killed */
++    int pc[4];
++
++    /* interpolation inputs */
++    float bary[4][3];       /* perspective-corrected weights */
++    float fragcoord[4][4];
++    float pointcoord[4][2];
++    bool front;
++    int tile_pix[4];        /* pixel index inside the tile buffer */
++    uint32_t vtx[3];
++    int nvtx;               /* 1 for points: flat */
++} PPQuad;
++
++typedef struct PPState {
++    MaliCore *c;
++    MaliMem *m;
++    MaliPPJob *job;
++    GHashTable *progs;
++    PPRsw rsw;
++    bool rsw_valid;
++    uint32_t vbase;
++    int clip[4];
++    float (*temp)[PP_NTEMP][4];
++
++    int tile_x, tile_y;
++    bool tile_active;
++    float color[256][4];
++    uint32_t depth[256];
++    uint8_t stencil[256];
++
++    bool fp16_tb;
++    bool flip_fragcoord, flip_derivatives, flip_sprites;
++    float origin_y;
++} PPState;
++
++static inline float pp_outmod(float v, int mod)
++{
++    switch (mod) {
++    case 1:
++        return MIN(MAX(v, 0.0f), 1.0f);
++    case 2:
++        return MAX(v, 0.0f);
++    case 3:
++        return rintf(v);
++    default:
++        return v;
++    }
++}
++
++static float pp_read_scalar_raw(PPQuad *q, const PPInstr *in, int l, int idx)
++{
++    int reg = idx >> 2, comp = idx & 3;
++
++    switch (reg) {
++    case 12:
++        return in->const0[comp];
++    case 13:
++        return in->const1[comp];
++    case 14:
++        return q->tex[l][comp];
++    case 15:
++        return q->unif[l][comp];
++    default:
++        return q->reg[l][reg][comp];
++    }
++}
++
++static float pp_scalar(PPQuad *q, const PPInstr *in, int l, const PPSclSrc *s)
++{
++    float v = pp_read_scalar_raw(q, in, l, s->idx);
++
++    if (s->abs) {
++        v = fabsf(v);
++    }
++    return s->neg ? -v : v;
++}
++
++static void pp_vector(PPQuad *q, const PPInstr *in, int l, const PPVecSrc *s,
++                      float *out)
++{
++    for (int i = 0; i < 4; i++) {
++        float v = pp_read_scalar_raw(q, in, l, s->reg * 4 + s->swz[i]);
++
++        if (s->abs) {
++            v = fabsf(v);
++        }
++        out[i] = s->neg ? -v : v;
++    }
++}
++
++static float pp_alu(int op, float a, float b, bool acc)
++{
++    if (!acc && op < 8) {
++        static const float scale[8] = {
++            1, 2, 4, 8, 1, 0.125f, 0.25f, 0.5f
++        };
++        return a * b * scale[op];
++    }
++    if (!acc) {
++        switch (op) {
++        case 0x08:
++            return a == 0.0f ? 1.0f : 0.0f;
++        case 0x09:
++            return (a != 0.0f && b != 0.0f) ? 1.0f : 0.0f;
++        case 0x0a:
++            return (a != 0.0f || b != 0.0f) ? 1.0f : 0.0f;
++        case 0x0b:
++            return ((a != 0.0f) != (b != 0.0f)) ? 1.0f : 0.0f;
++        case 0x0c:
++            return a != b ? 1.0f : 0.0f;
++        case 0x0d:
++            return a > b ? 1.0f : 0.0f;
++        case 0x0e:
++            return a >= b ? 1.0f : 0.0f;
++        case 0x0f:
++            return a == b ? 1.0f : 0.0f;
++        case 0x10:
++            return fminf(a, b);
++        case 0x11:
++            return fmaxf(a, b);
++        case 0x1f:
++            return a;
++        default:
++            return 0.0f;
++        }
++    }
++    switch (op) {
++    case 0x00:
++        return a + b;
++    case 0x04:
++        return a - floorf(a);
++    case 0x08:
++        return a != b ? 1.0f : 0.0f;
++    case 0x09:
++        return a > b ? 1.0f : 0.0f;
++    case 0x0a:
++        return a >= b ? 1.0f : 0.0f;
++    case 0x0b:
++        return a == b ? 1.0f : 0.0f;
++    case 0x0c:
++        return floorf(a);
++    case 0x0d:
++        return ceilf(a);
++    case 0x0e:
++        return fminf(a, b);
++    case 0x0f:
++        return fmaxf(a, b);
++    case 0x1f:
++        return a;
++    default:
++        return 0.0f;
++    }
++}
++
++static void pp_write_vec(float (*newreg)[PP_NREG][4], int l, int dest,
++                         int mask, const float *v, int mod)
++{
++    if (dest >= 12) {
++        return;
++    }
++    for (int i = 0; i < 4; i++) {
++        if (mask & (1 << i)) {
++            newreg[l][dest][i] = mali_round_f16(pp_outmod(v[i], mod));
++        }
++    }
++}
++
++static void pp_write_scl(float (*newreg)[PP_NREG][4], int l, int idx,
++                         float v, int mod)
++{
++    if ((idx >> 2) >= 12) {
++        return;
++    }
++    newreg[l][idx >> 2][idx & 3] = mali_round_f16(pp_outmod(v, mod));
++}
++
++/* Fetch varying slot @slot for the lane through its weights */
++static void pp_interp_varying(PPState *st, PPQuad *q, int l, int slot,
++                              float *out)
++{
++    PPRsw *r = &st->rsw;
++    int t;
++    float acc[4] = { 0, 0, 0, 0 };
++
++    if (slot < 0 || slot >= 12) {
++        memset(out, 0, 16);
++        return;
++    }
++    t = r->vary_type[slot];
++    for (int k = 0; k < q->nvtx; k++) {
++        uint32_t addr = r->vary_addr + q->vtx[k] * r->vary_stride +
++                        r->vary_off[slot];
++        float v[4] = { 0, 0, 0, 1 };
++        float wgt = q->nvtx == 1 ? 1.0f : q->bary[l][k];
++
++        switch (t) {
++        case 0:
++        case 1: {
++            uint32_t w[4];
++            int n = t == 0 ? 4 : 2;
++
++            mali_read(st->m, addr, w, n * 4);
++            for (int i = 0; i < n; i++) {
++                uint32_t x = le32_to_cpu(w[i]);
++
++                memcpy(&v[i], &x, 4);
++            }
++            break;
++        }
++        case 2:
++        case 3: {
++            uint16_t h[4];
++            int n = t == 2 ? 4 : 2;
++
++            mali_read(st->m, addr, h, n * 2);
++            for (int i = 0; i < n; i++) {
++                v[i] = mali_f16_to_f32(le16_to_cpu(h[i]));
++            }
++            break;
++        }
++        case 4:
++        case 5: {
++            uint16_t h[2];
++
++            mali_read(st->m, addr, h, 4);
++            for (int i = 0; i < 2; i++) {
++                uint16_t x = le16_to_cpu(h[i]);
++
++                v[i] = t == 4 ? MAX((int16_t)x / 32767.0f, -1.0f) :
++                                x / 65535.0f;
++            }
++            break;
++        }
++        default: {
++            uint8_t b[4];
++
++            mali_read(st->m, addr, b, 4);
++            for (int i = 0; i < 4; i++) {
++                v[i] = b[i] / 255.0f;
++            }
++            if (t == 6) {
++                v[3] = 1.0f;
++            }
++            break;
++        }
++        }
++        for (int i = 0; i < 4; i++) {
++            acc[i] += v[i] * wgt;
++        }
++    }
++    memcpy(out, acc, 16);
++}
++
++static void pp_exec_varying(PPState *st, PPQuad *q, const PPInstr *in, int l,
++                            float (*newreg)[PP_NREG][4])
++{
++    float v[4] = { 0, 0, 0, 0 };
++    float cv[4];            /* the value as the sampler sees it */
++    bool vec2_slice = false;
++
++    switch (in->v_type) {
++    case 0: { /* varying (immediate index) */
++        int index = in->v_index;
++        float full[4];
++
++        if (in->v_offvec != 15) {
++            index += (int)pp_read_scalar_raw(q, in, l,
++                                             in->v_offvec * 4 + in->v_offscl);
++        }
++        if (in->v_align == 0) {
++            pp_interp_varying(st, q, l, index >> 2, full);
++            v[0] = v[1] = v[2] = v[3] = full[index & 3];
++        } else if (in->v_align == 1) {
++            int first = in->v_mask ? ctz32(in->v_mask) : 0;
++
++            pp_interp_varying(st, q, l, index >> 1, full);
++            for (int i = 0; i < 2 && first + i < 4; i++) {
++                v[first + i] = full[(index & 1) * 2 + i];
++            }
++            cv[0] = full[(index & 1) * 2];
++            cv[1] = full[(index & 1) * 2 + 1];
++            cv[2] = 0.0f;
++            cv[3] = 1.0f;
++            vec2_slice = true;
++        } else {
++            pp_interp_varying(st, q, l, index, v);
++        }
++        break;
++    }
++    case 1: /* register */
++        pp_vector(q, in, l, &in->v_src, v);
++        break;
++    case 2:
++        switch (in->v_persp) {
++        case 0:
++            pp_interp_varying(st, q, l, in->v_index, v);
++            break;
++        case 1:
++        case 2:
++            pp_vector(q, in, l, &in->v_src, v);
++            break;
++        default:
++            memcpy(v, q->fragcoord[l], 16);
++            break;
++        }
++        break;
++    default:
++        if (in->v_persp) {
++            v[0] = v[1] = v[2] = v[3] = q->front ? 1.0f : 0.0f;
++        } else {
++            v[0] = q->pointcoord[l][0];
++            v[1] = q->pointcoord[l][1];
++            v[2] = 0.0f;
++            v[3] = 1.0f;
++        }
++        break;
++    }
++
++    /* projective divide for texture coordinates */
++    if (in->v_type < 2 && in->v_persp >= 2) {
++        float d = in->v_persp == 2 ? v[2] : v[3];
++
++        if (d != 0.0f) {
++            v[0] /= d;
++            v[1] /= d;
++            if (in->v_persp == 3) {
++                v[2] /= d;
++            }
++        }
++    }
++    if ((in->v_type == 1 && in->v_normalize) ||
++        (in->v_type == 2 && in->v_persp == 2)) {
++        float len = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
++
++        if (len > 0.0f) {
++            v[0] /= len;
++            v[1] /= len;
++            v[2] /= len;
++        }
++    }
++
++    /*
++     * The sampler takes its coordinates from the varying unit, at full
++     * precision, whether or not the value also goes to a register.
++     */
++    if (!vec2_slice) {
++        memcpy(cv, v, 16);
++    } else if (in->v_type < 2 && in->v_persp >= 2) {
++        memcpy(cv, v + (in->v_mask ? ctz32(in->v_mask) : 0), 8);
++    }
++    memcpy(q->coord[l], cv, 16);
++    if (in->v_dest != 15) {
++        pp_write_vec(newreg, l, in->v_dest, in->v_mask, v, 0);
++    }
++}
++
++static void pp_exec_instr(PPState *st, PPQuad *q, const PPInstr *in,
++                          const bool *lanes)
++{
++    /*
++     * The units form a pipeline: a register written by one unit is seen
++     * by the units after it in the same instruction (the varying unit's
++     * result feeds the ALUs, the ALUs feed the combiner, and so on).
++     */
++    float (*nr)[PP_NREG][4] = q->reg;
++    PPRsw *r = &st->rsw;
++
++    if (in->fields & (1 << F_VARYING)) {
++        for (int l = 0; l < 4; l++) {
++            if (lanes[l]) {
++                pp_exec_varying(st, q, in, l, nr);
++            }
++        }
++    }
++
++    if (in->fields & (1 << F_SAMPLER)) {
++        int idx = in->s_index;
++        PPTexDesc *t;
++        float bias[4] = { 0, 0, 0, 0 };
++
++        if (in->s_offset_en) {
++            idx += (int)pp_read_scalar_raw(q, in, 0, in->s_index_off_reg);
++        }
++        if (in->s_lod_bias_en || in->s_explicit_lod) {
++            for (int l = 0; l < 4; l++) {
++                bias[l] = pp_read_scalar_raw(q, in, l, in->s_lod_reg);
++            }
++        }
++        t = pp_get_tex(st->m, r, idx);
++        if (t) {
++            float out[4][4];
++
++            pp_sample_quad(st->m, t, q->coord, in->s_type == 0x1f || t->cube,
++                           bias, in->s_explicit_lod, out);
++            for (int l = 0; l < 4; l++) {
++                for (int i = 0; i < 4; i++) {
++                    q->tex[l][i] = mali_round_f16(out[l][i]);
++                }
++            }
++        } else {
++            memset(q->tex, 0, sizeof(q->tex));
++        }
++    }
++
++    if (in->fields & (1 << F_UNIFORM)) {
++        for (int l = 0; l < 4; l++) {
++            int index = in->u_index;
++            int vec;
++
++            if (!lanes[l]) {
++                continue;
++            }
++            if (in->u_offen) {
++                index += (int)pp_read_scalar_raw(q, in, l, in->u_offreg);
++            }
++            /* the whole vec4 holding the value is fetched */
++            vec = in->u_align == 2 ? index :
++                  in->u_align == 1 ? index >> 1 : index >> 2;
++            if (in->u_source == 3) {
++                if (vec >= 0 && vec < PP_NTEMP) {
++                    memcpy(q->unif[l], st->temp[l][vec], 16);
++                }
++            } else {
++                uint16_t h[4];
++
++                mali_read(st->m, r->uniform_addr + vec * 8, h, 8);
++                for (int i = 0; i < 4; i++) {
++                    q->unif[l][i] = mali_f16_to_f32(le16_to_cpu(h[i]));
++                }
++            }
++        }
++    }
++
++    if (in->fields & (1 << F_VEC4_MUL)) {
++        for (int l = 0; l < 4; l++) {
++            float a[4], b[4], res[4];
++
++            if (!lanes[l]) {
++                continue;
++            }
++            pp_vector(q, in, l, &in->vm_a, a);
++            pp_vector(q, in, l, &in->vm_b, b);
++            for (int i = 0; i < 4; i++) {
++                res[i] = mali_round_f16(pp_outmod(pp_alu(in->vm_op, a[i],
++                                                         b[i], false),
++                                                  in->vm_mod));
++            }
++            memcpy(q->vmul[l], res, 16);
++            pp_write_vec(nr, l, in->vm_dest, in->vm_mask, res, 0);
++        }
++    }
++
++    if (in->fields & (1 << F_FLOAT_MUL)) {
++        for (int l = 0; l < 4; l++) {
++            float res;
++
++            if (!lanes[l]) {
++                continue;
++            }
++            res = pp_alu(in->fm_op, pp_scalar(q, in, l, &in->fm_a),
++                         pp_scalar(q, in, l, &in->fm_b), false);
++            res = mali_round_f16(pp_outmod(res, in->fm_mod));
++            q->fmul[l] = res;
++            if (in->fm_out) {
++                pp_write_scl(nr, l, in->fm_dest, res, 0);
++            }
++        }
++    }
++
++    if (in->fields & (1 << F_VEC4_ACC)) {
++        float a[4][4], b[4][4];
++
++        for (int l = 0; l < 4; l++) {
++            if (in->va_mul_in) {
++                for (int i = 0; i < 4; i++) {
++                    float v = q->vmul[l][in->va_a.swz[i]];
++
++                    if (in->va_a.abs) {
++                        v = fabsf(v);
++                    }
++                    a[l][i] = in->va_a.neg ? -v : v;
++                }
++            } else {
++                pp_vector(q, in, l, &in->va_a, a[l]);
++            }
++            pp_vector(q, in, l, &in->va_b, b[l]);
++        }
++        for (int l = 0; l < 4; l++) {
++            float res[4];
++
++            if (!lanes[l]) {
++                continue;
++            }
++            for (int i = 0; i < 4; i++) {
++                switch (in->va_op) {
++                case 0x10:
++                    res[i] = a[l][0] + a[l][1] + a[l][2];
++                    break;
++                case 0x11:
++                    res[i] = a[l][0] + a[l][1] + a[l][2] + a[l][3];
++                    break;
++                case 0x14: { /* dFdx */
++                    int row = l & 2;
++
++                    res[i] = a[row + 1][i] - a[row][i];
++                    break;
++                }
++                case 0x15: { /* dFdy */
++                    int col = l & 1;
++                    float d = a[2 + col][i] - a[col][i];
++
++                    res[i] = st->flip_derivatives ? -d : d;
++                    break;
++                }
++                case 0x17:
++                    res[i] = q->fmul[l] != 0.0f ? a[l][i] : b[l][i];
++                    break;
++                default:
++                    res[i] = pp_alu(in->va_op, a[l][i], b[l][i], true);
++                    break;
++                }
++            }
++            pp_write_vec(nr, l, in->va_dest, in->va_mask, res, in->va_mod);
++        }
++    }
++
++    if (in->fields & (1 << F_FLOAT_ACC)) {
++        float a[4], b[4];
++
++        for (int l = 0; l < 4; l++) {
++            if (in->fa_mul_in) {
++                a[l] = q->fmul[l];
++                if (in->fa_a.abs) {
++                    a[l] = fabsf(a[l]);
++                }
++                if (in->fa_a.neg) {
++                    a[l] = -a[l];
++                }
++            } else {
++                a[l] = pp_scalar(q, in, l, &in->fa_a);
++            }
++            b[l] = pp_scalar(q, in, l, &in->fa_b);
++        }
++        for (int l = 0; l < 4; l++) {
++            float res;
++
++            if (!lanes[l]) {
++                continue;
++            }
++            switch (in->fa_op) {
++            case 0x14:
++                res = a[(l & 2) + 1] - a[l & 2];
++                break;
++            case 0x15:
++                res = a[2 + (l & 1)] - a[l & 1];
++                if (st->flip_derivatives) {
++                    res = -res;
++                }
++                break;
++            case 0x17:
++                res = q->fmul[l] != 0.0f ? a[l] : b[l];
++                break;
++            default:
++                res = pp_alu(in->fa_op, a[l], b[l], true);
++                break;
++            }
++            if (in->fa_out) {
++                pp_write_scl(nr, l, in->fa_dest, res, in->fa_mod);
++            }
++        }
++    }
++
++    if (in->fields & (1 << F_COMBINE)) {
++        for (int l = 0; l < 4; l++) {
++            if (!lanes[l]) {
++                continue;
++            }
++            if (in->c_dest_vec && in->c_src_vec) {
++                float s = pp_scalar(q, in, l, &in->c_a), v[4];
++
++                pp_vector(q, in, l, &in->c_vsrc, v);
++                for (int i = 0; i < 4; i++) {
++                    v[i] *= s;
++                }
++                pp_write_vec(nr, l, in->c_dest, in->c_mask, v, 0);
++            } else if (!in->c_dest_vec && in->c_src_vec) {
++                /* atan_pt2: not modelled */
++                pp_write_scl(nr, l, in->c_dest, 0.0f, in->c_mod);
++            } else {
++                float a = pp_scalar(q, in, l, &in->c_a), res;
++
++                switch (in->c_op) {
++                case 0:
++                    res = 1.0f / a;
++                    break;
++                case 1:
++                    res = a;
++                    break;
++                case 2:
++                    res = sqrtf(a);
++                    break;
++                case 3:
++                    res = 1.0f / sqrtf(a);
++                    break;
++                case 4:
++                    res = exp2f(a);
++                    break;
++                case 5:
++                    res = log2f(a);
++                    break;
++                case 6:
++                    res = sinf(a * 2.0f * (float)M_PI);
++                    break;
++                case 7:
++                    res = cosf(a * 2.0f * (float)M_PI);
++                    break;
++                case 8:
++                    res = atanf(a);
++                    break;
++                case 9:
++                    res = atan2f(a, pp_scalar(q, in, l, &in->c_b));
++                    break;
++                default:
++                    res = 0.0f;
++                    break;
++                }
++                if (in->c_dest_vec) {
++                    float v[4] = { res, res, res, res };
++
++                    pp_write_vec(nr, l, in->c_dest, in->c_mask, v, 0);
++                } else {
++                    pp_write_scl(nr, l, in->c_dest, res, in->c_mod);
++                }
++            }
++        }
++    }
++
++    if (in->fields & (1 << F_TEMP_WRITE)) {
++        for (int l = 0; l < 4; l++) {
++            if (!lanes[l]) {
++                continue;
++            }
++            if (in->t_fb_read) {
++                int i = q->tile_pix[l];
++                float v[4];
++
++                if (in->t_fb_color) {
++                    memcpy(v, st->color[i], 16);
++                } else {
++                    v[0] = v[1] = v[2] = v[3] = st->depth[i] / 16777215.0f;
++                }
++                pp_write_vec(nr, l, in->t_fb_dest, 0xf, v, 0);
++            } else {
++                int index = in->t_index, vec;
++
++                if (in->t_offen) {
++                    index += (int)pp_read_scalar_raw(q, in, l, in->t_offreg);
++                }
++                vec = in->t_align == 2 ? index :
++                      in->t_align == 1 ? index >> 1 : index >> 2;
++                if (vec >= 0 && vec < PP_NTEMP) {
++                    if (in->t_align == 0) {
++                        st->temp[l][vec][index & 3] =
++                            pp_read_scalar_raw(q, in, l, in->t_source);
++                    } else {
++                        for (int i = 0; i < 4; i++) {
++                            st->temp[l][vec][i] = pp_read_scalar_raw(
++                                q, in, l, (in->t_source & ~3) + i);
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++}
++
++/* Run the shader for the quad until every lane stopped */
++static void pp_run_shader(PPState *st, PPQuad *q)
++{
++    PPProgram *p = st->rsw.prog;
++    int guard = 0;
++
++    for (int l = 0; l < 4; l++) {
++        q->pc[l] = 0;
++        q->active[l] = p && p->n > 0;
++        q->killed[l] = false;
++    }
++    if (!p || !p->n) {
++        return;
++    }
++
++    while (guard++ < 100000) {
++        int pc = INT_MAX;
++        bool lanes[4];
++        const PPInstr *in;
++
++        for (int l = 0; l < 4; l++) {
++            if (q->active[l] && q->pc[l] < pc) {
++                pc = q->pc[l];
++            }
++        }
++        if (pc == INT_MAX) {
++            break;
++        }
++        if (pc >= p->n) {
++            for (int l = 0; l < 4; l++) {
++                q->active[l] = false;
++            }
++            break;
++        }
++        in = &p->in[pc];
++        for (int l = 0; l < 4; l++) {
++            lanes[l] = q->active[l] && q->pc[l] == pc;
++        }
++        pp_exec_instr(st, q, in, lanes);
++
++        for (int l = 0; l < 4; l++) {
++            int next = pc + 1;
++
++            if (!lanes[l]) {
++                continue;
++            }
++            if (in->fields & (1 << F_BRANCH)) {
++                if (in->b_discard) {
++                    q->killed[l] = true;
++                    q->active[l] = false;
++                    continue;
++                } else {
++                    float a = pp_read_scalar_raw(q, in, l, in->b_a.idx);
++                    float b = pp_read_scalar_raw(q, in, l, in->b_b.idx);
++                    bool take = (in->b_lt && a < b) || (in->b_eq && a == b) ||
++                                (in->b_gt && a > b);
++
++                    if (take) {
++                        next = in->b_target_idx;
++                    }
++                }
++            }
++            if (in->stop && next == pc + 1) {
++                q->active[l] = false;
++            }
++            q->pc[l] = next;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Per-fragment operations                                             */
++
++static bool pp_compare(int func, uint32_t a, uint32_t b)
++{
++    switch (func) {
++    case 0:
++        return false;
++    case 1:
++        return a < b;
++    case 2:
++        return a == b;
++    case 3:
++        return a <= b;
++    case 4:
++        return a > b;
++    case 5:
++        return a != b;
++    case 6:
++        return a >= b;
++    default:
++        return true;
++    }
++}
++
++static uint8_t pp_stencil_op(int op, uint8_t s, uint8_t ref)
++{
++    switch (op) {
++    case 1:
++        return ref;
++    case 2:
++        return 0;
++    case 3:
++        return ~s;
++    case 4:
++        return s + 1;
++    case 5:
++        return s - 1;
++    case 6:
++        return s == 255 ? 255 : s + 1;
++    case 7:
++        return s == 0 ? 0 : s - 1;
++    default:
++        return s;
++    }
++}
++
++static float pp_blend_factor(int f, bool alpha_only, const float *src,
++                             const float *src1, const float *dst,
++                             const float *cst, int ch)
++{
++    int sel = f & 7;
++    bool inv = f & 8;
++    bool use_alpha = alpha_only || (f & 16);
++    int c = use_alpha ? 3 : ch;
++    float v;
++
++    switch (sel) {
++    case 0:
++        v = src[c];
++        break;
++    case 1:
++        v = dst[c];
++        break;
++    case 2:
++        v = cst[c];
++        break;
++    case 3:
++        v = 0.0f;
++        break;
++    case 4:
++        v = ch == 3 ? 1.0f : MIN(src[3], 1.0f - dst[3]);
++        break;
++    case 5:
++        v = src1[c];
++        break;
++    default:
++        v = 0.0f;
++        break;
++    }
++    return inv ? 1.0f - v : v;
++}
++
++static float pp_blend_eq(int func, float s, float sf, float d, float df)
++{
++    switch (func) {
++    case 0:
++        return s * sf - d * df;
++    case 1:
++        return d * df - s * sf;
++    case 4:
++        return MIN(s * sf + d * df, d);
++    case 5:
++        return MAX(s * sf + d * df, d);
++    default:
++        return s * sf + d * df;
++    }
++}
++
++static float pp_quantize(PPState *st, float v)
++{
++    v = MIN(MAX(v, 0.0f), 1.0f);
++    if (st->fp16_tb) {
++        return mali_round_f16(v);
++    }
++    return rintf(v * 255.0f) / 255.0f;
++}
++
++static uint8_t pp_logicop(int op, uint8_t s, uint8_t d)
++{
++    switch (op) {
++    case 0: return 0;
++    case 1: return ~(s | d);
++    case 2: return ~s & d;
++    case 3: return ~s;
++    case 4: return s & ~d;
++    case 5: return ~d;
++    case 6: return s ^ d;
++    case 7: return ~(s & d);
++    case 8: return s & d;
++    case 9: return ~(s ^ d);
++    case 10: return d;
++    case 11: return ~s | d;
++    case 12: return s;
++    case 13: return s | ~d;
++    case 14: return s | d;
++    default: return 0xff;
++    }
++}
++
++/*
++ * Depth, stencil, alpha test and blending for one covered, surviving
++ * fragment.  @z is the 24 bit depth.
++ */
++static void pp_output_fragment(PPState *st, PPQuad *q, int l, int px, int py,
++                               uint32_t z, bool depth_only_test)
++{
++    PPRsw *r = &st->rsw;
++    int i = py * 16 + px;
++    int frag_reg = rsw_bits(r, 8, 16, 4);
++    const float *col = q->reg[l][frag_reg];
++    float src[4], src1[4];
++    bool front = q->front;
++    uint32_t sten = r->w[front ? 5 : 6];
++    int sfunc = sten & 7, sref = (sten >> 16) & 0xff;
++    int smask = (sten >> 24) & 0xff;
++    int wmask = (r->w[7] >> (front ? 0 : 8)) & 0xff;
++    uint8_t s = st->stencil[i];
++    bool spass, zpass;
++    int zfunc = rsw_bits(r, 3, 1, 3);
++
++    for (int c = 0; c < 4; c++) {
++        src[c] = MIN(MAX(col[c], 0.0f), 1.0f);
++        src1[c] = MIN(MAX(q->reg[l][rsw_bits(r, 13, 28, 4)][c], 0.0f), 1.0f);
++    }
++
++    /* alpha test */
++    {
++        int afunc = rsw_bits(r, 8, 0, 3);
++        uint32_t aref = rsw_bits(r, 7, 16, 8);
++        uint32_t a8 = (uint32_t)rintf(src[3] * 255.0f);
++
++        if (!pp_compare(afunc, a8, aref)) {
++            return;
++        }
++    }
++
++    /* fragment shader writing depth (and stencil, for reloads) */
++    if (r->w[3] & (1 << 11)) {
++        const float *dr = q->reg[l][rsw_bits(r, 3, 6, 4)];
++
++        if (r->w[3] & (1 << 10)) {
++            uint32_t b0 = (uint32_t)rintf(MIN(MAX(dr[0], 0.0f), 1.0f) * 255);
++            uint32_t b1 = (uint32_t)rintf(MIN(MAX(dr[1], 0.0f), 1.0f) * 255);
++            uint32_t b2 = (uint32_t)rintf(MIN(MAX(dr[2], 0.0f), 1.0f) * 255);
++
++            z = b0 | (b1 << 8) | (b2 << 16);
++        } else {
++            z = (uint32_t)(MIN(MAX(dr[0], 0.0f), 1.0f) * 16777215.0f);
++        }
++    }
++    if ((r->w[3] & (1 << 12)) && (r->w[3] & (1 << 10))) {
++        const float *dr = q->reg[l][rsw_bits(r, 3, 6, 4)];
++
++        sref = (int)rintf(MIN(MAX(dr[3], 0.0f), 1.0f) * 255);
++    }
++
++    spass = pp_compare(sfunc, sref & smask, s & smask);
++    if (!spass) {
++        st->stencil[i] = (s & ~wmask) |
++                         (pp_stencil_op((sten >> 3) & 7, s, sref) & wmask);
++        return;
++    }
++    zpass = pp_compare(zfunc, z, st->depth[i]);
++    if (!zpass) {
++        st->stencil[i] = (s & ~wmask) |
++                         (pp_stencil_op((sten >> 6) & 7, s, sref) & wmask);
++        return;
++    }
++    st->stencil[i] = (s & ~wmask) |
++                     (pp_stencil_op((sten >> 9) & 7, s, sref) & wmask);
++    if (r->w[3] & 1) {
++        st->depth[i] = z;
++    }
++    if (depth_only_test) {
++        return;
++    }
++
++    /* blending */
++    {
++        int func_rgb = rsw_bits(r, 2, 0, 3), func_a = rsw_bits(r, 2, 3, 3);
++        int cmask = rsw_bits(r, 2, 28, 4);
++        float *dst = st->color[i];
++        float out[4];
++        float cst[4] = {
++            rsw_bits(r, 1, 0, 8) / 255.0f, rsw_bits(r, 0, 16, 8) / 255.0f,
++            rsw_bits(r, 0, 0, 8) / 255.0f, rsw_bits(r, 1, 16, 8) / 255.0f,
++        };
++
++        if (func_rgb == 3) {
++            int op = rsw_bits(r, 2, 6, 4);
++            int opa = rsw_bits(r, 2, 16, 4);
++
++            for (int c = 0; c < 4; c++) {
++                uint8_t sv = rintf(src[c] * 255), dv = rintf(dst[c] * 255);
++
++                out[c] = pp_logicop(c == 3 ? opa : op, sv, dv) / 255.0f;
++            }
++        } else {
++            int sf_rgb = rsw_bits(r, 2, 6, 5), df_rgb = rsw_bits(r, 2, 11, 5);
++            int sf_a = rsw_bits(r, 2, 16, 4) | 16;
++            int df_a = rsw_bits(r, 2, 20, 4) | 16;
++
++            for (int c = 0; c < 3; c++) {
++                float sfv = pp_blend_factor(sf_rgb, false, src, src1, dst,
++                                            cst, c);
++                float dfv = pp_blend_factor(df_rgb, false, src, src1, dst,
++                                            cst, c);
++
++                out[c] = pp_blend_eq(func_rgb, src[c], sfv, dst[c], dfv);
++            }
++            {
++                float sfv = pp_blend_factor(sf_a, true, src, src1, dst, cst, 3);
++                float dfv = pp_blend_factor(df_a, true, src, src1, dst, cst, 3);
++
++                out[3] = pp_blend_eq(func_a, src[3], sfv, dst[3], dfv);
++            }
++        }
++        for (int c = 0; c < 4; c++) {
++            if (cmask & (1 << c)) {
++                dst[c] = pp_quantize(st, out[c]);
++            }
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Rasterisation                                                       */
++
++typedef struct PPVert {
++    float x, y, z, w;       /* window coordinates, w = 1 / clip w */
++} PPVert;
++
++static void pp_read_vert(PPState *st, uint32_t idx, PPVert *v)
++{
++    float f[4];
++
++    mali_read(st->m, st->vbase + idx * 16, f, 16);
++    for (int i = 0; i < 4; i++) {
++        uint32_t x;
++
++        memcpy(&x, &f[i], 4);
++        x = le32_to_cpu(x);
++        memcpy(&f[i], &x, 4);
++    }
++    v->x = f[0];
++    v->y = f[1];
++    v->z = f[2];
++    v->w = f[3];
++}
++
++/* Fill in fragcoord for the four lanes of the quad at (qx, qy) */
++static void pp_quad_coords(PPState *st, PPQuad *q, int qx, int qy)
++{
++    for (int l = 0; l < 4; l++) {
++        float x = qx + (l & 1) + 0.5f, y = qy + (l >> 1) + 0.5f;
++
++        q->fragcoord[l][0] = x;
++        q->fragcoord[l][1] = st->flip_fragcoord ? st->origin_y - y : y;
++    }
++}
++
++/*
++ * Shade the quads of the tile covered by a primitive.  @cov returns the
++ * coverage of pixel (x, y) in window coordinates; @setup fills in the
++ * interpolation weights and depth for a lane.
++ */
++typedef bool (*PPCoverFn)(void *opaque, float x, float y);
++typedef void (*PPSetupFn)(void *opaque, PPQuad *q, int l, float x, float y,
++                          float *z);
++
++static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
++                          PPCoverFn cover, PPSetupFn setup, void *opaque,
++                          PPQuad *q, float zslope)
++{
++    PPRsw *r = &st->rsw;
++    int tx0 = st->tile_x * 16, ty0 = st->tile_y * 16;
++    bool early_z;
++    float zoff;
++
++    x0 = MAX(MAX(x0, tx0), st->clip[0]);
++    x1 = MIN(MIN(x1, tx0 + 16), st->clip[1]);
++    y0 = MAX(MAX(y0, ty0), st->clip[2]);
++    y1 = MIN(MIN(y1, ty0 + 16), st->clip[3]);
++    if (x0 >= x1 || y0 >= y1) {
++        return;
++    }
++
++    /* polygon offset */
++    {
++        int scale = (int8_t)rsw_bits(r, 3, 16, 8);
++        int units = (int8_t)rsw_bits(r, 3, 24, 8);
++
++        zoff = zslope * scale / 4.0f + units / 2.0f / 16777215.0f;
++    }
++
++    /* testing depth before shading gives the same result in these cases */
++    early_z = (r->w[13] & (1 << 9)) && !(r->w[3] & (1 << 11)) &&
++              rsw_bits(r, 8, 0, 3) == 7 &&
++              (r->w[5] & 0xff8) == 0 && (r->w[6] & 0xff8) == 0;
++
++    for (int qy = y0 & ~1; qy < y1; qy += 2) {
++        for (int qx = x0 & ~1; qx < x1; qx += 2) {
++            uint32_t z24[4];
++            bool any = false;
++
++            pp_quad_coords(st, q, qx, qy);
++            for (int l = 0; l < 4; l++) {
++                int px = qx + (l & 1), py = qy + (l >> 1);
++                float fx = px + 0.5f, fy = py + 0.5f, z;
++
++                q->tile_pix[l] = ((py - ty0) & 15) * 16 + ((px - tx0) & 15);
++                q->covered[l] = px >= x0 && px < x1 && py >= y0 && py < y1 &&
++                                cover(opaque, fx, fy);
++                setup(opaque, q, l, fx, fy, &z);
++                z += zoff;
++                q->fragcoord[l][2] = z;
++                /* depth range clipping */
++                if (!(r->w[3] & (1 << 4)) &&
++                    z < rsw_bits(r, 4, 0, 16) / 65535.0f) {
++                    q->covered[l] = false;
++                }
++                if (!(r->w[3] & (1 << 5)) &&
++                    z > rsw_bits(r, 4, 16, 16) / 65535.0f) {
++                    q->covered[l] = false;
++                }
++                z = MIN(MAX(z, 0.0f), 1.0f);
++                z24[l] = (uint32_t)(z * 16777215.0f + 0.5f);
++                if (q->covered[l] && early_z) {
++                    int i = (py - ty0) * 16 + (px - tx0);
++
++                    if (!pp_compare(rsw_bits(r, 3, 1, 3), z24[l],
++                                    st->depth[i])) {
++                        q->covered[l] = false;
++                    }
++                }
++                any |= q->covered[l];
++            }
++            if (!any) {
++                continue;
++            }
++            pp_run_shader(st, q);
++            for (int l = 0; l < 4; l++) {
++                if (q->covered[l] && !q->killed[l]) {
++                    pp_output_fragment(st, q, l, qx + (l & 1) - tx0,
++                                       qy + (l >> 1) - ty0, z24[l], false);
++                }
++            }
++        }
++    }
++}
++
++typedef struct PPTri {
++    PPVert v[3];
++    int64_t ex[3], ey[3], ec[3];    /* edge functions, 8 subpixel bits */
++    bool tl[3];
++    float area;
++    float dzdx, dzdy;
++} PPTri;
++
++static int64_t pp_fix(float v)
++{
++    return (int64_t)llrintf(v * 256.0f);
++}
++
++static bool pp_tri_cover(void *opaque, float x, float y)
++{
++    PPTri *t = opaque;
++    int64_t X = pp_fix(x), Y = pp_fix(y);
++
++    for (int e = 0; e < 3; e++) {
++        int64_t d = t->ex[e] * Y + t->ey[e] * X + t->ec[e];
++
++        if (d < 0 || (d == 0 && !t->tl[e])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void pp_tri_setup(void *opaque, PPQuad *q, int l, float x, float y,
++                         float *z)
++{
++    PPTri *t = opaque;
++    const PPVert *a = &t->v[0], *b = &t->v[1], *c = &t->v[2];
++    float l1 = ((x - a->x) * (c->y - a->y) - (y - a->y) * (c->x - a->x)) /
++               t->area;
++    float l2 = ((b->x - a->x) * (y - a->y) - (b->y - a->y) * (x - a->x)) /
++               t->area;
++    float l0 = 1.0f - l1 - l2;
++    float p0 = l0 * a->w, p1 = l1 * b->w, p2 = l2 * c->w;
++    float sum = p0 + p1 + p2;
++
++    *z = l0 * a->z + l1 * b->z + l2 * c->z;
++    if (sum != 0.0f) {
++        q->bary[l][0] = p0 / sum;
++        q->bary[l][1] = p1 / sum;
++        q->bary[l][2] = p2 / sum;
++        q->fragcoord[l][3] = 1.0f / sum;
++    } else {
++        q->bary[l][0] = l0;
++        q->bary[l][1] = l1;
++        q->bary[l][2] = l2;
++        q->fragcoord[l][3] = 1.0f;
++    }
++}
++
++/*
++ * Set up edge functions so that the inside is non-negative whatever the
++ * winding; the first triangle's barycentrics are kept for interpolation.
++ */
++static void pp_tri_edges(PPTri *t, const PPVert *a, const PPVert *b,
++                         const PPVert *c)
++{
++    const PPVert *v[3] = { a, b, c };
++    int64_t X[3], Y[3];
++    int64_t area;
++
++    for (int i = 0; i < 3; i++) {
++        X[i] = pp_fix(v[i]->x);
++        Y[i] = pp_fix(v[i]->y);
++    }
++    area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
++    for (int e = 0; e < 3; e++) {
++        int i = (e + 1) % 3, j = (e + 2) % 3;
++        /* edge from i to j; inside = same side as vertex e */
++        int64_t ex = X[j] - X[i], ey = -(Y[j] - Y[i]);
++
++        if (area < 0) {
++            ex = -ex;
++            ey = -ey;
++        }
++        t->ex[e] = ex;
++        t->ey[e] = ey;
++        t->ec[e] = -(ex * Y[i] + ey * X[i]);
++        /*
++         * Top-left rule in a y-down raster: the inside lies to the right
++         * of left edges (ey > 0) and below horizontal top edges.
++         */
++        t->tl[e] = (ey == 0) ? (ex > 0) : (ey > 0);
++    }
++}
++
++static void pp_triangle(PPState *st, PPQuad *q, uint32_t i0, uint32_t i1,
++                        uint32_t i2, bool rect)
++{
++    PPRsw *r = &st->rsw;
++    PPTri t;
++    float minx, maxx, miny, maxy;
++    bool ccw;
++
++    pp_read_vert(st, i0, &t.v[0]);
++    pp_read_vert(st, i1, &t.v[1]);
++    pp_read_vert(st, i2, &t.v[2]);
++    t.area = (t.v[1].x - t.v[0].x) * (t.v[2].y - t.v[0].y) -
++             (t.v[2].x - t.v[0].x) * (t.v[1].y - t.v[0].y);
++    if (t.area == 0.0f || !isfinite(t.area)) {
++        return;
++    }
++    ccw = t.area < 0.0f;       /* y grows downwards */
++    q->front = ccw == !!(r->w[14] & (1 << 12));
++    q->vtx[0] = i0;
++    q->vtx[1] = i1;
++    q->vtx[2] = i2;
++    q->nvtx = 3;
++
++    {
++        float dz1 = t.v[1].z - t.v[0].z, dz2 = t.v[2].z - t.v[0].z;
++
++        t.dzdx = (dz1 * (t.v[2].y - t.v[0].y) - dz2 * (t.v[1].y - t.v[0].y)) /
++                 t.area;
++        t.dzdy = (dz2 * (t.v[1].x - t.v[0].x) - dz1 * (t.v[2].x - t.v[0].x)) /
++                 t.area;
++    }
++
++    if (!rect) {
++        pp_tri_edges(&t, &t.v[0], &t.v[1], &t.v[2]);
++        minx = MIN(MIN(t.v[0].x, t.v[1].x), t.v[2].x);
++        maxx = MAX(MAX(t.v[0].x, t.v[1].x), t.v[2].x);
++        miny = MIN(MIN(t.v[0].y, t.v[1].y), t.v[2].y);
++        maxy = MAX(MAX(t.v[0].y, t.v[1].y), t.v[2].y);
++        pp_shade_prim(st, (int)floorf(minx), (int)ceilf(maxx) + 1,
++                      (int)floorf(miny), (int)ceilf(maxy) + 1,
++                      pp_tri_cover, pp_tri_setup, &t, q,
++                      MAX(fabsf(t.dzdx), fabsf(t.dzdy)));
++    } else {
++        /* parallelogram v0, v1, v2, v0 + v2 - v1, as two triangles */
++        PPVert d = {
++            t.v[0].x + t.v[2].x - t.v[1].x, t.v[0].y + t.v[2].y - t.v[1].y,
++            t.v[0].z + t.v[2].z - t.v[1].z, t.v[0].w,
++        };
++        PPTri half = t;
++
++        minx = MIN(MIN(t.v[0].x, t.v[1].x), MIN(t.v[2].x, d.x));
++        maxx = MAX(MAX(t.v[0].x, t.v[1].x), MAX(t.v[2].x, d.x));
++        miny = MIN(MIN(t.v[0].y, t.v[1].y), MIN(t.v[2].y, d.y));
++        maxy = MAX(MAX(t.v[0].y, t.v[1].y), MAX(t.v[2].y, d.y));
++        pp_tri_edges(&half, &t.v[0], &t.v[1], &t.v[2]);
++        pp_shade_prim(st, (int)floorf(minx), (int)ceilf(maxx) + 1,
++                      (int)floorf(miny), (int)ceilf(maxy) + 1,
++                      pp_tri_cover, pp_tri_setup, &half, q, 0);
++        /*
++         * Second half: its own edges, but interpolation keeps using the
++         * barycentrics of v0, v1, v2.  The fill rule gives the shared
++         * edge to exactly one of the halves.
++         */
++        half = t;
++        pp_tri_edges(&half, &t.v[0], &t.v[2], &d);
++        pp_shade_prim(st, (int)floorf(minx), (int)ceilf(maxx) + 1,
++                      (int)floorf(miny), (int)ceilf(maxy) + 1,
++                      pp_tri_cover, pp_tri_setup, &half, q, 0);
++    }
++}
++
++typedef struct PPPoint {
++    PPVert v;
++    float size;
++    bool flip;
++} PPPoint;
++
++static bool pp_point_cover(void *opaque, float x, float y)
++{
++    PPPoint *p = opaque;
++    float h = p->size / 2;
++
++    return x >= p->v.x - h && x < p->v.x + h &&
++           y >= p->v.y - h && y < p->v.y + h;
++}
++
++static void pp_point_setup(void *opaque, PPQuad *q, int l, float x, float y,
++                           float *z)
++{
++    PPPoint *p = opaque;
++    float h = p->size / 2;
++
++    *z = p->v.z;
++    q->bary[l][0] = 1.0f;
++    q->bary[l][1] = q->bary[l][2] = 0.0f;
++    q->fragcoord[l][3] = p->v.w != 0.0f ? 1.0f / p->v.w : 1.0f;
++    q->pointcoord[l][0] = (x - (p->v.x - h)) / p->size;
++    q->pointcoord[l][1] = (y - (p->v.y - h)) / p->size;
++    if (p->flip) {
++        q->pointcoord[l][1] = 1.0f - q->pointcoord[l][1];
++    }
++}
++
++static void pp_point(PPState *st, PPQuad *q, uint32_t idx, float size)
++{
++    PPPoint p;
++
++    pp_read_vert(st, idx, &p.v);
++    p.size = size;
++    p.flip = st->flip_sprites;
++    q->front = true;
++    q->vtx[0] = idx;
++    q->nvtx = 1;
++    pp_shade_prim(st, (int)floorf(p.v.x - size / 2),
++                  (int)ceilf(p.v.x + size / 2),
++                  (int)floorf(p.v.y - size / 2), (int)ceilf(p.v.y + size / 2),
++                  pp_point_cover, pp_point_setup, &p, q, 0);
++}
++
++typedef struct PPLine {
++    PPVert a, b;
++    float dx, dy, len2, hw;
++    bool xmajor;
++} PPLine;
++
++/*
++ * Non-antialiased lines as in GL: along the major axis each pixel
++ * column (or row) whose centre lies within the segment gets the pixels
++ * within half the width of the line in the minor direction.
++ */
++static bool pp_line_cover(void *opaque, float x, float y)
++{
++    PPLine *ln = opaque;
++    float t, m;
++
++    if (ln->xmajor) {
++        t = (x - ln->a.x) / ln->dx;
++        m = y - (ln->a.y + t * ln->dy);
++    } else {
++        t = (y - ln->a.y) / ln->dy;
++        m = x - (ln->a.x + t * ln->dx);
++    }
++    return t >= 0.0f && t < 1.0f && m >= -ln->hw && m < ln->hw;
++}
++
++static void pp_line_setup(void *opaque, PPQuad *q, int l, float x, float y,
++                          float *z)
++{
++    PPLine *ln = opaque;
++    float t = ((x - ln->a.x) * ln->dx + (y - ln->a.y) * ln->dy) / ln->len2;
++    float p0, p1, sum;
++
++    t = MIN(MAX(t, 0.0f), 1.0f);
++    *z = ln->a.z + (ln->b.z - ln->a.z) * t;
++    p0 = (1.0f - t) * ln->a.w;
++    p1 = t * ln->b.w;
++    sum = p0 + p1;
++    if (sum == 0.0f) {
++        sum = 1.0f;
++    }
++    q->bary[l][0] = p0 / sum;
++    q->bary[l][1] = p1 / sum;
++    q->bary[l][2] = 0.0f;
++    q->fragcoord[l][3] = 1.0f / sum;
++}
++
++static void pp_line(PPState *st, PPQuad *q, uint32_t i0, uint32_t i1,
++                    float width)
++{
++    PPLine ln;
++    float minx, maxx, miny, maxy;
++
++    pp_read_vert(st, i0, &ln.a);
++    pp_read_vert(st, i1, &ln.b);
++    ln.dx = ln.b.x - ln.a.x;
++    ln.dy = ln.b.y - ln.a.y;
++    ln.len2 = ln.dx * ln.dx + ln.dy * ln.dy;
++    if (ln.len2 == 0.0f) {
++        return;
++    }
++    ln.hw = MAX(rintf(width), 1.0f) / 2;
++    ln.xmajor = fabsf(ln.dx) >= fabsf(ln.dy);
++    q->front = true;
++    q->vtx[0] = i0;
++    q->vtx[1] = i1;
++    q->vtx[2] = i1;
++    q->nvtx = 2;
++    minx = MIN(ln.a.x, ln.b.x) - ln.hw;
++    maxx = MAX(ln.a.x, ln.b.x) + ln.hw;
++    miny = MIN(ln.a.y, ln.b.y) - ln.hw;
++    maxy = MAX(ln.a.y, ln.b.y) + ln.hw;
++    pp_shade_prim(st, (int)floorf(minx), (int)ceilf(maxx) + 1,
++                  (int)floorf(miny), (int)ceilf(maxy) + 1,
++                  pp_line_cover, pp_line_setup, &ln, q, 0);
++}
++
++/* ------------------------------------------------------------------ */
++/* Tiles                                                               */
++
++static void pp_tile_begin(PPState *st, int tx, int ty)
++{
++    uint32_t *f = st->job->frame;
++    float clear[4];
++    uint32_t cz = f[4] & 0xffffff;
++    uint8_t cs = f[5] & 0xff;
++
++    if (st->fp16_tb) {
++        clear[0] = mali_f16_to_f32(f[6] & 0xffff);
++        clear[1] = mali_f16_to_f32(f[6] >> 16);
++        clear[2] = mali_f16_to_f32(f[7] & 0xffff);
++        clear[3] = mali_f16_to_f32(f[7] >> 16);
++    } else {
++        for (int c = 0; c < 4; c++) {
++            clear[c] = ((f[6] >> (8 * c)) & 0xff) / 255.0f;
++        }
++    }
++    for (int i = 0; i < 256; i++) {
++        memcpy(st->color[i], clear, 16);
++        st->depth[i] = cz;
++        st->stencil[i] = cs;
++    }
++    st->tile_x = tx;
++    st->tile_y = ty;
++    st->tile_active = true;
++}
++
++static int pp_pixel_bpp(uint32_t fmt)
++{
++    switch (fmt) {
++    case 0x04:
++        return 1;
++    case 0x00: case 0x01: case 0x02: case 0x05: case 0x07: case 0x0e:
++        return 2;
++    case 0x06:
++        return 8;
++    default:
++        return 4;
++    }
++}
++
++static uint8_t un8(float v)
++{
++    return (uint8_t)rintf(MIN(MAX(v, 0.0f), 1.0f) * 255.0f);
++}
++
++static uint32_t unn(float v, int bits)
++{
++    return (uint32_t)rintf(MIN(MAX(v, 0.0f), 1.0f) * ((1 << bits) - 1));
++}
++
++static void pp_pack_pixel(PPState *st, const uint32_t *wb, int i, uint8_t *out)
++{
++    uint32_t fmt = wb[2];
++    bool swap = wb[6] & 4;
++    float c[4];
++
++    memcpy(c, st->color[i], 16);
++    if (swap) {
++        float t = c[0];
++
++        c[0] = c[2];
++        c[2] = t;
++    }
++    /* c is now in the memory order B, G, R, A of the formats below */
++    switch (fmt) {
++    case 0x00: /* B5G6R5 */
++        stw_le_p(out, unn(c[2], 5) | (unn(c[1], 6) << 5) |
++                 (unn(c[0], 5) << 11));
++        break;
++    case 0x01: /* B5G5R5A1 */
++        stw_le_p(out, unn(c[2], 5) | (unn(c[1], 5) << 5) |
++                 (unn(c[0], 5) << 10) | (unn(c[3], 1) << 15));
++        break;
++    case 0x02: /* B4G4R4A4 */
++        stw_le_p(out, unn(c[2], 4) | (unn(c[1], 4) << 4) |
++                 (unn(c[0], 4) << 8) | (unn(c[3], 4) << 12));
++        break;
++    case 0x03: /* B8G8R8A8 */
++        out[0] = un8(c[2]);
++        out[1] = un8(c[1]);
++        out[2] = un8(c[0]);
++        out[3] = un8(c[3]);
++        break;
++    case 0x04: /* B8 */
++        out[0] = un8(c[2]);
++        break;
++    case 0x05: /* G8B8 */
++        out[0] = un8(c[2]);
++        out[1] = un8(c[1]);
++        break;
++    case 0x06: /* B16G16R16A16 float */
++        stw_le_p(out, mali_f32_to_f16(c[2]));
++        stw_le_p(out + 2, mali_f32_to_f16(c[1]));
++        stw_le_p(out + 4, mali_f32_to_f16(c[0]));
++        stw_le_p(out + 6, mali_f32_to_f16(c[3]));
++        break;
++    case 0x07: /* B16 float */
++        stw_le_p(out, mali_f32_to_f16(c[2]));
++        break;
++    case 0x08: /* G16B16 float */
++        stw_le_p(out, mali_f32_to_f16(c[2]));
++        stw_le_p(out + 2, mali_f32_to_f16(c[1]));
++        break;
++    case 0x0e: /* Z16 */
++        stw_le_p(out, st->depth[i] >> 8);
++        break;
++    case 0x0f: /* Z24S8 */
++        stl_le_p(out, (st->depth[i] & 0xffffff) | (st->stencil[i] << 24));
++        break;
++    default:
++        stl_le_p(out, 0);
++        break;
++    }
++}
++
++static void pp_tile_writeback(PPState *st)
++{
++    uint32_t *f = st->job->frame;
++    int fb_w = (f[10] & 0x3fff) + 1, fb_h = (f[11] & 0x3fff) + 1;
++
++    for (int u = 0; u < 3; u++) {
++        const uint32_t *wb = st->job->wb[u];
++        uint32_t type = wb[0], fmt = wb[2], layout = wb[4], pitch = wb[5];
++        int bpp = pp_pixel_bpp(fmt);
++        uint32_t mrt = wb[7] ? wb[7] : 1;
++
++        if (type != 1 && type != 2) {
++            continue;
++        }
++        for (int sample = 0; sample < 4; sample++) {
++            uint32_t base;
++
++            if (!(mrt & (1 << sample))) {
++                continue;
++            }
++            base = wb[1] + sample * wb[8];
++            if (layout == 2) {
++                /* 16x16 u-interleaved tiles, pitch in tiles */
++                uint32_t addr = base + (st->tile_y * pitch + st->tile_x) *
++                                256 * bpp;
++                uint8_t buf[256 * 8];
++
++                for (int y = 0; y < 16; y++) {
++                    for (int x = 0; x < 16; x++) {
++                        pp_pack_pixel(st, wb, y * 16 + x,
++                                      buf + pp_uinterleave(x, y) * bpp);
++                    }
++                }
++                mali_write(st->m, addr, buf, 256 * bpp);
++            } else {
++                /* linear, pitch in units of 8 bytes */
++                uint32_t stride = pitch * 8;
++
++                for (int y = 0; y < 16; y++) {
++                    int py = st->tile_y * 16 + y;
++                    int px0 = st->tile_x * 16;
++                    int n = MIN(16, fb_w - px0);
++                    uint8_t buf[16 * 8];
++
++                    if (py >= fb_h || n <= 0) {
++                        continue;
++                    }
++                    for (int x = 0; x < n; x++) {
++                        pp_pack_pixel(st, wb, y * 16 + x, buf + x * bpp);
++                    }
++                    mali_write(st->m, base + py * stride + px0 * bpp, buf,
++                               n * bpp);
++                }
++            }
++        }
++    }
++}
++
++static void pp_tile_end(PPState *st)
++{
++    if (st->tile_active) {
++        pp_tile_writeback(st);
++        st->tile_active = false;
++    }
++}
++
++/* Walk one block's polygon list for the current tile */
++static bool pp_run_list(PPState *st, PPQuad *q, uint32_t addr)
++{
++    MaliMem *m = st->m;
++    int guard = 0;
++    uint32_t pend_lo = 0, pend_hi = 0;
++
++    st->clip[0] = st->clip[2] = 0;
++    st->clip[1] = st->clip[3] = 0x10000;
++
++    while (guard++ < 4000000) {
++        uint32_t lo = mali_ld32(m, addr);
++        uint32_t hi = mali_ld32(m, addr + 4);
++
++        if (mali_core_aborted(st->c)) {
++            return false;
++        }
++        addr += 8;
++        switch (hi & PLB_CMD_MASK) {
++        case PLB_CMD_RSW:
++            if (!st->rsw_valid || st->rsw.addr != lo) {
++                pp_load_rsw(st->c, st->progs, lo, &st->rsw);
++                st->rsw_valid = true;
++            }
++            break;
++        case PLB_CMD_VBASE:
++            st->vbase = lo;
++            break;
++        case PLB_CMD_CLIP_X:
++            st->clip[0] = lo & 0xffff;
++            st->clip[1] = lo >> 16;
++            break;
++        case PLB_CMD_CLIP_Y:
++            st->clip[2] = lo & 0xffff;
++            st->clip[3] = lo >> 16;
++            break;
++        case PLB_CMD_TRI0:
++        case PLB_CMD_LINE0:
++            pend_lo = lo;
++            pend_hi = hi;
++            break;
++        case PLB_CMD_TRI1:
++            if ((pend_hi & PLB_CMD_MASK) == PLB_CMD_TRI0 && st->rsw_valid) {
++                pp_triangle(st, q, pend_hi & 0xffffff, pend_lo,
++                            hi & 0xffffff, lo & 1);
++            }
++            pend_hi = 0;
++            break;
++        case PLB_CMD_LINE1:
++            if ((pend_hi & PLB_CMD_MASK) == PLB_CMD_LINE0 && st->rsw_valid) {
++                float w;
++
++                memcpy(&w, &lo, 4);
++                pp_line(st, q, pend_hi & 0xffffff, pend_lo, w);
++            }
++            pend_hi = 0;
++            break;
++        case PLB_CMD_POINT:
++            if (st->rsw_valid) {
++                float s;
++
++                memcpy(&s, &lo, 4);
++                pp_point(st, q, hi & 0xffffff, s);
++            }
++            break;
++        case PLB_CMD_JUMP:
++            addr = lo;
++            break;
++        case PLB_CMD_END:
++            return true;
++        default:
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "mali400: bad polygon list entry %08x %08x\n",
++                          lo, hi);
++            return false;
++        }
++    }
++    return false;
++}
++
++void mali_pp_run(MaliCore *c)
++{
++    MaliPPJob *job = &c->pp_job;
++    g_autofree PPState *st = g_new0(PPState, 1);
++    g_autofree PPQuad *q = g_new0(PPQuad, 1);
++    uint32_t addr = job->frame[0];
++    int guard = 0;
++    bool ok = true;
++
++    st->c = c;
++    st->m = &c->mem;
++    st->job = job;
++    st->progs = g_hash_table_new_full(NULL, NULL, NULL, pp_free_program);
++    st->temp = g_malloc0(sizeof(float) * 4 * PP_NTEMP * 4);
++    trace_mali400_pp_job(c->index - 1, addr, (job->frame[10] & 0x3fff) + 1,
++                         (job->frame[11] & 0x3fff) + 1);
++    for (int u = 0; u < 3; u++) {
++        if (job->wb[u][0]) {
++            trace_mali400_pp_wb(c->index - 1, u, job->wb[u][0], job->wb[u][1],
++                                job->wb[u][2], job->wb[u][4], job->wb[u][5],
++                                job->wb[u][6]);
++        }
++    }
++    st->fp16_tb = job->frame[3] & 1;
++    st->flip_sprites = job->frame[21] & (1 << 8);
++    st->flip_fragcoord = job->frame[21] & (1 << 10);
++    st->flip_derivatives = job->frame[21] & (1 << 11);
++    {
++        float oy = (job->frame[17] & 0xffff) + 1;
++
++        /* with "scale fragcoord" the origin is given in half pixels */
++        st->origin_y = (job->frame[21] & (1 << 2)) ? oy / 2 : oy;
++    }
++
++    while (ok && guard++ < 1000000) {
++        uint32_t lo = mali_ld32(st->m, addr);
++        uint32_t hi = mali_ld32(st->m, addr + 4);
++        uint32_t op = hi >> 24;
++
++        if (mali_core_aborted(c)) {
++            ok = false;
++            break;
++        }
++        addr += 8;
++        if (op == 0xb8) {
++            pp_tile_end(st);
++            pp_tile_begin(st, hi & 0xff, (hi >> 8) & 0xff);
++        } else if (hi == 0xb0000000 && (lo >> 29) == 7) {
++            if (st->tile_active) {
++                ok = pp_run_list(st, q, (lo & 0x1ffffffc) << 3);
++                if (!ok && !mali_core_aborted(c)) {
++                    c->result_irq |= PP_IRQ_INVALID_PLIST;
++                }
++            }
++        } else if (op == 0xbc) {
++            break;
++        } else if (lo == 0 && hi == 0) {
++            /* nothing */
++        } else {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "mali400: unknown PP list command %08x %08x\n",
++                          lo, hi);
++            c->result_irq |= PP_IRQ_INVALID_PLIST;
++            ok = false;
++        }
++    }
++    if (ok) {
++        pp_tile_end(st);
++        c->result_irq |= PP_IRQ_END_OF_FRAME;
++    }
++    g_hash_table_destroy(st->progs);
++    g_free(st->temp);
++}
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index c75deb8..a67949a 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -12,6 +12,9 @@ system_ss.add(when: 'CONFIG_PVPANIC_COMMON', if_true: files('pvpanic.c'))
+ 
+ # ARM devices
+ system_ss.add(when: 'CONFIG_PL310', if_true: files('arm_l2x0.c'))
++system_ss.add(when: 'CONFIG_MALI400', if_true: files('mali400.c',
++                                                  'mali400_gp.c',
++                                                  'mali400_pp.c'))
+ system_ss.add(when: 'CONFIG_INTEGRATOR_DEBUG', if_true: files('arm_integrator_debug.c'))
+ system_ss.add(when: 'CONFIG_A9SCU', if_true: files('a9scu.c'))
+ system_ss.add(when: 'CONFIG_ARM11SCU', if_true: files('arm11scu.c'))
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 1fa0eec..1fa02e1 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -467,3 +467,14 @@ exynos_sysmmu_fault(uint32_t id, uint64_t iova, bool write) "sysmmu%u fault at 0
+ # max17047.c
+ max17047_read(uint8_t reg, uint16_t val) "reg 0x%02x -> 0x%04x"
+ max17047_write(uint8_t reg, uint16_t val) "reg 0x%02x <- 0x%04x"
++
++# mali400.c
++mali400_read(uint64_t addr, uint64_t value) "addr 0x%05" PRIx64 " value 0x%08" PRIx64
++mali400_write(uint64_t addr, uint64_t value) "addr 0x%05" PRIx64 " value 0x%08" PRIx64
++mali400_gp_job(uint32_t vs_start, uint32_t vs_end, uint32_t plbu_start, uint32_t plbu_end) "vs 0x%08x-0x%08x plbu 0x%08x-0x%08x"
++mali400_gp_heap_oom(uint32_t start, uint32_t end) "PLBU out of heap at 0x%08x-0x%08x"
++mali400_pp_job(int pp, uint32_t stream, int width, int height) "pp%d stream 0x%08x %dx%d"
++mali400_pp_wb(int pp, int unit, uint32_t type, uint32_t addr, uint32_t fmt, uint32_t layout, uint32_t pitch, uint32_t flags) "pp%d wb%d type %u addr 0x%08x format 0x%x layout %u pitch %u flags 0x%x"
++mali400_pp_rsw(uint32_t addr, uint32_t shader, uint32_t w2, uint32_t w3, uint32_t w8, uint32_t w13) "rsw 0x%08x shader 0x%08x blend 0x%08x depth 0x%08x w8 0x%08x w13 0x%08x"
++mali400_pp_tex(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, int tiled, uint32_t mip0, uint32_t mip1, int min_lod16, int max_lod16, int bias16) "tex 0x%08x format 0x%x %ux%u tiled %d mip0 0x%08x mip1 0x%08x lod*16 %d..%d bias*16 %d"
++mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
+diff --git a/include/hw/misc/mali400.h b/include/hw/misc/mali400.h
+new file mode 100644
+index 0000000..58650a2
+--- /dev/null
++++ b/include/hw/misc/mali400.h
+@@ -0,0 +1,77 @@
++/*
++ * ARM Mali-400 MP GPU (Utgard)
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * A hardware-level model: GP (vertex processor and polygon list builder),
++ * up to four PP (fragment processors), one MMU per core, the L2 cache
++ * controller and the power management unit, all in one 64 KiB register
++ * window laid out like the Mali-400 MP4 in the Exynos 4412.
++ *
++ * Interface for boards:
++ *  - one MMIO region (sysbus region 0), 0x10000 bytes
++ *  - sysbus IRQs in the order of the Linux device tree binding
++ *    "arm,mali-400": gp, gpmmu, pp0, ppmmu0, pp1, ppmmu1, pp2, ppmmu2,
++ *    pp3, ppmmu3, pmu (see MALI400_IRQ_*).  Lines for PPs that are not
++ *    present stay low.
++ *  - "dram" link property: the memory region the GPU masters into
++ *    (defaults to system memory)
++ *  - "num-pp" (1..4), "gp-version", "pp-version", "l2-size" properties
++ *  - GPIO input "power" (default high): when low the cores are clock
++ *    gated, register writes still land but no job makes progress.
++ */
++
++#ifndef HW_MISC_MALI400_H
++#define HW_MISC_MALI400_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_MALI400 "mali400"
++OBJECT_DECLARE_SIMPLE_TYPE(Mali400State, MALI400)
++
++#define MALI400_MMIO_SIZE   0x10000
++#define MALI400_MAX_PP      4
++
++enum {
++    MALI400_IRQ_GP,
++    MALI400_IRQ_GPMMU,
++    MALI400_IRQ_PP0,
++    MALI400_IRQ_PPMMU0,
++    MALI400_IRQ_PP1,
++    MALI400_IRQ_PPMMU1,
++    MALI400_IRQ_PP2,
++    MALI400_IRQ_PPMMU2,
++    MALI400_IRQ_PP3,
++    MALI400_IRQ_PPMMU3,
++    MALI400_IRQ_PMU,
++    MALI400_NUM_IRQS
++};
++
++/* Names as used by the device tree binding, indexed by MALI400_IRQ_* */
++extern const char *const mali400_irq_names[MALI400_NUM_IRQS];
++
++typedef struct MaliCore MaliCore;
++
++struct Mali400State {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq[MALI400_NUM_IRQS];
++
++    MemoryRegion *dram_mr;
++    AddressSpace dram_as;
++
++    uint32_t num_pp;
++    uint32_t gp_version;
++    uint32_t pp_version;
++    uint32_t l2_size_reg;
++    bool powered;
++
++    /* Opaque model state, see mali400_internal.h */
++    void *priv;
++};
++
++#endif

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 10:25:41 +0100
+Subject: [PATCH] docs/system/arm/asusflo: Notification light, PRNG, USB input
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/asusflo.rst | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/docs/system/arm/asusflo.rst b/docs/system/arm/asusflo.rst
+index 3db0719..0e5aca4 100644
+--- a/docs/system/arm/asusflo.rst
++++ b/docs/system/arm/asusflo.rst
+@@ -44,6 +44,10 @@ Supported devices
+   devices of any speed plug into it
+ * GSBI1's QUP as I2C controller, with the SMB345 charger and the bq27541
+   fuel gauge of a full battery
++* The PM8921's LED drivers and light pulse generator: the white
++  notification light, whose colour at the moment is the machine property
++  ``light`` (``#rrggbb``)
++* The pseudo random number generator
+ * GSBI6 and GSBI7 UART DM serial ports
+ * IOMMUs of the multimedia cores (MSM IOMMU v1)
+ * MDP4 display processor with the DSI controller, PLL and PHY, showing
+@@ -125,3 +129,7 @@ The power and volume keys take QEMU's keyboard input: ``sendkey power
+ 300`` in the monitor holds the power key for 300 ms, for instance to wake
+ the screen after Android's screen timeout (Android ignores the default
+ 100 ms press).  While Linux has the panel off, the display is black.
++
++QEMU's USB keyboard and mouse work next to other devices on the OTG
++host (``-device usb-kbd -device usb-mouse``; QEMU adds a hub), for
++example to use Android without the touchscreen, which is not modelled.

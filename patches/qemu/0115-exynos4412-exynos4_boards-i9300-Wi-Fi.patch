@@ -1,0 +1,185 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:06:45 +0100
+Subject: [PATCH] exynos4412, exynos4_boards: i9300 Wi-Fi
+
+The SoC connects the PMU's wake-up lines to the pin controller.  The
+i9300 gets a BCM4334 on SDHCI 3, powered by WLAN_EN (gpj0-0), waking the
+host through gpx2-5 (EINT21), and a "wifi-netdev" machine property naming
+the network behind its access point (or -nic model=bcm4334).
+
+Android's own driver connects to the network "QEMU", gets an address by
+DHCP and reaches the internet; adbd on TCP works through a host forward,
+also while the phone sleeps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 20 +++++++++++++---
+ hw/arm/Kconfig             |  1 +
+ hw/arm/exynos4412.c        |  6 +++++
+ hw/arm/exynos4_boards.c    | 49 ++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index ee23f53..c7bd80c 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -48,6 +48,9 @@ Supported devices
+ * I2S0 of the audio subsystem, with its internal DMA, and the Wolfson
+   WM1811 codec; sound goes to the machine's ``audiodev``
+ * EHCI USB host controller
++* Broadcom BCM4334 Wi-Fi on SDIO (SDHCI 3), with one open access point,
++  ``QEMU``, in range; it leads to the network named by the machine's
++  ``wifi-netdev`` property
+ * Thermal management unit, general purpose ADC, DRAM controller registers
+ 
+ Missing devices
+@@ -56,7 +59,7 @@ Missing devices
+ * USB OTG (DesignWare HS OTG), OHCI, the codec's analogue paths and
+   jack detection (no headset is ever plugged in)
+ * Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator
+-* HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors
++* HDMI, mixer and the MHL bridge; Bluetooth, modem, sensors
+ * Watchdog
+ 
+ The rest of the peripheral space reads as zero and ignores writes.
+@@ -108,8 +111,19 @@ expects:
+       -drive if=sd,index=1,format=raw,file=emmc.img,snapshot=on
+ 
+ SurfaceFlinger runs on the emulated Mali-400 with the image's own Mali
+-driver.  The modem, Wi-Fi and
+-sensors are absent; Android boots without them.
++driver.  The modem and sensors are absent; Android boots without them.
++
++Android's own Wi-Fi driver (bcmdhd, with its firmware files, which are
++downloaded but not run) finds the network ``QEMU`` and connects to it; with
++a user network behind it, DHCP and the internet work, and a host forward
++reaches the phone, e.g. adbd with ``service.adb.tcp.port`` set:
++
++.. code-block:: bash
++
++  $ qemu-system-arm -M i9300,wifi-netdev=net0 \
++      -netdev user,id=net0,hostfwd=tcp:127.0.0.1:5590-:5555 ...
++
++A packet for the phone wakes it from suspend, as on the phone.
+ 
+ Samsung's own firmware also expects what its boot loader puts on the
+ command line: without ``androidboot.debug_level`` the framework fails to
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 06da56b..f8361a0 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -70,6 +70,7 @@ config EXYNOS4
+     select CYPRESS_TOUCHKEY
+     select WM1811
+     select EXYNOS4_I2S
++    select BCM4334
+     select PL310 # cache controller
+     select UNIMP
+     select PTIMER
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index d73c371..6b4aad6 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -566,6 +566,12 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     }
+     sysbus_connect_irq(sbd, EXYNOS4X12_PINCTRL_IRQ_WKUP_MUX,
+                        exynos4412_spi(s, SPI_EINT_16_31));
++    /* The PMU's wake-up sources while the system sleeps */
++    for (n = 0; n < 32; n++) {
++        qdev_connect_gpio_out_named(DEVICE(&s->pmu), "eint-wakeup", n,
++                                    qdev_get_gpio_in_named(DEVICE(sbd),
++                                                           "wakeup", n));
++    }
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->pinctrl[2]),
+                        EXYNOS4X12_PINCTRL_IRQ_GPIO,
+                        exynos4412_combiner_irq(s, COMBINER_GPIO_AUDIO, 0));
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index ae19f2b..aee6495 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -42,6 +42,8 @@
+ #include "qapi/visitor.h"
+ #include "hw/input/cypress_touchkey.h"
+ #include "hw/audio/wm1811.h"
++#include "hw/net/bcm4334.h"
++#include "hw/sd/sdio.h"
+ #include "hw/audio/exynos4_i2s.h"
+ #include "hw/misc/an30259a.h"
+ #include "hw/core/qdev-properties.h"
+@@ -275,6 +277,7 @@ typedef struct I9300MachineState {
+     DeviceState *led;
+     DeviceState *touchkey;
+     uint32_t board_rev;
++    char *wifi_netdev;
+     MemoryRegion dram;
+     struct arm_boot_info binfo;
+ } I9300MachineState;
+@@ -428,6 +431,34 @@ static void i9300_init(MachineState *machine)
+     qdev_connect_gpio_out_named(s->touchkey, "irq", 0,
+                                 exynos4412_gpio_in(soc, 0, "gpj0", 3));
+ 
++    /*
++     * Wi-Fi: a BCM4334 on SDHCI 3, powered by WLAN_EN (gpj0-0), waking the
++     * host through gpx2-5; on the network named by "wifi-netdev", or one
++     * given with -nic model=bcm4334
++     */
++    dev = qdev_new(TYPE_SDIO_CARD);
++    qdev_realize_and_unref(dev, qdev_get_child_bus(soc->sdhci[3], "sd-bus"),
++                           &error_fatal);
++    {
++        DeviceState *wifi = qdev_new(TYPE_BCM4334);
++
++        object_property_set_link(OBJECT(wifi), "sdio", OBJECT(dev),
++                                 &error_fatal);
++        qdev_prop_set_string(wifi, "ssid", "QEMU");
++        if (s->wifi_netdev) {
++            object_property_parse(OBJECT(wifi), "netdev", s->wifi_netdev,
++                                  &error_fatal);
++        } else {
++            qemu_configure_nic_device(wifi, false, "bcm4334");
++        }
++        object_property_add_child(OBJECT(machine), "wifi", OBJECT(wifi));
++        qdev_realize_and_unref(wifi, NULL, &error_fatal);
++        exynos4412_gpio_connect_out(soc, 0, "gpj0", 0,
++                                    qdev_get_gpio_in_named(wifi, "power", 0));
++        qdev_connect_gpio_out_named(wifi, "host-wake", 0,
++                                    exynos4412_gpio_in(soc, 1, "gpx2", 5));
++    }
++
+     /* Notification LED: red, green and blue on channels 1 to 3 */
+     bus = i9300_gpio_i2c(soc, &i9300_i2c_led);
+     s->led = DEVICE(i2c_slave_new(TYPE_AN30259A, 0x30));
+@@ -499,6 +530,20 @@ static void i9300_set_board_rev(Object *obj, Visitor *v, const char *name,
+     visit_type_uint32(v, name, &I9300_MACHINE(obj)->board_rev, errp);
+ }
+ 
++static char *i9300_get_wifi_netdev(Object *obj, Error **errp)
++{
++    return g_strdup(I9300_MACHINE(obj)->wifi_netdev);
++}
++
++static void i9300_set_wifi_netdev(Object *obj, const char *value,
++                                  Error **errp)
++{
++    I9300MachineState *s = I9300_MACHINE(obj);
++
++    g_free(s->wifi_netdev);
++    s->wifi_netdev = g_strdup(value);
++}
++
+ static void i9300_instance_init(Object *obj)
+ {
+     I9300_MACHINE(obj)->board_rev = 12;
+@@ -528,6 +573,10 @@ static void i9300_class_init(ObjectClass *oc, const void *data)
+     mc->default_ram_id = "exynos4412.dram";
+     mc->auto_create_sdcard = true;
+     machine_add_audiodev_property(mc);
++    object_class_property_add_str(oc, "wifi-netdev", i9300_get_wifi_netdev,
++                                  i9300_set_wifi_netdev);
++    object_class_property_set_description(oc, "wifi-netdev",
++        "The network (-netdev id) behind the Wi-Fi access point");
+ }
+ 
+ static const TypeInfo i9300_type = {

@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 22:46:53 +0100
+Subject: [PATCH] hw/display/exynos4210_dsim: Answer generic reads with generic
+ responses
+
+The panel end answered every read with a DCS read response (0x1c long,
+0x21/0x22 short).  Samsung's own s5p-dsim driver reads the S6E8AA0's ID
+and MTP registers with generic read requests and checks for a generic
+long read response (0x1a), so all its reads failed and the panel driver
+reported "panel is not connected well".  Answer DCS reads with DCS
+responses and generic reads with generic ones (0x11, 0x12, 0x1a), and
+treat generic writes like DCS writes for the sleep and display state.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_dsim.c | 29 ++++++++++++++++++++++++-----
+ 1 file changed, 24 insertions(+), 5 deletions(-)
+
+diff --git a/hw/display/exynos4210_dsim.c b/hw/display/exynos4210_dsim.c
+index 1296dfd..c7e6a98 100644
+--- a/hw/display/exynos4210_dsim.c
++++ b/hw/display/exynos4210_dsim.c
+@@ -79,11 +79,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(Exynos4210DsimState, EXYNOS4210_DSIM)
+ #define DSI_DT_GENERIC_READ_0       0x04
+ #define DSI_DT_GENERIC_READ_1       0x14
+ #define DSI_DT_GENERIC_READ_2       0x24
++#define DSI_DT_GENERIC_SHORT_WRITE_0 0x03
++#define DSI_DT_GENERIC_SHORT_WRITE_1 0x13
++#define DSI_DT_GENERIC_SHORT_WRITE_2 0x23
++#define DSI_DT_GENERIC_LONG_WRITE   0x29
+ #define DSI_DT_DCS_SHORT_WRITE_0    0x05
+ #define DSI_DT_DCS_SHORT_WRITE_1    0x15
+ #define DSI_DT_DCS_READ             0x06
+ #define DSI_DT_SET_MAX_RETURN       0x37
+ #define DSI_DT_DCS_LONG_WRITE       0x39
++#define DSI_RX_GENERIC_SHORT_READ_1 0x11
++#define DSI_RX_GENERIC_SHORT_READ_2 0x12
++#define DSI_RX_GENERIC_LONG_READ    0x1a
+ #define DSI_RX_DCS_LONG_READ        0x1c
+ #define DSI_RX_DCS_SHORT_READ_1     0x21
+ #define DSI_RX_DCS_SHORT_READ_2     0x22
+@@ -172,22 +179,31 @@ static uint8_t panel_read_byte(Exynos4210DsimState *s, uint8_t cmd, int i)
+     }
+ }
+ 
+-static void panel_read(Exynos4210DsimState *s, uint8_t cmd)
++/*
++ * Answer a read with the response type that matches the request: DCS
++ * reads get DCS responses, generic reads (what Samsung's own s5p-dsim
++ * driver sends) generic ones.
++ */
++static void panel_read(Exynos4210DsimState *s, uint8_t cmd, bool dcs)
+ {
+     int len = MAX(s->max_return, 1);
+     int i;
+ 
+     trace_exynos4210_dsim_read(cmd, len);
+     if (len <= 2) {
+-        uint32_t hdr = (len == 1 ? DSI_RX_DCS_SHORT_READ_1 :
+-                        DSI_RX_DCS_SHORT_READ_2) |
++        uint32_t hdr = (len == 1 ?
++                        (dcs ? DSI_RX_DCS_SHORT_READ_1 :
++                         DSI_RX_GENERIC_SHORT_READ_1) :
++                        (dcs ? DSI_RX_DCS_SHORT_READ_2 :
++                         DSI_RX_GENERIC_SHORT_READ_2)) |
+                        panel_read_byte(s, cmd, 0) << 8 |
+                        (len == 2 ? panel_read_byte(s, cmd, 1) << 16 : 0);
+ 
+         dsim_rx_push32(s, hdr);
+         return;
+     }
+-    dsim_rx_push32(s, DSI_RX_DCS_LONG_READ | len << 8);
++    dsim_rx_push32(s, (dcs ? DSI_RX_DCS_LONG_READ : DSI_RX_GENERIC_LONG_READ) |
++                   len << 8);
+     for (i = 0; i < len; i += 4) {
+         uint32_t word = 0;
+         int j;
+@@ -247,12 +263,15 @@ static void dsim_send_packet(Exynos4210DsimState *s, uint32_t hdr)
+     case DSI_DT_GENERIC_READ_0:
+     case DSI_DT_GENERIC_READ_1:
+     case DSI_DT_GENERIC_READ_2:
+-        panel_read(s, cmd);
++        panel_read(s, cmd, dt == DSI_DT_DCS_READ);
+         done |= DSIM_INT_RX_DONE;
+         break;
+     case DSI_DT_DCS_SHORT_WRITE_0:
+     case DSI_DT_DCS_SHORT_WRITE_1:
+     case DSI_DT_DCS_LONG_WRITE:
++    case DSI_DT_GENERIC_SHORT_WRITE_1:
++    case DSI_DT_GENERIC_SHORT_WRITE_2:
++    case DSI_DT_GENERIC_LONG_WRITE:
+         panel_command(s, cmd);
+         break;
+     default:

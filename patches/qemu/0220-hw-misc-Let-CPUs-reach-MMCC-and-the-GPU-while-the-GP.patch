@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 17:39:38 +0100
+Subject: [PATCH] hw/misc: Let CPUs reach MMCC and the GPU while the GPU resets
+
+Turning the GFX3D power switch off in the MMCC resets the Adreno 320,
+which waits for its command processor without the BQL.  Another CPU that
+enabled a clock meanwhile hit QEMU's re-entrancy guard on the MMCC
+("Blocked re-entrant IO on MemoryRegion: qcom-apq8064-mmcc at addr:
+0x8") and took an external abort: Linux 3.4 panicked in
+__branch_enable_reg at the MMCC's AHB_EN_REG after KGSL recovered from a
+GPU hang and Android turned the screen off.  RBBM_SW_RESET_CMD waits the
+same way inside the GPU's own registers.
+
+Both register blocks are safe to enter concurrently (the GPU's take its
+lock), so turn the guard off for them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c        | 7 +++++++
+ hw/misc/qcom_apq8064_clk.c | 6 ++++++
+ 2 files changed, 13 insertions(+)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index 7c7da71..f1712ca 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -1661,6 +1661,13 @@ static void adreno3xx_init(Object *obj)
+ 
+     memory_region_init_io(&s->iomem, obj, &a3xx_mmio_ops, s, "adreno320",
+                           ADRENO3XX_MMIO_SIZE);
++    /*
++     * A reset waits for the command processor without the BQL (see
++     * a3xx_cp_wait_idle()), and other CPUs may then read the GPU's
++     * registers, for instance its interrupt status: the registers take
++     * g->lock, so let them in rather than fail them as re-entrant.
++     */
++    s->iomem.disable_reentrancy_guard = true;
+     sysbus_init_mmio(sbd, &s->iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     qdev_init_gpio_in_named(DEVICE(obj), a3xx_power, "power", 1);
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+index 59d6efb..cfd87ae 100644
+--- a/hw/misc/qcom_apq8064_clk.c
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -145,6 +145,12 @@ static void qcom_clkctl_init(Object *obj)
+     s->regs = g_new0(uint32_t, s->num_regs);
+     memory_region_init_io(&s->iomem, obj, &qcom_clkctl_ops, s,
+                           object_get_typename(obj), c->size);
++    /*
++     * Turning a power switch off resets what is behind it, and the GPU
++     * waits for its command processor without the BQL: other CPUs that
++     * enable clocks meanwhile must not fail as re-entrant accesses.
++     */
++    s->iomem.disable_reentrancy_guard = true;
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+     assert(c->num_switches <= QCOM_CLKCTL_MAX_SWITCHES);
+     qdev_init_gpio_out_named(DEVICE(obj), s->power, "power",

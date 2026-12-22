@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:54:23 +0100
+Subject: [PATCH] hw/arm/boot: Optional RAM hole in the ATAG memory banks
+
+Boot loaders of Qualcomm phones keep the firmware regions of the other
+processors from Linux: the ATAG list then has two ATAG_MEM banks around
+the hole.  Linux 3.4's peripheral loader refuses to load firmware into
+memory that Linux owns.  A board can now give such a hole in
+arm_boot_info; boards that do not are unaffected.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/boot.c         | 25 +++++++++++++++++++++----
+ include/hw/arm/boot.h |  7 +++++++
+ 2 files changed, 28 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/boot.c b/hw/arm/boot.c
+index d5647c3..fd08dd8 100644
+--- a/hw/arm/boot.c
++++ b/hw/arm/boot.c
+@@ -297,10 +297,27 @@ static void set_kernel_args(const struct arm_boot_info *info, AddressSpace *as)
+     WRITE_WORD(p, 0);
+     /* ATAG_MEM */
+     /* TODO: handle multiple chips on one ATAG list */
+-    WRITE_WORD(p, 4);
+-    WRITE_WORD(p, 0x54410002);
+-    WRITE_WORD(p, info->ram_size);
+-    WRITE_WORD(p, info->loader_start);
++    if (info->atag_mem_hole_size &&
++        info->atag_mem_hole_start > info->loader_start &&
++        info->atag_mem_hole_start + info->atag_mem_hole_size <
++        info->loader_start + info->ram_size) {
++        hwaddr hole_end = info->atag_mem_hole_start +
++                          info->atag_mem_hole_size;
++
++        WRITE_WORD(p, 4);
++        WRITE_WORD(p, 0x54410002);
++        WRITE_WORD(p, info->atag_mem_hole_start - info->loader_start);
++        WRITE_WORD(p, info->loader_start);
++        WRITE_WORD(p, 4);
++        WRITE_WORD(p, 0x54410002);
++        WRITE_WORD(p, info->loader_start + info->ram_size - hole_end);
++        WRITE_WORD(p, hole_end);
++    } else {
++        WRITE_WORD(p, 4);
++        WRITE_WORD(p, 0x54410002);
++        WRITE_WORD(p, info->ram_size);
++        WRITE_WORD(p, info->loader_start);
++    }
+     if (initrd_size) {
+         /* ATAG_INITRD2 */
+         WRITE_WORD(p, 4);
+diff --git a/include/hw/arm/boot.h b/include/hw/arm/boot.h
+index c1d6187..fdd0c00 100644
+--- a/include/hw/arm/boot.h
++++ b/include/hw/arm/boot.h
+@@ -68,6 +68,13 @@ struct arm_boot_info {
+      */
+     bool secure_boot;
+     int (*atag_board)(const struct arm_boot_info *info, void *p);
++    /*
++     * ATAG boot: a RAM hole that the boot loader keeps from Linux (for
++     * firmware of other processors), split out of the ATAG_MEM bank;
++     * size 0 for none.
++     */
++    hwaddr atag_mem_hole_start;
++    hwaddr atag_mem_hole_size;
+     /* multicore boards that use the default secondary core boot functions
+      * can ignore these two function calls. If the default functions won't
+      * work, then write_secondary_boot() should write a suitable blob of

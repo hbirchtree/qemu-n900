@@ -1,0 +1,723 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:06:00 +0100
+Subject: [PATCH] hw/sd: Add Synopsys DesignWare MMC host controller
+
+The DesignWare mobile storage host controller (DW_mmc, "MSHC" on Exynos)
+drives eMMC and SD cards on Exynos, Rockchip, HiSilicon and other SoCs.
+Model one slot as Linux's dw_mmc driver uses it:
+
+ - commands complete 5 us after they are issued, with short and long
+   responses in RESP0-3 and a response timeout when the card stays
+   silent; clock updates take effect at once;
+ - data moves through the internal DMA controller, 32-bit descriptors
+   in chained or ring mode, with transfer, descriptor-unavailable and
+   bus-error status, or through the FIFO when the IDMAC is off;
+ - automatic stop commands, controller, FIFO and DMA resets, interrupt
+   status, mask and the global interrupt enable.
+
+The card is always present and never busy.  VERID and HCON are
+properties, defaulting to version 2.40a with an IDMAC and a 32-bit host
+data bus.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/sd/Kconfig          |   4 +
+ hw/sd/dw_mmc.c         | 599 +++++++++++++++++++++++++++++++++++++++++
+ hw/sd/meson.build      |   1 +
+ hw/sd/trace-events     |   6 +
+ include/hw/sd/dw_mmc.h |  43 +++
+ 5 files changed, 653 insertions(+)
+ create mode 100644 hw/sd/dw_mmc.c
+ create mode 100644 include/hw/sd/dw_mmc.h
+
+diff --git a/hw/sd/Kconfig b/hw/sd/Kconfig
+index 633b9af..247934e 100644
+--- a/hw/sd/Kconfig
++++ b/hw/sd/Kconfig
+@@ -23,3 +23,7 @@ config SDHCI_PCI
+ config CADENCE_SDHCI
+     bool
+     select SDHCI
++
++config DW_MMC
++    bool
++    select SD
+diff --git a/hw/sd/dw_mmc.c b/hw/sd/dw_mmc.c
+new file mode 100644
+index 0000000..bf55c6d
+--- /dev/null
++++ b/hw/sd/dw_mmc.c
+@@ -0,0 +1,599 @@
++/*
++ * Synopsys DesignWare Mobile Storage Host Controller (DW_mmc)
++ *
++ * One card slot on an SD bus, as used by Exynos (MSHC), Rockchip, HiSilicon
++ * and other SoCs.  Commands complete shortly after they are issued; data
++ * moves through the internal DMA controller (IDMAC, 32-bit descriptors in
++ * chained or ring mode) or, when the IDMAC is off, through the FIFO.  The
++ * card is always present and never busy; clock and timing settings are
++ * accepted and ignored.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/sysbus.h"
++#include "hw/sd/sd.h"
++#include "hw/sd/dw_mmc.h"
++#include "migration/vmstate.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "trace.h"
++
++#define R_CTRL      (0x000 / 4)
++#define R_PWREN     (0x004 / 4)
++#define R_CLKDIV    (0x008 / 4)
++#define R_CLKSRC    (0x00c / 4)
++#define R_CLKENA    (0x010 / 4)
++#define R_TMOUT     (0x014 / 4)
++#define R_CTYPE     (0x018 / 4)
++#define R_BLKSIZ    (0x01c / 4)
++#define R_BYTCNT    (0x020 / 4)
++#define R_INTMASK   (0x024 / 4)
++#define R_CMDARG    (0x028 / 4)
++#define R_CMD       (0x02c / 4)
++#define R_RESP0     (0x030 / 4)
++#define R_MINTSTS   (0x040 / 4)
++#define R_RINTSTS   (0x044 / 4)
++#define R_STATUS    (0x048 / 4)
++#define R_FIFOTH    (0x04c / 4)
++#define R_CDETECT   (0x050 / 4)
++#define R_WRTPRT    (0x054 / 4)
++#define R_TCBCNT    (0x05c / 4)
++#define R_TBBCNT    (0x060 / 4)
++#define R_VERID     (0x06c / 4)
++#define R_HCON      (0x070 / 4)
++#define R_BMOD      (0x080 / 4)
++#define R_PLDMND    (0x084 / 4)
++#define R_DBADDR    (0x088 / 4)
++#define R_IDSTS     (0x08c / 4)
++#define R_IDINTEN   (0x090 / 4)
++#define R_DSCADDR   (0x094 / 4)
++#define R_BUFADDR   (0x098 / 4)
++#define DATA_OFFSET 0x200
++
++#define CTRL_RESET          BIT(0)
++#define CTRL_FIFO_RESET     BIT(1)
++#define CTRL_DMA_RESET      BIT(2)
++#define CTRL_INT_ENABLE     BIT(4)
++#define CTRL_USE_IDMAC      BIT(25)
++
++#define CMD_INDEX(x)        ((x) & 0x3f)
++#define CMD_RESP_EXP        BIT(6)
++#define CMD_RESP_LONG       BIT(7)
++#define CMD_DAT_EXP         BIT(9)
++#define CMD_DAT_WR          BIT(10)
++#define CMD_SEND_STOP       BIT(12)
++#define CMD_UPD_CLK         BIT(21)
++#define CMD_START           BIT(31)
++
++#define INT_CMD_DONE        BIT(2)
++#define INT_DATA_OVER       BIT(3)
++#define INT_TXDR            BIT(4)
++#define INT_RXDR            BIT(5)
++#define INT_RTO             BIT(8)
++#define INT_ACD             BIT(14)
++
++#define STATUS_FIFO_EMPTY   BIT(2)
++#define STATUS_FCNT_SHIFT   17
++
++#define BMOD_SWR            BIT(0)
++#define BMOD_DE             BIT(7)
++
++#define IDSTS_TI            BIT(0)
++#define IDSTS_RI            BIT(1)
++#define IDSTS_FBE           BIT(2)
++#define IDSTS_DU            BIT(4)
++#define IDSTS_NIS           BIT(8)
++#define IDSTS_AIS           BIT(9)
++
++#define DES0_LD             BIT(2)
++#define DES0_FD             BIT(3)
++#define DES0_CH             BIT(4)
++#define DES0_ER             BIT(5)
++#define DES0_OWN            BIT(31)
++
++/* Time from writing CMD to the command (and its data) being done */
++#define DWMMC_CMD_NS        (5 * SCALE_US)
++
++/* FIFO depth in 32-bit words */
++#define DWMMC_FIFO_DEPTH    128
++
++static void dwmmc_update_irq(DWMMCState *s)
++{
++    bool level = false;
++
++    if (s->reg[R_CTRL] & CTRL_INT_ENABLE) {
++        level = (s->reg[R_RINTSTS] & s->reg[R_INTMASK]) != 0;
++    }
++    level |= (s->reg[R_IDSTS] & s->reg[R_IDINTEN] &
++              (IDSTS_TI | IDSTS_RI | IDSTS_FBE | IDSTS_DU)) != 0;
++    qemu_set_irq(s->irq, level);
++}
++
++static void dwmmc_raise(DWMMCState *s, uint32_t rint, uint32_t idsts)
++{
++    s->reg[R_RINTSTS] |= rint;
++    if (idsts) {
++        s->reg[R_IDSTS] |= idsts;
++        if (idsts & (IDSTS_TI | IDSTS_RI)) {
++            s->reg[R_IDSTS] |= IDSTS_NIS;
++        }
++        if (idsts & (IDSTS_FBE | IDSTS_DU)) {
++            s->reg[R_IDSTS] |= IDSTS_AIS;
++        }
++    }
++    dwmmc_update_irq(s);
++}
++
++static void dwmmc_send_stop(DWMMCState *s)
++{
++    SDRequest req = { .cmd = 12, .arg = 0 };
++    uint8_t resp[16];
++
++    sdbus_do_command(&s->sdbus, &req, resp, sizeof(resp));
++    s->reg[R_RINTSTS] |= INT_ACD;
++}
++
++/* Move @len bytes between the card and guest memory at @addr */
++static bool dwmmc_dma_chunk(DWMMCState *s, hwaddr addr, uint32_t len,
++                            bool write)
++{
++    uint8_t buf[512];
++
++    while (len) {
++        uint32_t n = MIN(len, sizeof(buf));
++
++        if (write) {
++            if (dma_memory_read(&address_space_memory, addr, buf, n,
++                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                return false;
++            }
++            sdbus_write_data(&s->sdbus, buf, n);
++        } else {
++            sdbus_read_data(&s->sdbus, buf, n);
++            if (dma_memory_write(&address_space_memory, addr, buf, n,
++                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++                return false;
++            }
++        }
++        addr += n;
++        len -= n;
++        s->transferred += n;
++    }
++    return true;
++}
++
++/*
++ * Run the IDMAC descriptor chain for the current data command.  Returns
++ * false if it stopped on an error or a descriptor the guest still owns.
++ */
++static bool dwmmc_idmac_transfer(DWMMCState *s, bool write)
++{
++    uint32_t total = s->reg[R_BYTCNT];
++    hwaddr desc = s->reg[R_DSCADDR];
++    int guard = 65536;
++
++    while (s->transferred < total && guard--) {
++        uint32_t d[4];
++        uint32_t len1, len2;
++        int i;
++
++        if (dma_memory_read(&address_space_memory, desc, d, sizeof(d),
++                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++            dwmmc_raise(s, 0, IDSTS_FBE);
++            return false;
++        }
++        for (i = 0; i < 4; i++) {
++            d[i] = le32_to_cpu(d[i]);
++        }
++        if (!(d[0] & DES0_OWN)) {
++            /* The guest has not handed over enough descriptors */
++            dwmmc_raise(s, 0, IDSTS_DU);
++            return false;
++        }
++        len1 = MIN(d[1] & 0x1fff, total - s->transferred);
++        len2 = (d[0] & DES0_CH) ? 0 :
++               MIN((d[1] >> 13) & 0x1fff, total - s->transferred - len1);
++        trace_dw_mmc_desc(desc, d[0], d[1], d[2], d[3]);
++
++        s->reg[R_BUFADDR] = d[2];
++        if (!dwmmc_dma_chunk(s, d[2], len1, write) ||
++            (len2 && !dwmmc_dma_chunk(s, d[3], len2, write))) {
++            dwmmc_raise(s, 0, IDSTS_FBE);
++            return false;
++        }
++
++        d[0] &= ~DES0_OWN;
++        d[0] = cpu_to_le32(d[0]);
++        dma_memory_write(&address_space_memory, desc, &d[0], 4,
++                         MEMTXATTRS_UNSPECIFIED);
++        d[0] = le32_to_cpu(d[0]);
++
++        if (d[0] & DES0_LD) {
++            break;
++        }
++        if (d[0] & DES0_ER) {
++            desc = s->reg[R_DBADDR];
++        } else if (d[0] & DES0_CH) {
++            desc = d[3];
++        } else {
++            desc += 16 + ((s->reg[R_BMOD] >> 2) & 0x1f) * 4;
++        }
++    }
++    s->reg[R_DSCADDR] = desc;
++    s->reg[R_TBBCNT] = s->transferred;
++    s->reg[R_TCBCNT] = s->transferred;
++    dwmmc_raise(s, 0, write ? IDSTS_TI : IDSTS_RI);
++    return true;
++}
++
++static void dwmmc_finish_data(DWMMCState *s)
++{
++    if (s->reg[R_CMD] & CMD_SEND_STOP) {
++        dwmmc_send_stop(s);
++    }
++    s->data_active = false;
++    s->reg[R_TCBCNT] = s->transferred;
++    s->reg[R_TBBCNT] = s->transferred;
++    dwmmc_raise(s, INT_DATA_OVER, 0);
++}
++
++static void dwmmc_start_data(DWMMCState *s)
++{
++    bool write = s->reg[R_CMD] & CMD_DAT_WR;
++    uint32_t total = s->reg[R_BYTCNT];
++
++    s->transferred = 0;
++    s->data_active = true;
++
++    if ((s->reg[R_CTRL] & CTRL_USE_IDMAC) && (s->reg[R_BMOD] & BMOD_DE)) {
++        if (dwmmc_idmac_transfer(s, write)) {
++            dwmmc_finish_data(s);
++        } else {
++            s->data_active = false;
++        }
++        return;
++    }
++
++    /* Through the FIFO: read all of it ahead, or collect writes */
++    s->fifo_len = 0;
++    s->fifo_pos = 0;
++    g_free(s->fifo);
++    s->fifo = g_malloc0(ROUND_UP(total, 4) + 4);
++    if (write) {
++        dwmmc_raise(s, INT_TXDR, 0);
++    } else {
++        sdbus_read_data(&s->sdbus, s->fifo, total);
++        s->fifo_len = total;
++        s->transferred = total;
++        dwmmc_raise(s, INT_RXDR, 0);
++        dwmmc_finish_data(s);
++    }
++}
++
++static void dwmmc_run_command(DWMMCState *s)
++{
++    uint32_t cmd = s->reg[R_CMD];
++    SDRequest req = {
++        .cmd = CMD_INDEX(cmd),
++        .arg = s->reg[R_CMDARG],
++    };
++    uint8_t resp[16];
++    size_t rlen;
++
++    rlen = sdbus_do_command(&s->sdbus, &req, resp, sizeof(resp));
++    trace_dw_mmc_command(req.cmd, req.arg, rlen);
++
++    s->reg[R_CMD] &= ~CMD_START;
++    memset(&s->reg[R_RESP0], 0, 16);
++    if (cmd & CMD_RESP_EXP) {
++        if ((cmd & CMD_RESP_LONG) ? rlen != 16 : rlen != 4) {
++            dwmmc_raise(s, INT_CMD_DONE | INT_RTO, 0);
++            return;
++        }
++        if (cmd & CMD_RESP_LONG) {
++            /* RESP3 holds bits 127:96 */
++            s->reg[R_RESP0 + 3] = ldl_be_p(&resp[0]);
++            s->reg[R_RESP0 + 2] = ldl_be_p(&resp[4]);
++            s->reg[R_RESP0 + 1] = ldl_be_p(&resp[8]);
++            s->reg[R_RESP0 + 0] = ldl_be_p(&resp[12]);
++        } else {
++            s->reg[R_RESP0] = ldl_be_p(&resp[0]);
++        }
++    }
++    dwmmc_raise(s, INT_CMD_DONE, 0);
++
++    if (cmd & CMD_DAT_EXP) {
++        dwmmc_start_data(s);
++    }
++}
++
++static void dwmmc_cmd_timer(void *opaque)
++{
++    DWMMCState *s = opaque;
++
++    if (s->reg[R_CMD] & CMD_START) {
++        dwmmc_run_command(s);
++    }
++}
++
++static uint32_t dwmmc_status(DWMMCState *s)
++{
++    uint32_t words = 0;
++
++    if (s->fifo && !(s->reg[R_CMD] & CMD_DAT_WR)) {
++        words = MIN((s->fifo_len - s->fifo_pos + 3) / 4, 0x1fff);
++    }
++    return (words << STATUS_FCNT_SHIFT) | (words ? 0 : STATUS_FIFO_EMPTY);
++}
++
++static uint64_t dwmmc_fifo_read(DWMMCState *s)
++{
++    uint32_t val = 0;
++
++    if (s->fifo && s->fifo_pos < s->fifo_len) {
++        val = ldl_le_p(s->fifo + s->fifo_pos);
++        s->fifo_pos += 4;
++    }
++    return val;
++}
++
++static void dwmmc_fifo_write(DWMMCState *s, uint32_t val)
++{
++    uint32_t total = s->reg[R_BYTCNT];
++
++    if (!s->fifo || !s->data_active || !(s->reg[R_CMD] & CMD_DAT_WR)) {
++        return;
++    }
++    if (s->fifo_len < total) {
++        stl_le_p(s->fifo + s->fifo_len, val);
++        s->fifo_len += 4;
++    }
++    if (s->fifo_len >= total) {
++        sdbus_write_data(&s->sdbus, s->fifo, total);
++        s->transferred = total;
++        s->reg[R_RINTSTS] &= ~INT_TXDR;
++        dwmmc_finish_data(s);
++    }
++}
++
++static uint64_t dwmmc_read(void *opaque, hwaddr offset, unsigned size)
++{
++    DWMMCState *s = opaque;
++    uint32_t val;
++
++    if (offset >= DATA_OFFSET) {
++        return dwmmc_fifo_read(s);
++    }
++    switch (offset / 4) {
++    case R_MINTSTS:
++        val = s->reg[R_RINTSTS] & s->reg[R_INTMASK];
++        break;
++    case R_STATUS:
++        val = dwmmc_status(s);
++        break;
++    case R_CDETECT:
++        val = sdbus_get_inserted(&s->sdbus) ? 0 : 1;
++        break;
++    case R_WRTPRT:
++        val = 0;
++        break;
++    case R_VERID:
++        val = s->verid;
++        break;
++    case R_HCON:
++        val = s->hcon;
++        break;
++    default:
++        val = s->reg[offset / 4];
++        break;
++    }
++    trace_dw_mmc_read(offset, val);
++    return val;
++}
++
++static void dwmmc_write(void *opaque, hwaddr offset, uint64_t val,
++                        unsigned size)
++{
++    DWMMCState *s = opaque;
++
++    if (offset >= DATA_OFFSET) {
++        dwmmc_fifo_write(s, val);
++        return;
++    }
++    trace_dw_mmc_write(offset, val);
++
++    switch (offset / 4) {
++    case R_CTRL:
++        if (val & (CTRL_RESET | CTRL_FIFO_RESET)) {
++            g_free(s->fifo);
++            s->fifo = NULL;
++            s->fifo_len = s->fifo_pos = 0;
++            s->data_active = false;
++        }
++        /* Reset bits clear themselves */
++        s->reg[R_CTRL] = val & ~(CTRL_RESET | CTRL_FIFO_RESET |
++                                 CTRL_DMA_RESET);
++        dwmmc_update_irq(s);
++        break;
++    case R_CMD:
++        s->reg[R_CMD] = val;
++        if (!(val & CMD_START)) {
++            break;
++        }
++        if (val & CMD_UPD_CLK) {
++            /* Clock settings take effect at once */
++            s->reg[R_CMD] &= ~CMD_START;
++            break;
++        }
++        timer_mod(s->cmd_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + DWMMC_CMD_NS);
++        break;
++    case R_RINTSTS:
++        s->reg[R_RINTSTS] &= ~val;
++        dwmmc_update_irq(s);
++        break;
++    case R_INTMASK:
++        s->reg[R_INTMASK] = val;
++        dwmmc_update_irq(s);
++        break;
++    case R_IDSTS:
++        s->reg[R_IDSTS] &= ~val;
++        dwmmc_update_irq(s);
++        break;
++    case R_IDINTEN:
++        s->reg[R_IDINTEN] = val;
++        dwmmc_update_irq(s);
++        break;
++    case R_BMOD:
++        if (val & BMOD_SWR) {
++            s->reg[R_IDSTS] = 0;
++            s->reg[R_DSCADDR] = s->reg[R_DBADDR];
++        }
++        s->reg[R_BMOD] = val & ~BMOD_SWR;
++        dwmmc_update_irq(s);
++        break;
++    case R_DBADDR:
++        s->reg[R_DBADDR] = val;
++        s->reg[R_DSCADDR] = val;
++        break;
++    case R_PLDMND:
++        /* Descriptors are fetched when the data command runs */
++        break;
++    case R_MINTSTS:
++    case R_STATUS:
++    case R_CDETECT:
++    case R_WRTPRT:
++    case R_TCBCNT:
++    case R_TBBCNT:
++    case R_VERID:
++    case R_HCON:
++    case R_DSCADDR:
++    case R_BUFADDR:
++        break;
++    default:
++        s->reg[offset / 4] = val;
++        break;
++    }
++}
++
++static const MemoryRegionOps dwmmc_ops = {
++    .read = dwmmc_read,
++    .write = dwmmc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void dwmmc_reset_hold(Object *obj, ResetType type)
++{
++    DWMMCState *s = DWMMC(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[R_CTYPE] = 0;
++    s->reg[R_BLKSIZ] = 0x200;
++    s->reg[R_BYTCNT] = 0x200;
++    s->reg[R_TMOUT] = 0xffffff40;
++    s->reg[R_FIFOTH] = (DWMMC_FIFO_DEPTH - 1) << 16;
++    g_free(s->fifo);
++    s->fifo = NULL;
++    s->fifo_len = s->fifo_pos = 0;
++    s->transferred = 0;
++    s->data_active = false;
++    timer_del(s->cmd_timer);
++}
++
++static void dwmmc_reset_exit(Object *obj, ResetType type)
++{
++    dwmmc_update_irq(DWMMC(obj));
++}
++
++static void dwmmc_init(Object *obj)
++{
++    DWMMCState *s = DWMMC(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &dwmmc_ops, s, TYPE_DWMMC,
++                          DWMMC_MMIO_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_SD_BUS, DEVICE(obj),
++              "sd-bus");
++    s->cmd_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dwmmc_cmd_timer, s);
++}
++
++static void dwmmc_finalize(Object *obj)
++{
++    DWMMCState *s = DWMMC(obj);
++
++    timer_free(s->cmd_timer);
++    g_free(s->fifo);
++}
++
++static int dwmmc_post_load(void *opaque, int version_id)
++{
++    DWMMCState *s = opaque;
++
++    /* FIFO contents of an interrupted PIO transfer are not migrated */
++    s->data_active = false;
++    return 0;
++}
++
++static const VMStateDescription dwmmc_vmstate = {
++    .name = TYPE_DWMMC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = dwmmc_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, DWMMCState, DWMMC_NUM_REGS),
++        VMSTATE_UINT32(transferred, DWMMCState),
++        VMSTATE_TIMER_PTR(cmd_timer, DWMMCState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property dwmmc_properties[] = {
++    /* 2.40a, as on Exynos4412 */
++    DEFINE_PROP_UINT32("verid", DWMMCState, verid, 0x5342240a),
++    /* IDMAC with 32-bit addresses, 32-bit host data bus, one slot */
++    DEFINE_PROP_UINT32("hcon", DWMMCState, hcon, 1 << 7),
++};
++
++static void dwmmc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "DesignWare mobile storage host controller";
++    dc->vmsd = &dwmmc_vmstate;
++    rc->phases.hold = dwmmc_reset_hold;
++    rc->phases.exit = dwmmc_reset_exit;
++    device_class_set_props(dc, dwmmc_properties);
++}
++
++static const TypeInfo dwmmc_info = {
++    .name          = TYPE_DWMMC,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(DWMMCState),
++    .instance_init = dwmmc_init,
++    .instance_finalize = dwmmc_finalize,
++    .class_init    = dwmmc_class_init,
++};
++
++static void dwmmc_register_types(void)
++{
++    type_register_static(&dwmmc_info);
++}
++
++type_init(dwmmc_register_types)
+diff --git a/hw/sd/meson.build b/hw/sd/meson.build
+index 92a5ff1..2273948 100644
+--- a/hw/sd/meson.build
++++ b/hw/sd/meson.build
+@@ -11,3 +11,4 @@ system_ss.add(when: 'CONFIG_ASPEED_SOC', if_true: files('aspeed_sdhci.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-sdhost.c'))
+ system_ss.add(when: 'CONFIG_NPCM7XX', if_true: files('npcm7xx_sdhci.c'))
+ system_ss.add(when: 'CONFIG_CADENCE_SDHCI', if_true: files('cadence_sdhci.c'))
++system_ss.add(when: 'CONFIG_DW_MMC', if_true: files('dw_mmc.c'))
+diff --git a/hw/sd/trace-events b/hw/sd/trace-events
+index c6811f3..410d27e 100644
+--- a/hw/sd/trace-events
++++ b/hw/sd/trace-events
+@@ -75,3 +75,9 @@ pl181_data_engine_idle(void) "data engine idle"
+ # aspeed_sdhci.c
+ aspeed_sdhci_read(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
+ aspeed_sdhci_write(uint64_t addr, uint32_t size, uint64_t data) "@0x%" PRIx64 " size %u: 0x%" PRIx64
++
++# dw_mmc.c
++dw_mmc_read(uint64_t offset, uint32_t val) "0x%03" PRIx64 " -> 0x%08" PRIx32
++dw_mmc_write(uint64_t offset, uint64_t val) "0x%03" PRIx64 " <- 0x%08" PRIx64
++dw_mmc_command(uint8_t cmd, uint32_t arg, size_t rlen) "CMD%u arg 0x%08" PRIx32 " response %zu bytes"
++dw_mmc_desc(uint64_t addr, uint32_t des0, uint32_t des1, uint32_t des2, uint32_t des3) "descriptor at 0x%" PRIx64 ": 0x%08" PRIx32 " 0x%08" PRIx32 " 0x%08" PRIx32 " 0x%08" PRIx32
+diff --git a/include/hw/sd/dw_mmc.h b/include/hw/sd/dw_mmc.h
+new file mode 100644
+index 0000000..1c5f031
+--- /dev/null
++++ b/include/hw/sd/dw_mmc.h
+@@ -0,0 +1,43 @@
++/*
++ * Synopsys DesignWare Mobile Storage Host Controller (DW_mmc)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_SD_DW_MMC_H
++#define HW_SD_DW_MMC_H
++
++#include "hw/core/sysbus.h"
++#include "hw/sd/sd.h"
++#include "qom/object.h"
++
++#define TYPE_DWMMC "dw-mmc"
++OBJECT_DECLARE_SIMPLE_TYPE(DWMMCState, DWMMC)
++
++#define DWMMC_MMIO_SIZE 0x1000
++#define DWMMC_NUM_REGS  (0x200 / 4)
++
++struct DWMMCState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    SDBus sdbus;
++    qemu_irq irq;
++    QEMUTimer *cmd_timer;
++
++    uint32_t reg[DWMMC_NUM_REGS];
++    uint32_t transferred;       /* bytes of the current data command */
++    bool data_active;
++
++    /* PIO transfers */
++    uint8_t *fifo;
++    uint32_t fifo_len;
++    uint32_t fifo_pos;
++
++    uint32_t verid;
++    uint32_t hcon;
++};
++
++#endif

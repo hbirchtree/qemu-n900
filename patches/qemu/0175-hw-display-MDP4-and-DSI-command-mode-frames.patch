@@ -1,0 +1,247 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:34:28 +0100
+Subject: [PATCH] hw/display: MDP4 and DSI command mode frames
+
+Nexus 7's panel runs in DSI command mode under its original Linux 3.4
+kernel: instead of the timing generator scanning out continuously, the
+driver starts mixer 0 (0x0004) or DMA_P (0x000c) for each frame and
+waits for their "done" interrupts and for the DSI controller's
+CMD_MDP_DONE.  A kickoff now completes a short while later with those
+interrupts, signalled to the DSI controller through a new "frame-done"
+GPIO, and the display shows the mixer's output from the first kickoff.
+
+The panel's tearing effect signal reaches software as MDP4's primary
+read pointer interrupt (bit 11); raise it once a frame while it is
+enabled, as Android's hardware composer waits for it as vsync.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/qcom_dsi.c          | 13 +++++
+ hw/display/qcom_mdp4.c         | 91 ++++++++++++++++++++++++++++++----
+ include/hw/display/qcom_mdp4.h |  4 ++
+ 3 files changed, 99 insertions(+), 9 deletions(-)
+
+diff --git a/hw/display/qcom_dsi.c b/hw/display/qcom_dsi.c
+index 6a8fc9a..8c108cc 100644
+--- a/hw/display/qcom_dsi.c
++++ b/hw/display/qcom_dsi.c
+@@ -37,6 +37,7 @@
+ 
+ /* INTR_CTRL: each event bit has its enable ("mask") bit just above it */
+ #define DSI_IRQ_CMD_DMA_DONE    BIT(0)
++#define DSI_IRQ_CMD_MDP_DONE    BIT(8)
+ #define DSI_IRQ_STATUS_BITS     (BIT(0) | BIT(8) | BIT(16) | BIT(20) | BIT(24))
+ 
+ static void qcom_dsi_update(QcomDsiState *s)
+@@ -109,6 +110,17 @@ static void qcom_dsi_reset(DeviceState *dev)
+     qemu_set_irq(s->irq, 0);
+ }
+ 
++/* The MDP finished sending a command mode frame through the controller */
++static void qcom_dsi_mdp_done(void *opaque, int n, int level)
++{
++    QcomDsiState *s = opaque;
++
++    if (level) {
++        s->intr |= DSI_IRQ_CMD_MDP_DONE;
++        qcom_dsi_update(s);
++    }
++}
++
+ static void qcom_dsi_init(Object *obj)
+ {
+     QcomDsiState *s = QCOM_DSI(obj);
+@@ -117,6 +129,7 @@ static void qcom_dsi_init(Object *obj)
+                           QCOM_DSI_SIZE);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qdev_init_gpio_in_named(DEVICE(obj), qcom_dsi_mdp_done, "mdp-done", 1);
+ }
+ 
+ static const VMStateDescription vmstate_qcom_dsi = {
+diff --git a/hw/display/qcom_mdp4.c b/hw/display/qcom_mdp4.c
+index ebf4692..827c737 100644
+--- a/hw/display/qcom_mdp4.c
++++ b/hw/display/qcom_mdp4.c
+@@ -34,11 +34,14 @@
+ #include "trace.h"
+ 
+ #define MDP4_VERSION            0x00000
++#define MDP4_OVERLAY0_START     0x00004
++#define MDP4_DMA_P_START        0x0000c
+ #define MDP4_DISP_STATUS        0x00018
+ #define MDP4_INTR_ENABLE        0x00050
+ #define MDP4_INTR_STATUS        0x00054
+ #define MDP4_INTR_CLEAR         0x00058
+ #define MDP4_OVLP0_SIZE         0x10008
++#define MDP4_OVLP0_BLT_ADDR     0x1000c
+ #define MDP4_LAYERMIXER_IN_CFG  0x10100
+ #define MDP4_OVLP0_STAGE_OP(i)  (0x10104 + (i) * 0x1c)
+ #define MDP4_OVERLAY_FLUSH      0x18000
+@@ -71,6 +74,10 @@
+ #define IRQ_OVERLAY0_DONE       BIT(0)
+ #define IRQ_DMA_P_DONE          BIT(4)
+ #define IRQ_PRIMARY_VSYNC       BIT(7)
++#define IRQ_PRIMARY_RDPTR       BIT(11)
++
++/* a command mode frame takes this long to reach the panel */
++#define KICKOFF_NS              (2 * SCALE_MS)
+ 
+ #define MDP4_NUM_PIPES          7
+ #define MDP4_VERSION_4_2        0x04020000
+@@ -91,14 +98,40 @@ static void mdp4_update_irq(QcomMdp4State *s)
+     qemu_set_irq(s->irq, !!(s->intr_status & REG(s, MDP4_INTR_ENABLE)));
+ }
+ 
++static bool mdp4_vsync_wanted(QcomMdp4State *s)
++{
++    return (REG(s, MDP4_DSI_ENABLE) & 1) ||
++           (REG(s, MDP4_INTR_ENABLE) & IRQ_PRIMARY_RDPTR);
++}
++
++static void mdp4_vsync_start(QcomMdp4State *s)
++{
++    if (!s->vsync_running && mdp4_vsync_wanted(s)) {
++        s->vsync_running = true;
++        timer_mod(s->vsync_timer,
++                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS);
++    }
++}
++
++/*
++ * Once a frame: the video mode timing generator scans out a frame, and a
++ * command mode panel's read pointer passes the line set in 0x21c (its
++ * tearing effect signal).
++ */
+ static void mdp4_vsync(void *opaque)
+ {
+     QcomMdp4State *s = opaque;
+ 
+-    s->frames++;
+-    s->intr_status |= IRQ_PRIMARY_VSYNC | IRQ_DMA_P_DONE | IRQ_OVERLAY0_DONE;
+-    mdp4_update_irq(s);
+     if (REG(s, MDP4_DSI_ENABLE) & 1) {
++        s->frames++;
++        s->intr_status |= IRQ_PRIMARY_VSYNC | IRQ_DMA_P_DONE |
++                          IRQ_OVERLAY0_DONE;
++    }
++    if (REG(s, MDP4_INTR_ENABLE) & IRQ_PRIMARY_RDPTR) {
++        s->intr_status |= IRQ_PRIMARY_RDPTR;
++    }
++    mdp4_update_irq(s);
++    if (mdp4_vsync_wanted(s)) {
+         timer_mod(s->vsync_timer,
+                   qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS);
+     } else {
+@@ -106,6 +139,26 @@ static void mdp4_vsync(void *opaque)
+     }
+ }
+ 
++/* A command mode frame went out to the panel */
++static void mdp4_kickoff_done(void *opaque)
++{
++    QcomMdp4State *s = opaque;
++
++    s->frames++;
++    s->intr_status |= s->kickoff_irqs;
++    s->kickoff_irqs = 0;
++    mdp4_update_irq(s);
++    qemu_irq_pulse(s->frame_done);
++}
++
++static void mdp4_kickoff(QcomMdp4State *s, uint32_t irqs)
++{
++    s->cmd_frame = true;
++    s->kickoff_irqs |= irqs;
++    timer_mod(s->kickoff_timer,
++              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + KICKOFF_NS);
++}
++
+ static uint8_t expand(uint32_t v, int bits)
+ {
+     if (bits >= 8) {
+@@ -265,7 +318,7 @@ static bool mdp4_update_display(void *opaque)
+     for (y = 0; y < h; y++) {
+         memset(data + y * stride, 0, w * 4);
+     }
+-    if (REG(s, MDP4_DSI_ENABLE) & 1) {
++    if ((REG(s, MDP4_DSI_ENABLE) & 1) || s->cmd_frame) {
+         /* mixer 0, from the base stage up */
+         for (stage = 1; stage <= 7; stage++) {
+             for (p = 0; p < MDP4_NUM_PIPES; p++) {
+@@ -327,11 +380,23 @@ static void mdp4_write(void *opaque, hwaddr offset, uint64_t value,
+     case MDP4_DSI_ENABLE:
+         REG(s, offset) = value;
+         trace_qcom_mdp4_dsi_enable(value & 1);
+-        if (!s->vsync_running) {
+-            s->vsync_running = true;
+-            timer_mod(s->vsync_timer,
+-                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + FRAME_NS);
+-        }
++        mdp4_vsync_start(s);
++        break;
++    case MDP4_INTR_ENABLE:
++        REG(s, offset) = value;
++        mdp4_vsync_start(s);
++        break;
++    case MDP4_OVERLAY0_START:
++        /*
++         * Mixer 0 composes a frame for a command mode panel, straight into
++         * DMA_P or, in "blt" mode, into a writeback buffer that DMA_P is
++         * started on separately.
++         */
++        mdp4_kickoff(s, IRQ_OVERLAY0_DONE |
++                        (REG(s, MDP4_OVLP0_BLT_ADDR) ? 0 : IRQ_DMA_P_DONE));
++        break;
++    case MDP4_DMA_P_START:
++        mdp4_kickoff(s, IRQ_DMA_P_DONE);
+         break;
+     default:
+         REG(s, offset) = value;
+@@ -356,7 +421,10 @@ static void mdp4_reset(DeviceState *dev)
+     s->intr_status = 0;
+     s->vsync_running = false;
+     s->frames = 0;
++    s->kickoff_irqs = 0;
++    s->cmd_frame = false;
+     timer_del(s->vsync_timer);
++    timer_del(s->kickoff_timer);
+     qemu_set_irq(s->irq, 0);
+ }
+ 
+@@ -372,6 +440,8 @@ static void mdp4_realize(DeviceState *dev, Error **errp)
+     sysbus_init_mmio(sbd, &s->iomem);
+     sysbus_init_irq(sbd, &s->irq);
+     s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mdp4_vsync, s);
++    s->kickoff_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mdp4_kickoff_done, s);
++    qdev_init_gpio_out_named(dev, &s->frame_done, "frame-done", 1);
+     s->con = qemu_graphic_console_create(dev, 0, &mdp4_gfx_ops, s);
+     qemu_console_resize(s->con, s->width, s->height);
+ }
+@@ -385,6 +455,9 @@ static const VMStateDescription vmstate_mdp4 = {
+         VMSTATE_UINT32(intr_status, QcomMdp4State),
+         VMSTATE_BOOL(vsync_running, QcomMdp4State),
+         VMSTATE_UINT32(frames, QcomMdp4State),
++        VMSTATE_TIMER_PTR(kickoff_timer, QcomMdp4State),
++        VMSTATE_UINT32(kickoff_irqs, QcomMdp4State),
++        VMSTATE_BOOL(cmd_frame, QcomMdp4State),
+         VMSTATE_TIMER_PTR(vsync_timer, QcomMdp4State),
+         VMSTATE_END_OF_LIST()
+     }
+diff --git a/include/hw/display/qcom_mdp4.h b/include/hw/display/qcom_mdp4.h
+index 79ca34a..59ffbdf 100644
+--- a/include/hw/display/qcom_mdp4.h
++++ b/include/hw/display/qcom_mdp4.h
+@@ -36,6 +36,10 @@ struct QcomMdp4State {
+     uint32_t intr_status;
+     bool vsync_running;
+     uint32_t frames;
++    QEMUTimer *kickoff_timer;   /* command mode frame in flight */
++    uint32_t kickoff_irqs;      /* raised when it is done */
++    bool cmd_frame;             /* a command mode frame was sent */
++    qemu_irq frame_done;        /* to the DSI controller */
+ };
+ 
+ #endif /* HW_DISPLAY_QCOM_MDP4_H */

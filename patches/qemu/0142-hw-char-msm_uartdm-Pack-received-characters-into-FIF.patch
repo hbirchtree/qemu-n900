@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:40:44 +0100
+Subject: [PATCH] hw/char/msm_uartdm: Pack received characters into FIFO words
+
+The receiver packs characters four to a word and moves a partly filled
+word into the FIFO only when the stale event fires; characters arriving
+after that start a new word.  The model kept a byte FIFO and handed out
+whatever four characters were waiting, so a character that arrived
+between the stale event and Linux's read went into the word Linux took
+for the stale count and was dropped: typing at the console lost
+characters now and then.  Keep a FIFO of packed words instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/char/msm_uartdm.c         | 67 ++++++++++++++++++++++--------------
+ include/hw/char/msm_uartdm.h |  9 +++--
+ 2 files changed, 48 insertions(+), 28 deletions(-)
+
+diff --git a/hw/char/msm_uartdm.c b/hw/char/msm_uartdm.c
+index a0049d7..4918d16 100644
+--- a/hw/char/msm_uartdm.c
++++ b/hw/char/msm_uartdm.c
+@@ -79,7 +79,7 @@
+ 
+ static void msm_uartdm_update(MsmUartDmState *s)
+ {
+-    if (s->rfwr && s->rx_count / 4 > s->rfwr) {
++    if (s->rfwr && s->rx_words > s->rfwr) {
+         s->isr |= ISR_RXLEV;
+     } else {
+         s->isr &= ~ISR_RXLEV;
+@@ -87,11 +87,23 @@ static void msm_uartdm_update(MsmUartDmState *s)
+     qemu_set_irq(s->irq, !!(s->isr & s->imr));
+ }
+ 
++/* Move the partly packed word into the FIFO */
++static void msm_uartdm_flush_pack(MsmUartDmState *s)
++{
++    if (s->rx_pack_count && s->rx_words < MSM_UARTDM_RX_FIFO_WORDS) {
++        s->rx_fifo[(s->rx_head + s->rx_words) % MSM_UARTDM_RX_FIFO_WORDS] =
++            s->rx_pack;
++        s->rx_words++;
++        s->rx_pack = s->rx_pack_count = 0;
++    }
++}
++
+ static void msm_uartdm_stale(void *opaque)
+ {
+     MsmUartDmState *s = opaque;
+ 
+     if (s->stale_enabled && s->rx_snap) {
++        msm_uartdm_flush_pack(s);
+         s->rx_total_snap = s->rx_snap;
+         s->stale_enabled = false;
+         s->isr |= ISR_RXSTALE;
+@@ -101,17 +113,15 @@ static void msm_uartdm_stale(void *opaque)
+ 
+ static uint32_t msm_uartdm_pop_word(MsmUartDmState *s)
+ {
+-    uint32_t word = 0;
+-    int i;
++    uint32_t word;
+ 
+-    for (i = 0; i < 4 && s->rx_count; i++) {
+-        word |= (uint32_t)s->rx_fifo[s->rx_head] << (8 * i);
+-        s->rx_head = (s->rx_head + 1) % MSM_UARTDM_RX_FIFO_SIZE;
+-        s->rx_count--;
+-    }
+-    if (i) {
+-        qemu_chr_fe_accept_input(&s->chr);
++    if (!s->rx_words) {
++        return 0;
+     }
++    word = s->rx_fifo[s->rx_head];
++    s->rx_head = (s->rx_head + 1) % MSM_UARTDM_RX_FIFO_WORDS;
++    s->rx_words--;
++    qemu_chr_fe_accept_input(&s->chr);
+     return word;
+ }
+ 
+@@ -128,10 +138,10 @@ static uint64_t msm_uartdm_read(void *opaque, hwaddr offset, unsigned size)
+     case UARTDM_SR:
+         /* Transmission is instantaneous: always ready and empty */
+         val = SR_TX_READY | SR_TX_EMPTY;
+-        if (s->rx_count) {
++        if (s->rx_words) {
+             val |= SR_RX_READY;
+         }
+-        if (s->rx_count == MSM_UARTDM_RX_FIFO_SIZE) {
++        if (s->rx_words == MSM_UARTDM_RX_FIFO_WORDS) {
+             val |= SR_RX_FULL;
+         }
+         return val;
+@@ -157,7 +167,7 @@ static uint64_t msm_uartdm_read(void *opaque, hwaddr offset, unsigned size)
+         return 0;
+     case UARTDM_RXFS:
+         /* words in the FIFO, and characters in the packing buffer */
+-        return (s->rx_count / 4) | ((s->rx_count % 4) << 7);
++        return s->rx_words | (s->rx_pack_count << 7);
+     case UARTDM_RF ... UARTDM_RF + 0xc:
+         val = msm_uartdm_pop_word(s);
+         msm_uartdm_update(s);
+@@ -176,7 +186,8 @@ static void msm_uartdm_command(MsmUartDmState *s, uint32_t val)
+ 
+     switch (cmd) {
+     case CMD_RESET_RX:
+-        s->rx_head = s->rx_count = 0;
++        s->rx_head = s->rx_words = 0;
++        s->rx_pack = s->rx_pack_count = 0;
+         s->rx_snap = 0;
+         s->isr &= ~(ISR_RXSTALE | ISR_RXLEV);
+         qemu_chr_fe_accept_input(&s->chr);
+@@ -276,7 +287,7 @@ static void msm_uartdm_write(void *opaque, hwaddr offset, uint64_t value,
+         break;
+     case UARTDM_DMRX:
+         /* A new Rx transfer; characters already waiting belong to it */
+-        s->rx_snap = s->rx_count;
++        s->rx_snap = s->rx_words * 4 + s->rx_pack_count;
+         break;
+     case UARTDM_IRDA:
+         s->irda = val;
+@@ -314,7 +325,8 @@ static int msm_uartdm_can_receive(void *opaque)
+ {
+     MsmUartDmState *s = opaque;
+ 
+-    return MSM_UARTDM_RX_FIFO_SIZE - s->rx_count;
++    /* the packing word goes into the FIFO when full */
++    return (MSM_UARTDM_RX_FIFO_WORDS - s->rx_words) * 4 - s->rx_pack_count;
+ }
+ 
+ static void msm_uartdm_receive(void *opaque, const uint8_t *buf, int size)
+@@ -322,11 +334,12 @@ static void msm_uartdm_receive(void *opaque, const uint8_t *buf, int size)
+     MsmUartDmState *s = opaque;
+     int i;
+ 
+-    for (i = 0; i < size && s->rx_count < MSM_UARTDM_RX_FIFO_SIZE; i++) {
+-        s->rx_fifo[(s->rx_head + s->rx_count) % MSM_UARTDM_RX_FIFO_SIZE] =
+-            buf[i];
+-        s->rx_count++;
++    for (i = 0; i < size && s->rx_words < MSM_UARTDM_RX_FIFO_WORDS; i++) {
++        s->rx_pack |= (uint32_t)buf[i] << (8 * s->rx_pack_count);
+         s->rx_snap++;
++        if (++s->rx_pack_count == 4) {
++            msm_uartdm_flush_pack(s);
++        }
+     }
+     if (s->stale_enabled) {
+         timer_mod(s->stale_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+@@ -348,7 +361,8 @@ static void msm_uartdm_reset(DeviceState *dev)
+     s->ncf_tx = s->tx_left = 0;
+     s->rx_snap = s->rx_total_snap = 0;
+     s->stale_enabled = false;
+-    s->rx_head = s->rx_count = 0;
++    s->rx_head = s->rx_words = 0;
++    s->rx_pack = s->rx_pack_count = 0;
+     timer_del(s->stale_timer);
+     qemu_set_irq(s->irq, 0);
+ }
+@@ -376,8 +390,8 @@ static bool msm_uartdm_post_load_check(void *opaque, int version_id)
+ {
+     MsmUartDmState *s = opaque;
+ 
+-    return s->rx_head < MSM_UARTDM_RX_FIFO_SIZE &&
+-           s->rx_count <= MSM_UARTDM_RX_FIFO_SIZE;
++    return s->rx_head < MSM_UARTDM_RX_FIFO_WORDS &&
++           s->rx_words <= MSM_UARTDM_RX_FIFO_WORDS && s->rx_pack_count < 4;
+ }
+ 
+ static const VMStateDescription vmstate_msm_uartdm = {
+@@ -400,9 +414,12 @@ static const VMStateDescription vmstate_msm_uartdm = {
+         VMSTATE_UINT32(rx_snap, MsmUartDmState),
+         VMSTATE_UINT32(rx_total_snap, MsmUartDmState),
+         VMSTATE_BOOL(stale_enabled, MsmUartDmState),
+-        VMSTATE_UINT8_ARRAY(rx_fifo, MsmUartDmState, MSM_UARTDM_RX_FIFO_SIZE),
++        VMSTATE_UINT32_ARRAY(rx_fifo, MsmUartDmState,
++                             MSM_UARTDM_RX_FIFO_WORDS),
+         VMSTATE_UINT32(rx_head, MsmUartDmState),
+-        VMSTATE_UINT32(rx_count, MsmUartDmState),
++        VMSTATE_UINT32(rx_words, MsmUartDmState),
++        VMSTATE_UINT32(rx_pack, MsmUartDmState),
++        VMSTATE_UINT32(rx_pack_count, MsmUartDmState),
+         VMSTATE_VALIDATE("rx fifo", msm_uartdm_post_load_check),
+         VMSTATE_TIMER_PTR(stale_timer, MsmUartDmState),
+         VMSTATE_END_OF_LIST()
+diff --git a/include/hw/char/msm_uartdm.h b/include/hw/char/msm_uartdm.h
+index 3fabff9..79a907d 100644
+--- a/include/hw/char/msm_uartdm.h
++++ b/include/hw/char/msm_uartdm.h
+@@ -17,7 +17,7 @@
+ #define TYPE_MSM_UARTDM "msm-uartdm"
+ OBJECT_DECLARE_SIMPLE_TYPE(MsmUartDmState, MSM_UARTDM)
+ 
+-#define MSM_UARTDM_RX_FIFO_SIZE 256     /* 64 words of 4 characters */
++#define MSM_UARTDM_RX_FIFO_WORDS 64     /* of up to 4 characters */
+ 
+ struct MsmUartDmState {
+     SysBusDevice parent_obj;
+@@ -43,9 +43,12 @@ struct MsmUartDmState {
+     uint32_t rx_total_snap; /* latched when the stale event fires */
+     bool stale_enabled;
+ 
+-    uint8_t rx_fifo[MSM_UARTDM_RX_FIFO_SIZE];
++    /* Rx FIFO of packed words, and the word being packed */
++    uint32_t rx_fifo[MSM_UARTDM_RX_FIFO_WORDS];
+     uint32_t rx_head;
+-    uint32_t rx_count;
++    uint32_t rx_words;
++    uint32_t rx_pack;
++    uint32_t rx_pack_count;
+ };
+ 
+ #endif /* HW_CHAR_MSM_UARTDM_H */

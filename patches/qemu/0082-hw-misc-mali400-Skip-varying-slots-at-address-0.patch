@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:49:10 +0100
+Subject: [PATCH] hw/misc/mali400: Skip varying slots at address 0
+
+Mali's own driver leaves the descriptors of varying slots a vertex shader
+does not use at address 0.  The model wrote every slot for every vertex,
+so those writes faulted, the GP job failed, and the app waiting on it hung
+(seen as four GP page faults at 0 and a stalled boot).  Leave slots without
+an address alone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_gp.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index 30d7de8..0ec70cc 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -542,8 +542,11 @@ static void gp_vs_part(MaliCore *c, MaliMem *m, int part, int nparts,
+         }
+         gp_run_shader(d->prog, d->ninstr, &vs);
+         for (int i = 0; i < st->nr_vary && i < 16; i++) {
+-            gp_store_output(m, d->vary_desc[i][0], d->vary_desc[i][1], v,
+-                            vs.out[i]);
++            /* Mali's own driver leaves unused varying slots at address 0 */
++            if (d->vary_desc[i][0]) {
++                gp_store_output(m, d->vary_desc[i][0], d->vary_desc[i][1], v,
++                                vs.out[i]);
++            }
+         }
+     }
+ }

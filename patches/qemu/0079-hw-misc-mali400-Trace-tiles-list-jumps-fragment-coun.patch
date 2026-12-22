@@ -1,0 +1,114 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:20 +0100
+Subject: [PATCH] hw/misc/mali400: Trace tiles, list jumps, fragment counts and
+ runaway shaders
+
+What it took to find the problems with Mali's own driver: trace each
+tile a PP core starts, every polygon list jump, a per-job count of
+triangles, covered and discarded fragments, and shaders that run into
+the instruction limit; log tiled writebacks that fault with the tile,
+base and pitch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 20 +++++++++++++++++++-
+ hw/misc/trace-events |  4 ++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index cf1c52b..81d79b7 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1046,6 +1046,7 @@ typedef struct PPQuad {
+ } PPQuad;
+ 
+ typedef struct PPState {
++    uint64_t n_tri, n_frag, n_killed;   /* statistics for tracing */
+     MaliCore *c;
+     MaliMem *m;
+     MaliPPJob *job;
+@@ -1834,6 +1835,9 @@ static void pp_run_shader(PPState *st, PPQuad *q)
+             q->pc[l] = next;
+         }
+     }
++    if (guard >= 100000) {
++        trace_mali400_pp_shader_runaway(p->addr, p->n);
++    }
+ }
+ 
+ /* ------------------------------------------------------------------ */
+@@ -2209,6 +2213,8 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+             }
+             pp_run_shader(st, q);
+             for (int l = 0; l < 4; l++) {
++                st->n_frag += q->covered[l];
++                st->n_killed += q->covered[l] && q->killed[l];
+                 if (q->covered[l] && !q->killed[l]) {
+                     pp_output_fragment(st, q, l, qx + (l & 1) - tx0,
+                                        qy + (l >> 1) - ty0, z24[l], false);
+@@ -2313,6 +2319,8 @@ static void pp_triangle(PPState *st, PPQuad *q, uint32_t i0, uint32_t i1,
+                         uint32_t i2, bool rect)
+ {
+     PPRsw *r = &st->rsw;
++
++    st->n_tri++;
+     PPTri t;
+     float minx, maxx, miny, maxy;
+     bool ccw;
+@@ -2536,6 +2544,7 @@ static void pp_tile_begin(PPState *st, int tx, int ty)
+     st->tile_x = tx;
+     st->tile_y = ty;
+     st->tile_active = true;
++    trace_mali400_pp_tile(st->c->index - 1, tx, ty);
+ }
+ 
+ static int pp_pixel_bpp(uint32_t fmt)
+@@ -2677,7 +2686,14 @@ static void pp_tile_writeback(PPState *st)
+                                       buf + pp_uinterleave(x, y) * bpp);
+                     }
+                 }
+-                mali_write(st->m, addr, buf, 256 * bpp);
++                if (!mali_write(st->m, addr, buf, 256 * bpp)) {
++                    qemu_log_mask(LOG_GUEST_ERROR, "mali400: pp%d tiled "
++                                  "writeback of tile %d,%d to 0x%08x faulted "
++                                  "(base 0x%08x pitch %u, frame %ux%u)\n",
++                                  st->c->index - 1, st->tile_x, st->tile_y,
++                                  addr, base, pitch, (f[10] & 0x3fff) + 1,
++                                  (f[11] & 0x3fff) + 1);
++                }
+             } else {
+                 /* linear, pitch in units of 8 bytes */
+                 uint32_t stride = pitch * 8;
+@@ -2777,6 +2793,7 @@ static bool pp_run_list(PPState *st, PPQuad *q, uint32_t addr,
+             }
+             break;
+         case PLB_CMD_JUMP:
++            trace_mali400_pp_jump(addr - 8, lo);
+             addr = lo;
+             break;
+         case PLB_CMD_END:
+@@ -2875,6 +2892,7 @@ void mali_pp_run(MaliCore *c)
+         pp_tile_end(st);
+         c->result_irq |= PP_IRQ_END_OF_FRAME;
+     }
++    trace_mali400_pp_stats(c->index - 1, st->n_tri, st->n_frag, st->n_killed);
+     g_hash_table_destroy(st->progs);
+     g_free(st->temp);
+ }
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 2853423..588d31f 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -479,6 +479,10 @@ mali400_pp_rsw(uint32_t addr, uint32_t shader, uint32_t w2, uint32_t w3, uint32_
+ mali400_pp_tex(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, int tiled, uint32_t mip0, uint32_t mip1, int min_lod16, int max_lod16, int bias16) "tex 0x%08x format 0x%x %ux%u tiled %d mip0 0x%08x mip1 0x%08x lod*16 %d..%d bias*16 %d"
+ mali400_plbu_store(uint32_t reg, uint32_t addr, uint32_t val) "register 0x%03x to 0x%08x: 0x%08x"
+ mali400_plbu_draw(uint32_t mode, uint32_t start, uint32_t count, bool indexed, uint32_t tw, uint32_t th) "mode %u start %u count %u indexed %d tiles %ux%u"
++mali400_pp_shader_runaway(uint32_t addr, int n) "shader at 0x%08x (%d instructions) ran past the instruction limit"
++mali400_pp_stats(int pp, uint64_t tris, uint64_t frags, uint64_t killed) "pp%d %" PRIu64 " triangles, %" PRIu64 " fragments covered, %" PRIu64 " discarded"
++mali400_pp_tile(int pp, int tx, int ty) "pp%d tile %d,%d"
++mali400_pp_jump(uint32_t from, uint32_t to) "polygon list jump at 0x%08x to 0x%08x"
+ mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
+ 
+ # exynos4412_adc.c

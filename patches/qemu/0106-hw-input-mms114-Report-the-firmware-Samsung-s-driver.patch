@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:52:08 +0100
+Subject: [PATCH] hw/input/mms114: Report the firmware Samsung's driver expects
+
+Samsung's mms_ts driver in the S III's 3.0 kernels (CM11 and stock)
+reflashes the controller when its firmware version (register 0xf3) is
+older than 0xbb, through an in-system programming protocol the model
+does not have; when that fails it unregisters the touchscreen.  Report
+version 0xbb, so that it keeps the firmware and Android gets a touch
+screen.  Mainline only prints the version.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/input/mms114.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/hw/input/mms114.c b/hw/input/mms114.c
+index c67e456..481cbaa 100644
+--- a/hw/input/mms114.c
++++ b/hw/input/mms114.c
+@@ -199,10 +199,14 @@ static void mms114_reset_hold(Object *obj, ResetType type)
+     s->num_events = 0;
+     s->out_len = 0;
+     s->pressed = s->was_pressed = false;
+-    /* TSP revision, hardware revision, firmware version */
++    /*
++     * TSP revision, hardware revision, firmware version.  Samsung's mms_ts
++     * driver reflashes any firmware older than 0xbb, the last one it ships
++     * for the S III, and gives up on the chip when that fails.
++     */
+     s->reg[REG_TSP_REV] = 0x01;
+     s->reg[REG_TSP_REV + 1] = 0x01;
+-    s->reg[REG_TSP_REV + 3] = 0x10;
++    s->reg[REG_TSP_REV + 3] = 0xbb;
+ }
+ 
+ static void mms114_reset_exit(Object *obj, ResetType type)

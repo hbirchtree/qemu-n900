@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:45 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Reset the PMICs
+
+The PM8921 and PM8821 are realized on no bus, so system reset never
+reached them and their reset values were never set: GPIO pull-ups read
+low (the volume keys read as held, so Android started in safe mode),
+interrupts were not masked and the RTC not enabled.  Register them for
+system reset.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 4592a34..d5da923 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -33,6 +33,7 @@
+ #include "hw/misc/unimp.h"
+ #include "hw/arm/qcom-apq8064.h"
+ #include "system/system.h"
++#include "system/reset.h"
+ #include "system/address-spaces.h"
+ #include "target/arm/arm-powerctl.h"
+ #include "trace.h"
+@@ -650,6 +651,9 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+         !qdev_realize(DEVICE(&s->pm8821), NULL, errp)) {
+         return;
+     }
++    /* they sit on no bus, so system reset would pass them by */
++    qemu_register_resettable(OBJECT(&s->pm8921));
++    qemu_register_resettable(OBJECT(&s->pm8821));
+     qdev_connect_gpio_out(DEVICE(&s->pm8921), 0, qemu_irq_invert(
+         qdev_get_gpio_in(DEVICE(&s->tlmm), APQ8064_GPIO_PM8921_IRQ)));
+     qdev_connect_gpio_out(DEVICE(&s->pm8821), 0, qemu_irq_invert(

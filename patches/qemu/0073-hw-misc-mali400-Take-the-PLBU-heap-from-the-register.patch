@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:12:28 +0100
+Subject: [PATCH] hw/misc/mali400: Take the PLBU heap from the registers when
+ the PLBU starts
+
+The model only latched the tile heap start and end on UPDATE_PLBU_ALLOC.
+Lima sets that bit in the same write that starts the job, but Mali's own
+driver (r3p2) writes the allocation registers and then only START_VS |
+START_PLBU, so its jobs ran with an empty heap, went out of memory at
+once and got their polygon lists from the emergency heap.  Latch the
+registers when the PLBU starts as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/hw/misc/mali400.c b/hw/misc/mali400.c
+index 0766b87..fcab015 100644
+--- a/hw/misc/mali400.c
++++ b/hw/misc/mali400.c
+@@ -677,6 +677,17 @@ static void mali_gp_cmd(Mali400Priv *p, uint32_t v)
+         j->plbucl_end = p->gp_regs[GP_PLBUCL_END / 4];
+         j->run_vs = v & GP_CMD_START_VS;
+         j->run_plbu = v & GP_CMD_START_PLBU;
++        if (j->run_plbu && !(v & GP_CMD_UPDATE_ALLOC)) {
++            /*
++             * Starting the PLBU takes the heap from the allocation
++             * registers as they stand.  Lima also sets UPDATE_PLBU_ALLOC
++             * in the same write, Mali's own driver does not.
++             */
++            qemu_mutex_lock(&c->lock);
++            c->heap_start = p->gp_regs[GP_ALLOC_START / 4];
++            c->heap_end = p->gp_regs[GP_ALLOC_END / 4];
++            qemu_mutex_unlock(&c->lock);
++        }
+         p->gp_status &= ~GP_STATUS_BUS_STOPPED;
+         if (j->run_vs) {
+             p->gp_status |= GP_STATUS_VS_ACTIVE;

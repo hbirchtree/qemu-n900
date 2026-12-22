@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:27:53 +0100
+Subject: [PATCH] hw/arm/virt: Add an optional Mali-400 GPU
+
+Add "-machine virt,mali400=on" to put a Mali-400 MP4 at 0x09100000 with
+SPIs 176-186 and an "arm,mali-400" device tree node (interrupts gp,
+gpmmu, pp0..3, ppmmu0..3 and pmu; bus and core clocks from the APB
+clock), so drm/lima and Mesa can be tested against the model without an
+Exynos board.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig        |  1 +
+ hw/arm/virt.c         | 73 +++++++++++++++++++++++++++++++++++++++++++
+ include/hw/arm/virt.h |  2 ++
+ 3 files changed, 76 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6287023..8a2d0cc 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -9,6 +9,7 @@ config ARM_VIRT
+     imply TPM_TIS_I2C
+     imply NVDIMM
+     imply IOMMUFD
++    imply MALI400
+     select ARM_GIC
+     select ARM_GICV5 if TCG
+     select ACPI
+diff --git a/hw/arm/virt.c b/hw/arm/virt.c
+index 219597c..8aa1156 100644
+--- a/hw/arm/virt.c
++++ b/hw/arm/virt.c
+@@ -211,6 +211,7 @@ static const MemMapEntry base_memmap[] = {
+     [VIRT_PVTIME] =             { 0x090a0000, 0x00010000 },
+     [VIRT_SECURE_GPIO] =        { 0x090b0000, 0x00001000 },
+     [VIRT_ACPI_PCIHP] =         { 0x090c0000, ACPI_PCIHP_SIZE },
++    [VIRT_MALI400] =            { 0x09100000, 0x00010000 },
+     [VIRT_MMIO] =               { 0x0a000000, 0x00000200 },
+     /* ...repeating for a total of NUM_VIRTIO_TRANSPORTS, each of that size */
+     [VIRT_PLATFORM_BUS] =       { 0x0c000000, 0x02000000 },
+@@ -272,6 +273,7 @@ static const int a15irqmap[] = {
+     [VIRT_GIC_V2M] = 48, /* ...to 48 + NUM_GICV2M_SPIS - 1 */
+     [VIRT_SMMU] = 74,    /* ...to 74 + NUM_SMMU_IRQS - 1 */
+     [VIRT_PLATFORM_BUS] = 112, /* ...to 112 + PLATFORM_BUS_NUM_IRQS -1 */
++    [VIRT_MALI400] = 176, /* ...to 186 */
+ };
+ 
+ static void create_randomness(MachineState *ms, const char *node)
+@@ -1576,6 +1578,53 @@ static void create_rtc(const VirtMachineState *vms)
+     g_free(nodename);
+ }
+ 
++/*
++ * Optional ARM Mali-400 MP4 GPU, as a test bed for the Exynos 4412 GPU
++ * model: drm/lima binds to the "arm,mali-400" node.
++ */
++static void create_mali400(const VirtMachineState *vms)
++{
++    static const char *const irq_names[] = {
++        "gp", "gpmmu", "pp0", "ppmmu0", "pp1", "ppmmu1",
++        "pp2", "ppmmu2", "pp3", "ppmmu3", "pmu",
++    };
++    const int nirq = ARRAY_SIZE(irq_names);
++    hwaddr base = vms->memmap[VIRT_MALI400].base;
++    hwaddr size = vms->memmap[VIRT_MALI400].size;
++    int irq = vms->irqmap[VIRT_MALI400];
++    MachineState *ms = MACHINE(vms);
++    g_autofree uint32_t *irqs = g_new(uint32_t, nirq * 3);
++    GString *names = g_string_new(NULL);
++    DeviceState *dev;
++    char *nodename;
++
++    dev = qdev_new("mali400");
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base);
++    for (int i = 0; i < nirq; i++) {
++        sysbus_connect_irq(SYS_BUS_DEVICE(dev), i,
++                           qdev_get_gpio_in(vms->gic, irq + i));
++        irqs[i * 3] = cpu_to_be32(gic_fdt_irq_type_spi(vms));
++        irqs[i * 3 + 1] = cpu_to_be32(irq + i);
++        irqs[i * 3 + 2] = cpu_to_be32(GIC_FDT_IRQ_FLAGS_LEVEL_HI);
++        g_string_append_len(names, irq_names[i], strlen(irq_names[i]) + 1);
++    }
++
++    nodename = g_strdup_printf("/gpu@%" PRIx64, base);
++    qemu_fdt_add_subnode(ms->fdt, nodename);
++    qemu_fdt_setprop_string(ms->fdt, nodename, "compatible", "arm,mali-400");
++    qemu_fdt_setprop_sized_cells(ms->fdt, nodename, "reg", 2, base, 2, size);
++    qemu_fdt_setprop(ms->fdt, nodename, "interrupts", irqs,
++                     nirq * 3 * sizeof(uint32_t));
++    qemu_fdt_setprop(ms->fdt, nodename, "interrupt-names", names->str,
++                     names->len);
++    qemu_fdt_setprop_cells(ms->fdt, nodename, "clocks", vms->clock_phandle,
++                           vms->clock_phandle);
++    qemu_fdt_setprop(ms->fdt, nodename, "clock-names", "bus\0core", 9);
++    g_string_free(names, true);
++    g_free(nodename);
++}
++
+ static DeviceState *gpio_key_dev;
+ static void virt_powerdown_req(Notifier *n, void *opaque)
+ {
+@@ -3208,6 +3257,10 @@ static void machvirt_init(MachineState *machine)
+ 
+     create_rtc(vms);
+ 
++    if (vms->mali400) {
++        create_mali400(vms);
++    }
++
+     create_pcie(vms);
+     create_cxl_host_reg_region(vms);
+ 
+@@ -3600,6 +3653,20 @@ static void virt_set_ras(Object *obj, bool value, Error **errp)
+     vms->ras = value;
+ }
+ 
++static bool virt_get_mali400(Object *obj, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++
++    return vms->mali400;
++}
++
++static void virt_set_mali400(Object *obj, bool value, Error **errp)
++{
++    VirtMachineState *vms = VIRT_MACHINE(obj);
++
++    vms->mali400 = value;
++}
++
+ static bool virt_get_mte(Object *obj, Error **errp)
+ {
+     VirtMachineState *vms = VIRT_MACHINE(obj);
+@@ -4294,6 +4361,12 @@ static void virt_machine_class_init(ObjectClass *oc, const void *data)
+                                           "Set on/off to enable/disable "
+                                           "bypass_iommu for default root bus");
+ 
++    object_class_property_add_bool(oc, "mali400", virt_get_mali400,
++                                   virt_set_mali400);
++    object_class_property_set_description(oc, "mali400",
++                                          "Set on/off to add an ARM Mali-400 "
++                                          "MP4 GPU (default: off)");
++
+     object_class_property_add_bool(oc, "ras", virt_get_ras,
+                                    virt_set_ras);
+     object_class_property_set_description(oc, "ras",
+diff --git a/include/hw/arm/virt.h b/include/hw/arm/virt.h
+index 22e66d1..ea82d18 100644
+--- a/include/hw/arm/virt.h
++++ b/include/hw/arm/virt.h
+@@ -100,6 +100,7 @@ enum {
+     VIRT_GWDT_WS0,
+     VIRT_GWDT_REFRESH,
+     VIRT_GWDT_CONTROL,
++    VIRT_MALI400,
+     VIRT_LOWMEMMAP_LAST,
+ };
+ 
+@@ -175,6 +176,7 @@ struct VirtMachineState {
+     bool tcg_its;
+     bool virt;
+     bool ras;
++    bool mali400;
+     bool mte;
+     bool dtb_randomness;
+     bool second_ns_uart_present;

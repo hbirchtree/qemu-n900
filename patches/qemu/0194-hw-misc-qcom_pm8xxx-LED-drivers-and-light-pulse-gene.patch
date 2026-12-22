@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:29:52 +0100
+Subject: [PATCH] hw/misc/qcom_pm8xxx: LED drivers and light pulse generator,
+ chip revision
+
+Model the PM8921's three low current LED drivers and its light pulse
+generator (LPG), as far as Linux uses them for notification lights:
+ - LED_CTRL (0x131-0x133): current in 2 mA steps and the source, manual
+   or the output of LPG bank 4, 5 or 6;
+ - the LPG's eight banks of seven registers behind BANK_SEL, BANK_EN and
+   the 64 entry lookup table of duty values: a plain PWM duty, or a ramp
+   through the table, one entry per step of 1 to 512 ms, with pauses at
+   either end, looping and reversing.
+qcom_pm8xxx_led_level() gives an LED's brightness at the current
+virtual time, so that blinking and breathing show when it is read.
+
+Report the PM8921's revision as the chip does (0x06f3 in HWREV_2:HWREV):
+Linux 3.4 identifies the PMIC from it, and with the old values it found
+no PM8921 and refused the LEDs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_pm8xxx.c         | 168 +++++++++++++++++++++++++++++++++-
+ include/hw/misc/qcom_pm8xxx.h |  10 ++
+ 2 files changed, 176 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/qcom_pm8xxx.c b/hw/misc/qcom_pm8xxx.c
+index bde4b93..4b461ae 100644
+--- a/hw/misc/qcom_pm8xxx.c
++++ b/hw/misc/qcom_pm8xxx.c
+@@ -57,6 +57,36 @@
+ #define GPIO_BANK_WRITE     0x80
+ #define PM8921_IRQ_GPIO(n)  (0xc0 + (n))
+ 
++/*
++ * Low current LED drivers: current in 2 mA steps (bits 7:3) and the
++ * source (bits 2:0): manual, or the output of LPG bank 4, 5 or 6.
++ */
++#define REG_LED_CTRL(n)     (0x131 + (n))
++#define LED_CTRL_SRC_MANUAL 0
++#define LED_CTRL_SRC_PWM3   3
++#define LED_MAX_LEVEL       20          /* 40 mA, Linux's maximum */
++
++/*
++ * Light pulse generator: 8 PWM banks of 7 registers, selected with
++ * BANK_SEL, and a 64 entry lookup table of duty values for patterns.
++ */
++#define REG_LPG_CTL(n)      (0x13c + (n))
++#define REG_LPG_BANK_SEL    0x143
++#define REG_LPG_BANK_EN     0x144
++#define REG_LPG_LUT_CFG0    0x145
++#define REG_LPG_LUT_CFG1    0x146
++#define LPG0_OUTPUT_EN      0x08
++#define LPG0_PWM_EN         0x04
++#define LPG0_RAMP_GEN_EN    0x02
++#define LPG0_RAMP_START     0x01
++#define LPG1_REVERSE        0x80
++#define LPG1_BYPASS_LUT     0x40
++#define LPG2_LOOP           0x80
++#define LPG2_RAMP_UP        0x40
++#define LPG5_PAUSE_HI_EN    0x02
++#define LPG5_SIZE_9_BIT     0x01
++#define LPG6_PAUSE_LO_EN    0x02
++
+ #define PM8921_IRQ_PWRKEY_PRESS     50
+ #define PM8921_IRQ_PWRKEY_RELEASE   51
+ 
+@@ -175,6 +205,112 @@ static void pm8xxx_adc_convert(QcomPm8xxxState *s)
+     pm8xxx_set_rt(s, PM8921_IRQ_ADC_EOC, 0);
+ }
+ 
++static const uint16_t lpg_step_ms[16] = {
++    0, 1, 2, 3, 4, 6, 8, 16, 18, 24, 32, 36, 64, 128, 256, 512
++};
++
++static const uint16_t lpg_pause_steps[64] = {
++    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
++    23, 28, 31, 42, 47, 56, 63, 83, 94, 111, 125, 167, 188, 222, 250, 333,
++    375, 500, 667, 750, 800, 900, 1000, 1100,
++    1200, 1300, 1400, 1500, 1600, 1800, 2000, 2500,
++    3000, 3500, 4000, 4500, 5000, 5500, 6000, 6500,
++    7000, 7000, 7000, 7000, 7000, 7000, 7000, 7000
++};
++
++/* Output of LPG bank @b now, 0-255 */
++static uint8_t pm8xxx_lpg_level(QcomPm8xxxState *s, int b)
++{
++    const uint8_t *c = s->lpg[b];
++    int size = (c[5] & LPG5_SIZE_9_BIT) ? 9 : 6;
++    int max = (1 << size) - 1;
++    int lo, hi, n, step, pause_hi, pause_lo, idx, len;
++    int64_t t;
++    uint32_t value;
++
++    if (!(s->regs[REG_LPG_BANK_EN] & BIT(b)) ||
++        (c[0] & (LPG0_OUTPUT_EN | LPG0_PWM_EN)) !=
++        (LPG0_OUTPUT_EN | LPG0_PWM_EN)) {
++        return 0;
++    }
++    if ((c[1] & LPG1_BYPASS_LUT) || !(c[0] & LPG0_RAMP_GEN_EN)) {
++        value = c[3] | ((c[4] & 0x80) << 1);
++        return MIN(value, max) * 255 / max;
++    }
++
++    /*
++     * A ramp through the table from the low to the high index (or down),
++     * one entry per step, pausing at either end; with REVERSE it comes
++     * back the other way, with LOOP it starts over.
++     */
++    lo = c[2] & 0x3f;
++    hi = MAX(c[1] & 0x3f, lo);
++    n = hi - lo + 1;
++    step = MAX(lpg_step_ms[c[0] >> 4], 1);
++    pause_hi = (c[5] & LPG5_PAUSE_HI_EN) ? lpg_pause_steps[c[5] >> 2] * step
++                                         : 0;
++    pause_lo = (c[6] & LPG6_PAUSE_LO_EN) ? lpg_pause_steps[c[6] >> 2] * step
++                                         : 0;
++    t = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->lpg_start_ns[b]) /
++        SCALE_MS;
++    len = (c[1] & LPG1_REVERSE) ? 2 * n * step + pause_hi + pause_lo
++                                : n * step + pause_hi + pause_lo;
++    if (t >= len && !(c[2] & LPG2_LOOP)) {
++        t = len - 1;
++    }
++    t %= len;
++
++    /* the steps of one cycle, as table positions 0..n-1 going up */
++    if (c[1] & LPG1_REVERSE) {
++        if (t < pause_lo) {
++            idx = 0;
++        } else if ((t -= pause_lo) < n * step) {
++            idx = t / step;
++        } else if ((t -= n * step) < pause_hi) {
++            idx = n - 1;
++        } else {
++            idx = n - 1 - (t - pause_hi) / step;
++        }
++        if (!(c[2] & LPG2_RAMP_UP)) {
++            idx = n - 1 - idx;
++        }
++    } else {
++        bool up = c[2] & LPG2_RAMP_UP;
++        int start_pause = up ? pause_lo : pause_hi;
++
++        if (t < start_pause) {
++            idx = 0;
++        } else if ((t -= start_pause) < n * step) {
++            idx = t / step;
++        } else {
++            idx = n - 1;
++        }
++        if (!up) {
++            idx = n - 1 - idx;
++        }
++    }
++    value = s->lpg_lut[lo + MIN(MAX(idx, 0), n - 1)];
++    return MIN(value, max) * 255 / max;
++}
++
++uint8_t qcom_pm8xxx_led_level(QcomPm8xxxState *s, int n)
++{
++    uint8_t ctrl = s->regs[REG_LED_CTRL(n)];
++    int level = ctrl >> 3, src = ctrl & 7;
++
++    if (!level) {
++        return 0;
++    }
++    if (src == LED_CTRL_SRC_MANUAL) {
++        return MIN(level, LED_MAX_LEVEL) * 255 / LED_MAX_LEVEL;
++    }
++    if (src <= LED_CTRL_SRC_PWM3) {
++        /* PWM1-3 are LPG banks 4-6 */
++        return pm8xxx_lpg_level(s, 3 + src);
++    }
++    return 0;           /* test modes */
++}
++
+ static uint32_t pm8xxx_rtc_now(QcomPm8xxxState *s)
+ {
+     return qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND +
+@@ -194,6 +330,9 @@ static uint8_t qcom_pm8xxx_read(QcomPm8xxxState *s, uint16_t addr)
+     }
+     if (s->has_irq_ctrl) {
+         switch (addr) {
++        case REG_LPG_CTL(0) ... REG_LPG_CTL(6):
++            return s->lpg[s->regs[REG_LPG_BANK_SEL] % PM8921_LPG_BANKS]
++                         [addr - REG_LPG_CTL(0)];
+         case REG_IRQ_ROOT:
+             return pm8xxx_root_bits(s);
+         case REG_IRQ_M_STATUS1 ... REG_IRQ_M_STATUS4:
+@@ -260,6 +399,24 @@ static void qcom_pm8xxx_write(QcomPm8xxxState *s, uint16_t addr,
+             }
+             return;
+         }
++        case REG_LPG_CTL(0) ... REG_LPG_CTL(6): {
++            int b = s->regs[REG_LPG_BANK_SEL] % PM8921_LPG_BANKS;
++            int i = addr - REG_LPG_CTL(0);
++
++            if (i == 0 && (val & LPG0_RAMP_START) &&
++                !(s->lpg[b][0] & LPG0_RAMP_START)) {
++                s->lpg_start_ns[b] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++            }
++            s->lpg[b][i] = val;
++            return;
++        }
++        case REG_LPG_LUT_CFG1:
++            if (!(val & 0x40)) {        /* not a read back */
++                s->lpg_lut[val & 0x3f] = s->regs[REG_LPG_LUT_CFG0] |
++                                         ((val & 0x80) << 1);
++            }
++            s->regs[addr] = val;
++            return;
+         case REG_ADC_CNTRL1:
+             s->regs[addr] = val;
+             if ((val & ADC_CNTRL1_REQ) && (val & ADC_CNTRL1_EN_ARB)) {
+@@ -304,6 +461,9 @@ static void pm8xxx_reset(DeviceState *dev)
+     memset(s->gpio_bank_sel, 0, sizeof(s->gpio_bank_sel));
+     memset(s->irq_pending, 0, sizeof(s->irq_pending));
+     memset(s->irq_rt, 0, sizeof(s->irq_rt));
++    memset(s->lpg, 0, sizeof(s->lpg));
++    memset(s->lpg_start_ns, 0, sizeof(s->lpg_start_ns));
++    memset(s->lpg_lut, 0, sizeof(s->lpg_lut));
+     /* all interrupts masked, edge triggered */
+     memset(s->irq_cfg, IRQF_MASK_FE | IRQF_MASK_RE, sizeof(s->irq_cfg));
+     for (i = 0; i < PM8921_NUM_GPIOS; i++) {
+@@ -333,6 +493,9 @@ static const VMStateDescription vmstate_pm8xxx = {
+         VMSTATE_UINT8_ARRAY(regs, QcomPm8xxxState, PM8XXX_NUM_REGS),
+         VMSTATE_UINT8_2DARRAY(gpio_bank, QcomPm8xxxState, PM8921_NUM_GPIOS, 8),
+         VMSTATE_UINT8_ARRAY(gpio_bank_sel, QcomPm8xxxState, PM8921_NUM_GPIOS),
++        VMSTATE_UINT8_2DARRAY(lpg, QcomPm8xxxState, PM8921_LPG_BANKS, 7),
++        VMSTATE_INT64_ARRAY(lpg_start_ns, QcomPm8xxxState, PM8921_LPG_BANKS),
++        VMSTATE_UINT16_ARRAY(lpg_lut, QcomPm8xxxState, PM8921_LPG_LUT),
+         VMSTATE_UINT8_ARRAY(irq_cfg, QcomPm8xxxState, PM8XXX_NUM_IRQS),
+         VMSTATE_UINT8_ARRAY(irq_rt, QcomPm8xxxState, PM8XXX_NUM_IRQS),
+         VMSTATE_UINT8_ARRAY(irq_pending, QcomPm8xxxState, PM8XXX_NUM_IRQS),
+@@ -362,8 +525,9 @@ static void pm8921_init(Object *obj)
+     QcomPm8xxxState *s = QCOM_PM8XXX(obj);
+ 
+     s->has_irq_ctrl = true;
+-    s->hwrev = 0x03;        /* PM8921 v3 */
+-    s->hwrev2 = 0xf4;
++    /* PM8921 3.0: Linux 3.4 checks the chip in (HWREV_2 << 8 | HWREV) */
++    s->hwrev = 0xf3;
++    s->hwrev2 = 0x06;
+ }
+ 
+ static void pm8821_init(Object *obj)
+diff --git a/include/hw/misc/qcom_pm8xxx.h b/include/hw/misc/qcom_pm8xxx.h
+index 58e60f7..8386c22 100644
+--- a/include/hw/misc/qcom_pm8xxx.h
++++ b/include/hw/misc/qcom_pm8xxx.h
+@@ -24,6 +24,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomSsbiState, QCOM_SSBI)
+ #define PM8XXX_NUM_REGS     0x400
+ #define PM8XXX_NUM_IRQS     256
+ #define PM8921_NUM_GPIOS    44
++#define PM8921_LPG_BANKS    8
++#define PM8921_LPG_LUT      64
++#define PM8921_NUM_LEDS     3
+ 
+ /*
+  * GPIO inputs: "gpio" 0..43, levels on the PMIC's GPIO pins (PM8921);
+@@ -50,8 +53,15 @@ struct QcomPm8xxxState {
+     /* RTC: seconds = rtc_offset + host clock */
+     int64_t rtc_offset;
+     uint8_t rtc_write[4];
++    /* light pulse generator: PWM banks with a shared lookup table */
++    uint8_t lpg[PM8921_LPG_BANKS][7];
++    int64_t lpg_start_ns[PM8921_LPG_BANKS];
++    uint16_t lpg_lut[PM8921_LPG_LUT];
+ };
+ 
++/* Brightness 0-255 of low current LED driver @n (0-2) at this moment */
++uint8_t qcom_pm8xxx_led_level(QcomPm8xxxState *s, int n);
++
+ struct QcomSsbiState {
+     SysBusDevice parent_obj;
+ 

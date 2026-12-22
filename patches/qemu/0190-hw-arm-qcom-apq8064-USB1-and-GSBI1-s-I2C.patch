@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:04:47 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: USB1 and GSBI1's I2C
+
+Add the OTG port's controller, USB1 (qcom-hsusb at 0x12500000, SPI
+100), and GSBI1's QUP as an I2C controller (0x12460000, SPI 194) for
+the board's devices.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |  4 ++++
+ hw/arm/qcom-apq8064.c         | 22 ++++++++++++++++++++++
+ include/hw/arm/qcom-apq8064.h |  4 ++++
+ 3 files changed, 30 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 7c07d45..6c86cc3 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -374,6 +374,10 @@ config QCOM_APQ8064
+     select QCOM_MDP4
+     select ADRENO3XX
+     select QCOM_BAM
++    select QCOM_HSUSB
++    select QCOM_QUP_I2C
++    select BQ27541
++    select SMB345
+ 
+ config ALLWINNER_H3
+     bool
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index d5da923..0dd514a 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -79,6 +79,10 @@
+ #define APQ8064_SPI_TLMM        16
+ #define APQ8064_SPI_SDCC1       104
+ #define APQ8064_SPI_SDCC1_BAM   98
++#define APQ8064_USB1            0x12500000
++#define APQ8064_GSBI1_QUP       0x12460000
++#define APQ8064_SPI_GSBI1_QUP   194
++#define APQ8064_SPI_USB1        100
+ #define APQ8064_SPI_GPU         80
+ #define APQ8064_SPI_MDP         75
+ #define APQ8064_SPI_DSI         82
+@@ -499,6 +503,8 @@ static void apq8064_init(Object *obj)
+     object_initialize_child(obj, "gpu", &s->gpu, TYPE_ADRENO320);
+     object_initialize_child(obj, "bamdma-bam", &s->bamdma_bam, TYPE_QCOM_BAM);
+     object_initialize_child(obj, "sdcc1-bam", &s->sdcc1_bam, TYPE_QCOM_BAM);
++    object_initialize_child(obj, "usb1", &s->usb1, TYPE_QCOM_HSUSB);
++    object_initialize_child(obj, "qup1", &s->qup1, TYPE_QCOM_QUP_I2C);
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -687,6 +693,22 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->sdcc1), 0,
+                        apq8064_spi(s, APQ8064_SPI_SDCC1));
+ 
++    /* GSBI1's QUP as an I2C controller (the board's devices go on it) */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->qup1), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->qup1), 0, APQ8064_GSBI1_QUP);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->qup1), 0,
++                       apq8064_spi(s, APQ8064_SPI_GSBI1_QUP));
++
++    /* USB1: the OTG port, here as a host with its EHCI bus */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->usb1), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->usb1), 0, APQ8064_USB1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->usb1), 0,
++                       apq8064_spi(s, APQ8064_SPI_USB1));
++
+     /* IOMMUs of the multimedia cores */
+     for (i = 0; i < APQ8064_NUM_IOMMU; i++) {
+         sbd = SYS_BUS_DEVICE(&s->iommu[i]);
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 9e566bd..6c9b9c7 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -24,6 +24,8 @@
+ #include "hw/display/qcom_dsi.h"
+ #include "hw/misc/adreno3xx.h"
+ #include "hw/dma/qcom_bam.h"
++#include "hw/usb/qcom-hsusb.h"
++#include "hw/i2c/qcom_qup_i2c.h"
+ #include "target/arm/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -85,6 +87,8 @@ struct QcomApq8064State {
+     Adreno3xxState gpu;
+     QcomBamState bamdma_bam;
+     QcomBamState sdcc1_bam;
++    QcomHsusbState usb1;
++    QcomQupI2cState qup1;       /* GSBI1 I2C */
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;

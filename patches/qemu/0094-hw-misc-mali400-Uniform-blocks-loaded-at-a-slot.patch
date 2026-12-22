@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:29:47 +0100
+Subject: [PATCH] hw/misc/mali400: Uniform blocks loaded at a slot
+
+The vertex shader uniform command carries the block's size in bytes in
+bits 27:12 and the first vec4 slot it loads in bits 11:0.  Mali's own
+driver loads OpenGL ES 1.1 state that way: the shader's constants at slot
+0 and the matrices and viewport transform as a second block at slot 27.
+The model took every uniform command as the block at slot 0, so the
+second replaced the first and the matrices never reached the shader:
+every OpenGL ES 1.1 draw, Samsung's SurfaceFlinger composition among
+them, ended with its vertices at w = 0 and was dropped.
+
+Keep the block at slot 0 as before and load further blocks over the
+uniform space at their slots.  Three OpenGL ES 1.1 test draws (flat,
+textured, blended) now match a Galaxy S III bit for bit.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_gp.c | 34 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index 931605d..dfbbd42 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -492,11 +492,18 @@ static void gp_store_output(MaliMem *m, uint32_t base, uint32_t desc,
+ 
+ #define GP_MAX_DRAWS 4096
+ 
++#define GP_MAX_UNIFORM_BLOCKS 8
++
+ typedef struct VSState {
+     /* point size output of each draw, for the PLBU */
+     uint32_t *psize_addr;
+     uint32_t ndraws;
+     uint32_t uniform_addr, uniform_size;
++    /* further uniform blocks, loaded from their own address at a slot */
++    struct {
++        uint32_t addr, start, size;
++    } ublock[GP_MAX_UNIFORM_BLOCKS];
++    int nublocks;
+     uint32_t shader_addr, shader_size;
+     uint32_t attr_addr, vary_addr;
+     int nr_attr, nr_vary;
+@@ -599,6 +606,14 @@ static bool gp_vs_draw(MaliCore *c, VSState *st, uint32_t num)
+         }
+         off += len;
+     }
++    for (int b = 0; b < st->nublocks; b++) {
++        uint32_t start = st->ublock[b].start;
++        uint32_t size = MIN(st->ublock[b].size, (vs.temp_vec4s - start) * 16);
++
++        if (start < vs.temp_vec4s) {
++            mali_read(m, st->ublock[b].addr, (uint8_t *)temp + start * 16, size);
++        }
++    }
+     for (int i = 0; i < vs.temp_vec4s * 4; i++) {
+         uint32_t w;
+ 
+@@ -714,8 +729,23 @@ static bool gp_run_vs(MaliCore *c, uint32_t start, uint32_t end,
+             st.vary_addr = lo;
+             st.nr_vary = MIN((hi & 0x0fffffff) >> 17, 16);
+         } else if ((hi & 0xff000000) == 0x30000000) {
+-            st.uniform_addr = lo;
+-            st.uniform_size = (hi & 0x0fffffff) >> 12;
++            /*
++             * Uniforms: size in bytes in bits 27:12, first vec4 slot in
++             * bits 11:0.  Mali's own driver loads OpenGL ES 1.1 state as
++             * a second block at a later slot.
++             */
++            uint32_t slot = hi & 0xfff, bytes = (hi & 0x0ffff000) >> 12;
++
++            if (slot == 0) {
++                st.uniform_addr = lo;
++                st.uniform_size = bytes;
++                st.nublocks = 0;
++            } else if (st.nublocks < GP_MAX_UNIFORM_BLOCKS) {
++                st.ublock[st.nublocks].addr = lo;
++                st.ublock[st.nublocks].start = slot;
++                st.ublock[st.nublocks].size = bytes;
++                st.nublocks++;
++            }
+         } else if ((hi & 0xff000000) == 0x40000000) {
+             st.shader_addr = lo;
+             if (!st.shader_size) {

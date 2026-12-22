@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:12:55 +0100
+Subject: [PATCH] hw/misc/mali400: Half float behaviour measured on a Galaxy S
+ III
+
+Measurements on a real S III (Mali-400 MP4, r3p2 driver) of fragment
+shader arithmetic:
+
+- results below the smallest normal half float (2^-14) are zero:
+  length(vec2(0.003, 0.004)) gives 0, (x * 0.00001) * 100000.0 gives 0;
+- no NaN is ever seen: 0.0/0.0 and sqrt(-1.0) compare equal to
+  themselves.  What the chip returns instead is not known; use 0;
+- a varying passed straight to texture2D keeps about 17 significant bits
+  (good to ~128 repeats of a 256-texel REPEAT texture), while any
+  arithmetic on the coordinate brings it down to half floats (tiling
+  breaks from 4 repeats).
+
+Flush subnormal results and NaNs where fragment values are rounded to
+half floats, and round interpolated coordinates on the direct
+varying-to-sampler path to 16 stored mantissa bits instead of keeping
+them at full precision.  Values that go through registers were already
+half floats.
+
+Other findings from the same measurements belong elsewhere: uniforms are
+converted to half floats by the driver on the CPU (by truncation, 70000
+becoming 0), "precision highp" is a compiler matter, and 2047 + 2 = 2048
+and gl_FragCoord losing its .5 from row 1024 follow from half floats.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 43 +++++++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index a459803..0f9a412 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -1186,9 +1186,46 @@ static float pp_alu(int op, float a, float b, bool acc)
+     }
+ }
+ 
++/*
++ * Fragment values are half floats.  Measured on a Galaxy S III: results
++ * below the smallest normal half float (2^-14) flush to zero, and no NaN is
++ * ever seen (0/0 and sqrt(-1) compare equal to themselves).  What the chip
++ * returns instead of a NaN is not known; 0 is used.
++ */
+ static inline float pp_round(PPQuad *q, float v)
+ {
+-    return q->fp16 ? mali_round_f16(v) : v;
++    if (!q->fp16) {
++        return v;
++    }
++    if (isnan(v)) {
++        return 0.0f;
++    }
++    v = mali_round_f16(v);
++    if (fabsf(v) < 0x1p-14f) {
++        return copysignf(0.0f, v);
++    }
++    return v;
++}
++
++/*
++ * A varying that goes straight to the sampler keeps more precision than a
++ * register: on the S III such coordinates hold about 128 repeats of a
++ * 256-texel texture, which fits 17 significant bits (16 stored mantissa
++ * bits, as fp24 would have).  Coordinates computed in registers have
++ * already been rounded to half floats.
++ */
++static inline float pp_round_coord(PPQuad *q, float v)
++{
++    uint32_t x;
++
++    if (!q->fp16 || !isfinite(v)) {
++        return v;
++    }
++    memcpy(&x, &v, 4);
++    x += 0x3f + ((x >> 7) & 1);     /* to nearest even, 7 bits dropped */
++    x &= ~0x7fu;
++    memcpy(&v, &x, 4);
++    return v;
+ }
+ 
+ static void pp_write_vec(PPQuad *q, int l, int dest, int mask,
+@@ -1397,7 +1434,9 @@ static void pp_exec_varying(PPState *st, PPQuad *q, const PPInstr *in, int l)
+     } else if (in->v_type < 2 && in->v_persp >= 2) {
+         memcpy(cv, v + (in->v_mask ? ctz32(in->v_mask) : 0), 8);
+     }
+-    memcpy(q->coord[l], cv, 16);
++    for (int i = 0; i < 4; i++) {
++        q->coord[l][i] = pp_round_coord(q, cv[i]);
++    }
+     if (in->v_dest != 15) {
+         pp_write_vec(q, l, in->v_dest, in->v_mask, v, 0);
+     }

@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:40:01 +0100
+Subject: [PATCH] hw/misc/mali400: The texture swap also acts on linear
+ textures without a stride
+
+Textures larger than a few hundred pixels came out with red and blue
+swapped (1920x1280, 2048x1024 and 720x1280 in the probe set; a real
+S III gets them right).  Mali's own driver uploads them to a linear
+staging texture in the bytes the application gave, red first, and
+converts that to a tiled texture on the GPU.  The staging descriptor
+has the swap bit and a stride of 0; window buffers, which hold blue
+first, have the same bit but an explicit stride.  Apply the swap to
+tiled textures and to linear ones without a stride.  (Inferred from
+the probes, not documented.)
+
+Trace a texture descriptor's first word (format, swap, reverse,
+stride) instead of only the format.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 10 +++++++---
+ hw/misc/trace-events |  2 +-
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 8de4c62..4a2c7d5 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -469,7 +469,7 @@ static void pp_parse_texdesc(MaliMem *m, uint32_t addr, PPTexDesc *t)
+         }
+     }
+ #undef TB
+-    trace_mali400_pp_tex(addr, t->format, t->width, t->height, t->tiled,
++    trace_mali400_pp_tex(addr, w[0], t->width, t->height, t->tiled,
+                          t->mip[0], t->mip[1], (int)(t->min_lod * 16),
+                          (int)(t->max_lod * 16), (int)(t->lod_bias * 16));
+     if (!t->width) {
+@@ -806,8 +806,12 @@ static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
+     default:
+         break;
+     }
+-    /* the swap acts on tiled textures only: linear ones are B, G, R, A */
+-    if (t->swap_rb && t->tiled) {
++    /*
++     * The swap acts on tiled textures and on linear ones without a stride
++     * (Mali's driver's upload staging); linear textures with a stride,
++     * such as window buffers, are read B, G, R, A whatever the bit says.
++     */
++    if (t->swap_rb && (t->tiled || !t->stride)) {
+         float tmp = r;
+ 
+         r = bl;
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 588d31f..5b07157 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -476,7 +476,7 @@ mali400_gp_heap_oom(uint32_t start, uint32_t end) "PLBU out of heap at 0x%08x-0x
+ mali400_pp_job(int pp, uint32_t stream, int width, int height) "pp%d stream 0x%08x %dx%d"
+ mali400_pp_wb(int pp, int unit, uint32_t type, uint32_t addr, uint32_t fmt, uint32_t layout, uint32_t pitch, uint32_t flags) "pp%d wb%d type %u addr 0x%08x format 0x%x layout %u pitch %u flags 0x%x"
+ mali400_pp_rsw(uint32_t addr, uint32_t shader, uint32_t w2, uint32_t w3, uint32_t w8, uint32_t w13) "rsw 0x%08x shader 0x%08x blend 0x%08x depth 0x%08x w8 0x%08x w13 0x%08x"
+-mali400_pp_tex(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, int tiled, uint32_t mip0, uint32_t mip1, int min_lod16, int max_lod16, int bias16) "tex 0x%08x format 0x%x %ux%u tiled %d mip0 0x%08x mip1 0x%08x lod*16 %d..%d bias*16 %d"
++mali400_pp_tex(uint32_t addr, uint32_t w0, uint32_t w, uint32_t h, int tiled, uint32_t mip0, uint32_t mip1, int min_lod16, int max_lod16, int bias16) "tex 0x%08x word0 0x%08x %ux%u tiled %d mip0 0x%08x mip1 0x%08x lod*16 %d..%d bias*16 %d"
+ mali400_plbu_store(uint32_t reg, uint32_t addr, uint32_t val) "register 0x%03x to 0x%08x: 0x%08x"
+ mali400_plbu_draw(uint32_t mode, uint32_t start, uint32_t count, bool indexed, uint32_t tw, uint32_t th) "mode %u start %u count %u indexed %d tiles %ux%u"
+ mali400_pp_shader_runaway(uint32_t addr, int n) "shader at 0x%08x (%d instructions) ran past the instruction limit"

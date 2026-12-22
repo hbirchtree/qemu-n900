@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:53:01 +0100
+Subject: [PATCH] hw/arm/asusflo: Lay out SMEM as the boot loader does
+
+Google's Linux 3.4 kernel for the Nexus 7 now finds its SoC:
+
+  socinfo_init: v7, id=109, ver=2.0, raw_id=109, raw_ver=2, ...
+
+and mainline's qcom_smem no longer reports "SMEM is not initialized by
+SBL".
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index a4152b2..0607b6d 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -78,6 +78,7 @@ static void asusflo_init(MachineState *machine)
+      * The first 2 MiB of RAM hold shared memory (SMEM) with the RPM and
+      * the other processors; the boot loader gives Linux the rest.
+      */
++    apq8064_smem_init(APQ8064_DRAM_BASE, ASUSFLO_SMEM_SIZE);
+     asusflo_binfo.loader_start = APQ8064_DRAM_BASE + ASUSFLO_SMEM_SIZE;
+     asusflo_binfo.ram_size = machine->ram_size - ASUSFLO_SMEM_SIZE;
+     asusflo_binfo.board_id = ASUSFLO_BOARD_ID;

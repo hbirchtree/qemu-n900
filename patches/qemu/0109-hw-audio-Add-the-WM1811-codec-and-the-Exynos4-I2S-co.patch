@@ -1,0 +1,1034 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:13:55 +0100
+Subject: [PATCH] hw/audio: Add the WM1811 codec and the Exynos4 I2S controller
+
+The Galaxy S III's sound path.
+
+WM1811: the codec as Linux's wm8994 drivers use it, a register file
+with the device ID and revision, write-1-to-clear interrupt status and
+FLLs that lock at once.  AIF1 plays and records through QEMU's audio
+backend at the sample rate the driver sets, asking the digital interface
+for frames as the backend wants them, so the interface runs at that rate.
+
+Exynos4 I2S (I2S0 of the audio subsystem, slave to the codec): the
+primary transmit and the receive FIFOs with "busy" request lines for the
+PL330, and the secondary transmit FIFO fed by the internal DMA, which
+reads a ring in memory, counts in I2STRNCNT and interrupts at the level
+addresses.  Samsung's low-power audio driver plays through it.  The DMA
+fills the FIFO as soon as it starts, as the hardware does: the driver's
+position reading relies on that.  The audio subsystem's clock registers
+are a register file beside it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/audio/Kconfig               |   7 +
+ hw/audio/exynos4_i2s.c         | 491 +++++++++++++++++++++++++++++++++
+ hw/audio/meson.build           |   2 +
+ hw/audio/trace-events          |  10 +
+ hw/audio/wm1811.c              | 388 ++++++++++++++++++++++++++
+ include/hw/audio/exynos4_i2s.h |  18 ++
+ include/hw/audio/wm1811.h      |  25 ++
+ 7 files changed, 941 insertions(+)
+ create mode 100644 hw/audio/exynos4_i2s.c
+ create mode 100644 hw/audio/wm1811.c
+ create mode 100644 include/hw/audio/exynos4_i2s.h
+ create mode 100644 include/hw/audio/wm1811.h
+
+diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
+index daf060e..d1d613b 100644
+--- a/hw/audio/Kconfig
++++ b/hw/audio/Kconfig
+@@ -42,6 +42,13 @@ config WM8750
+     bool
+     depends on I2C
+ 
++config WM1811
++    bool
++    depends on I2C
++
++config EXYNOS4_I2S
++    bool
++
+ config PL041
+     bool
+ 
+diff --git a/hw/audio/exynos4_i2s.c b/hw/audio/exynos4_i2s.c
+new file mode 100644
+index 0000000..717ef52
+--- /dev/null
++++ b/hw/audio/exynos4_i2s.c
+@@ -0,0 +1,491 @@
++/*
++ * Samsung Exynos4 I2S controller of the audio subsystem (I2S0)
++ *
++ * Two playback paths and one recording path, all clocked by the codec
++ * (the I2S runs as slave on the phones):
++ *  - the primary transmit FIFO, filled through I2STXD by the PL330 (its
++ *    "tx" request line) or the CPU;
++ *  - the secondary transmit FIFO fed by the internal DMA ("I-DMA"): it
++ *    reads I2SSIZE words in a ring from I2SSTR0 on, counting in I2STRNCNT,
++ *    and interrupts when it reaches the address in I2SLVL0ADDR (and
++ *    LVL1-3), which is how Samsung's low-power audio driver gets a period
++ *    interrupt;
++ *  - the receive FIFO, read through I2SRXD by the PL330 ("rx").
++ * The codec asks for frames as its audio backend plays them and hands over
++ * recorded ones (exynos4_i2s_pull/push), so everything moves at the rate
++ * the codec sets.  Primary and secondary streams are mixed.
++ *
++ * The PL330 request lines are "busy" outputs, high while a FIFO cannot take
++ * (tx) or give (rx) data.  The FIFOs hold more than the hardware's 64
++ * entries so that the DMA can keep ahead of the backend's larger chunks;
++ * the counts the registers report stop at 64.
++ *
++ * The audio subsystem's clock registers (AudioSS, 0x03810000) are a plain
++ * register file, as a second memory region.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/fifo32.h"
++#include "hw/core/irq.h"
++#include "hw/core/sysbus.h"
++#include "hw/audio/exynos4_i2s.h"
++#include "migration/vmstate.h"
++#include "system/dma.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define I2SCON          0x00
++#define I2SMOD          0x04
++#define I2SFIC          0x08
++#define I2SPSR          0x0c
++#define I2STXD          0x10
++#define I2SRXD          0x14
++#define I2SFICS         0x18
++#define I2STXDS         0x1c
++#define I2SAHB          0x20
++#define I2SSTR0         0x24
++#define I2SSIZE         0x28
++#define I2STRNCNT       0x2c
++#define I2SLVL0ADDR     0x30    /* to LVL3ADDR at 0x3c */
++#define I2SSTR1         0x40
++#define I2S_NUM_REGS    (0x100 / 4)
++
++#define CON_RSTCLR              BIT(31)
++#define CON_FRXOFSTATUS         BIT(26)
++#define CON_FTXSURSTAT          BIT(24)
++#define CON_TXSFIFO_EMPTY       BIT(22)
++#define CON_TXSFIFO_FULL        BIT(21)
++#define CON_TXSDMA_PAUSE        BIT(20)
++#define CON_TXSDMA_ACTIVE       BIT(18)
++#define CON_FTXURSTATUS         BIT(17)
++#define CON_LRINDEX             BIT(11)
++#define CON_TXFIFO_EMPTY        BIT(10)
++#define CON_RXFIFO_EMPTY        BIT(9)
++#define CON_TXFIFO_FULL         BIT(8)
++#define CON_RXFIFO_FULL         BIT(7)
++#define CON_TXDMA_PAUSE         BIT(6)
++#define CON_RXDMA_PAUSE         BIT(5)
++#define CON_TXCH_PAUSE          BIT(4)
++#define CON_RXCH_PAUSE          BIT(3)
++#define CON_TXDMA_ACTIVE        BIT(2)
++#define CON_RXDMA_ACTIVE        BIT(1)
++#define CON_ACTIVE              BIT(0)
++#define CON_STATUS              (CON_TXSFIFO_EMPTY | CON_TXSFIFO_FULL | \
++                                 CON_LRINDEX | CON_TXFIFO_EMPTY | \
++                                 CON_RXFIFO_EMPTY | CON_TXFIFO_FULL | \
++                                 CON_RXFIFO_FULL)
++#define CON_W1C                 (CON_FRXOFSTATUS | CON_FTXSURSTAT | \
++                                 CON_FTXURSTATUS)
++
++#define MOD_BLCS_SHIFT          26
++#define MOD_BLCP_SHIFT          24
++#define MOD_BLC_SHIFT           13
++#define MOD_BLC_24BIT           2
++
++#define FIC_TFLUSH              BIT(15)
++#define FIC_RFLUSH              BIT(7)
++
++#define AHB_DMAEN               BIT(0)
++#define AHB_DMARLD              BIT(5)
++#define AHB_DMA_STRADDRRST      BIT(7)
++#define AHB_CLRLVL_SHIFT        16
++#define AHB_LVLINT_SHIFT        20
++#define AHB_INTENLVL_SHIFT      24
++
++#define I2S_HW_FIFO             64
++#define I2S_FIFO                4096    /* frames */
++
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4I2SState, EXYNOS4_I2S)
++
++struct Exynos4I2SState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    MemoryRegion audss_mem;
++    qemu_irq irq;
++    qemu_irq tx_busy;
++    qemu_irq rx_busy;
++    qemu_irq txs_busy;
++
++    uint32_t reg[I2S_NUM_REGS];
++    uint32_t audss[4];
++    Fifo32 tx;
++    Fifo32 rx;
++    Fifo32 txs;
++};
++
++static uint32_t i2s_reg(Exynos4I2SState *s, hwaddr offset)
++{
++    return s->reg[offset / 4];
++}
++
++static void i2s_update(Exynos4I2SState *s)
++{
++    uint32_t con = i2s_reg(s, I2SCON);
++    uint32_t ahb = i2s_reg(s, I2SAHB);
++    bool level = (ahb >> AHB_LVLINT_SHIFT) & (ahb >> AHB_INTENLVL_SHIFT) & 0xf;
++
++    qemu_set_irq(s->irq, level);
++    qemu_set_irq(s->tx_busy, !(con & CON_TXDMA_ACTIVE) ||
++                 (con & CON_TXDMA_PAUSE) || fifo32_is_full(&s->tx));
++    qemu_set_irq(s->txs_busy, !(con & CON_TXSDMA_ACTIVE) ||
++                 (con & CON_TXSDMA_PAUSE) || fifo32_is_full(&s->txs));
++    qemu_set_irq(s->rx_busy, !(con & CON_RXDMA_ACTIVE) ||
++                 (con & CON_RXDMA_PAUSE) || fifo32_is_empty(&s->rx));
++}
++
++/* A 32-bit FIFO word as a stereo frame, by the FIFO's sample width */
++static void i2s_word_to_frame(uint32_t word, int blc, int16_t *frame)
++{
++    if (blc == MOD_BLC_24BIT) {
++        /* One channel per word; such streams are rare here */
++        frame[0] = frame[1] = word >> 8;
++    } else {
++        frame[0] = word;
++        frame[1] = word >> 16;
++    }
++}
++
++static int16_t i2s_mix(int a, int b)
++{
++    return MIN(MAX(a + b, INT16_MIN), INT16_MAX);
++}
++
++/* The internal DMA: the next word from memory, with its level interrupts */
++static bool i2s_idma_next(Exynos4I2SState *s, uint32_t *word)
++{
++    uint32_t ahb = i2s_reg(s, I2SAHB);
++    uint32_t size = i2s_reg(s, I2SSIZE) >> 16;
++    uint32_t count = i2s_reg(s, I2STRNCNT) & 0xffffff;
++    uint32_t start = i2s_reg(s, I2SSTR0);
++    uint32_t addr;
++
++    if (!(ahb & AHB_DMAEN) || !size) {
++        return false;
++    }
++    if (count >= size) {
++        if (!(ahb & AHB_DMARLD)) {
++            return false;
++        }
++        count = 0;
++    }
++    dma_memory_read(&address_space_memory, start + count * 4, word, 4,
++                    MEMTXATTRS_UNSPECIFIED);
++    *word = le32_to_cpu(*word);
++    count++;
++    addr = start + (count % size) * 4;
++    if (count == size && (ahb & AHB_DMARLD)) {
++        count = 0;
++    }
++    s->reg[I2STRNCNT / 4] = count;
++    for (int lvl = 0; lvl < 4; lvl++) {
++        if ((ahb & BIT(AHB_INTENLVL_SHIFT + lvl)) &&
++            addr == i2s_reg(s, I2SLVL0ADDR + 4 * lvl)) {
++            s->reg[I2SAHB / 4] |= BIT(AHB_LVLINT_SHIFT + lvl);
++        }
++    }
++    return true;
++}
++
++/*
++ * Like the hardware, the internal DMA keeps the secondary FIFO topped up
++ * as soon as it runs; Samsung's driver counts on I2STRNCNT having moved
++ * once the transfer has started
++ */
++static void i2s_idma_fill(Exynos4I2SState *s)
++{
++    uint32_t con = i2s_reg(s, I2SCON);
++    uint32_t word;
++
++    if (!(con & CON_ACTIVE) || !(con & CON_TXSDMA_ACTIVE) ||
++        (con & CON_TXSDMA_PAUSE)) {
++        return;
++    }
++    while (fifo32_num_used(&s->txs) < I2S_HW_FIFO &&
++           i2s_idma_next(s, &word)) {
++        fifo32_push(&s->txs, word);
++    }
++}
++
++int exynos4_i2s_pull(void *opaque, int16_t *buf, int frames)
++{
++    Exynos4I2SState *s = opaque;
++    uint32_t con = i2s_reg(s, I2SCON);
++    uint32_t mod = i2s_reg(s, I2SMOD);
++    bool primary = (con & CON_TXDMA_ACTIVE) && !(con & CON_TXCH_PAUSE);
++    bool secondary = (con & CON_TXSDMA_ACTIVE) && !(con & CON_TXSDMA_PAUSE);
++    int n;
++
++    if (!(con & CON_ACTIVE) || !(primary || secondary)) {
++        trace_exynos4_i2s_idle(frames, con);
++        return 0;
++    }
++    for (n = 0; n < frames; n++) {
++        int16_t p[2] = { 0, 0 }, q[2] = { 0, 0 };
++        uint32_t word;
++        bool any = false;
++
++        if (primary && !fifo32_is_empty(&s->tx)) {
++            i2s_word_to_frame(fifo32_pop(&s->tx),
++                              extract32(mod, MOD_BLCP_SHIFT, 2), p);
++            any = true;
++        }
++        if (secondary) {
++            if (!fifo32_is_empty(&s->txs)) {
++                i2s_word_to_frame(fifo32_pop(&s->txs),
++                                  extract32(mod, MOD_BLCS_SHIFT, 2), q);
++                any = true;
++            } else if (i2s_idma_next(s, &word)) {
++                i2s_word_to_frame(word, extract32(mod, MOD_BLCS_SHIFT, 2), q);
++                any = true;
++            }
++        }
++        if (!any) {
++            break;
++        }
++        buf[2 * n] = i2s_mix(p[0], q[0]);
++        buf[2 * n + 1] = i2s_mix(p[1], q[1]);
++    }
++    i2s_idma_fill(s);
++    trace_exynos4_i2s_pull(frames, n, i2s_reg(s, I2STRNCNT));
++    i2s_update(s);
++    return n;
++}
++
++void exynos4_i2s_push(void *opaque, const int16_t *buf, int frames)
++{
++    Exynos4I2SState *s = opaque;
++    uint32_t con = i2s_reg(s, I2SCON);
++
++    if (!(con & CON_ACTIVE) || !(con & CON_RXDMA_ACTIVE)) {
++        return;
++    }
++    for (int n = 0; n < frames && !fifo32_is_full(&s->rx); n++) {
++        fifo32_push(&s->rx, (uint16_t)buf[2 * n] |
++                    (uint32_t)(uint16_t)buf[2 * n + 1] << 16);
++    }
++    i2s_update(s);
++}
++
++static uint64_t i2s_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Exynos4I2SState *s = opaque;
++    uint32_t val = i2s_reg(s, offset);
++
++    switch (offset) {
++    case I2SCON:
++        val &= ~CON_STATUS;
++        /* The LR clock alternates, as lrsync() waits to see */
++        s->reg[I2SCON / 4] ^= CON_LRINDEX;
++        val |= i2s_reg(s, I2SCON) & CON_LRINDEX;
++        val |= fifo32_is_empty(&s->tx) ? CON_TXFIFO_EMPTY : 0;
++        val |= fifo32_num_used(&s->tx) >= I2S_HW_FIFO ? CON_TXFIFO_FULL : 0;
++        val |= fifo32_is_empty(&s->txs) ? CON_TXSFIFO_EMPTY : 0;
++        val |= fifo32_num_used(&s->txs) >= I2S_HW_FIFO ? CON_TXSFIFO_FULL : 0;
++        val |= fifo32_is_empty(&s->rx) ? CON_RXFIFO_EMPTY : 0;
++        val |= fifo32_num_used(&s->rx) >= I2S_HW_FIFO ? CON_RXFIFO_FULL : 0;
++        break;
++    case I2SFIC:
++        val = (val & (FIC_TFLUSH | FIC_RFLUSH)) |
++              MIN(fifo32_num_used(&s->tx), I2S_HW_FIFO) << 8 |
++              MIN(fifo32_num_used(&s->rx), I2S_HW_FIFO);
++        break;
++    case I2SFICS:
++        val = (val & FIC_TFLUSH) |
++              MIN(fifo32_num_used(&s->txs), I2S_HW_FIFO) << 8;
++        break;
++    case I2SRXD:
++        val = fifo32_is_empty(&s->rx) ? 0 : fifo32_pop(&s->rx);
++        i2s_update(s);
++        break;
++    case I2STXD:
++    case I2STXDS:
++        val = 0;
++        break;
++    }
++    trace_exynos4_i2s_read(offset, val);
++    return val;
++}
++
++static void i2s_write(void *opaque, hwaddr offset, uint64_t val,
++                      unsigned size)
++{
++    Exynos4I2SState *s = opaque;
++
++    trace_exynos4_i2s_write(offset, val);
++    switch (offset) {
++    case I2SCON:
++        val = (val & ~(CON_STATUS | CON_W1C)) |
++              (i2s_reg(s, I2SCON) & CON_LRINDEX) |
++              (i2s_reg(s, I2SCON) & CON_W1C & ~val);
++        break;
++    case I2SFIC:
++        if (val & FIC_TFLUSH) {
++            fifo32_reset(&s->tx);
++        }
++        if (val & FIC_RFLUSH) {
++            fifo32_reset(&s->rx);
++        }
++        break;
++    case I2SFICS:
++        if (val & FIC_TFLUSH) {
++            fifo32_reset(&s->txs);
++        }
++        break;
++    case I2STXD:
++        if (!fifo32_is_full(&s->tx)) {
++            fifo32_push(&s->tx, val);
++        }
++        i2s_update(s);
++        return;
++    case I2STXDS:
++        if (!fifo32_is_full(&s->txs)) {
++            fifo32_push(&s->txs, val);
++        }
++        i2s_update(s);
++        return;
++    case I2SRXD:
++        return;
++    case I2SAHB:
++        /* Writing a CLRLVLn bit clears interrupt n */
++        val = (val & ~(0xf << AHB_LVLINT_SHIFT)) |
++              (i2s_reg(s, I2SAHB) & (0xf << AHB_LVLINT_SHIFT) &
++               ~((val >> AHB_CLRLVL_SHIFT & 0xf) << AHB_LVLINT_SHIFT));
++        val &= ~(0xf << AHB_CLRLVL_SHIFT);
++        if (val & AHB_DMA_STRADDRRST) {
++            s->reg[I2STRNCNT / 4] = 0;
++            val &= ~AHB_DMA_STRADDRRST;
++        }
++        break;
++    case I2SSTR0:
++        /* A new start address restarts the transfer */
++        s->reg[I2STRNCNT / 4] = 0;
++        break;
++    case I2STRNCNT:
++        return;
++    }
++    if (offset < I2S_NUM_REGS * 4) {
++        s->reg[offset / 4] = val;
++    }
++    i2s_idma_fill(s);
++    i2s_update(s);
++}
++
++static const MemoryRegionOps i2s_ops = {
++    .read = i2s_read,
++    .write = i2s_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static uint64_t audss_read(void *opaque, hwaddr offset, unsigned size)
++{
++    Exynos4I2SState *s = opaque;
++
++    return offset < sizeof(s->audss) ? s->audss[offset / 4] : 0;
++}
++
++static void audss_write(void *opaque, hwaddr offset, uint64_t val,
++                        unsigned size)
++{
++    Exynos4I2SState *s = opaque;
++
++    if (offset < sizeof(s->audss)) {
++        s->audss[offset / 4] = val;
++    }
++}
++
++static const MemoryRegionOps audss_ops = {
++    .read = audss_read,
++    .write = audss_write,
++    .endianness = DEVICE_NATIVE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void i2s_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4I2SState *s = EXYNOS4_I2S(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    fifo32_reset(&s->tx);
++    fifo32_reset(&s->rx);
++    fifo32_reset(&s->txs);
++    /* AudioSS: the gates are open after reset */
++    s->audss[0] = 0;
++    s->audss[1] = 0;
++    s->audss[2] = 0x1ff;
++}
++
++static void i2s_reset_exit(Object *obj, ResetType type)
++{
++    /* After the DMA controllers have reset: nothing to transfer yet */
++    i2s_update(EXYNOS4_I2S(obj));
++}
++
++static void i2s_init(Object *obj)
++{
++    Exynos4I2SState *s = EXYNOS4_I2S(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->iomem, obj, &i2s_ops, s, "exynos4.i2s", 0x100);
++    memory_region_init_io(&s->audss_mem, obj, &audss_ops, s,
++                          "exynos4.audss", 0x100);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_mmio(sbd, &s->audss_mem);
++    sysbus_init_irq(sbd, &s->irq);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->tx_busy, "tx-busy", 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->rx_busy, "rx-busy", 1);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->txs_busy, "tx-sec-busy", 1);
++    fifo32_create(&s->tx, I2S_FIFO);
++    fifo32_create(&s->rx, I2S_FIFO);
++    fifo32_create(&s->txs, I2S_FIFO);
++}
++
++static const VMStateDescription vmstate_exynos4_i2s = {
++    .name = TYPE_EXYNOS4_I2S,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4I2SState, I2S_NUM_REGS),
++        VMSTATE_UINT32_ARRAY(audss, Exynos4I2SState, 4),
++        VMSTATE_FIFO32(tx, Exynos4I2SState),
++        VMSTATE_FIFO32(rx, Exynos4I2SState),
++        VMSTATE_FIFO32(txs, Exynos4I2SState),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void i2s_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "Samsung Exynos4 I2S controller";
++    dc->vmsd = &vmstate_exynos4_i2s;
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    rc->phases.hold = i2s_reset_hold;
++    rc->phases.exit = i2s_reset_exit;
++}
++
++static const TypeInfo i2s_info = {
++    .name = TYPE_EXYNOS4_I2S,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4I2SState),
++    .instance_init = i2s_init,
++    .class_init = i2s_class_init,
++};
++
++static void i2s_register_types(void)
++{
++    type_register_static(&i2s_info);
++}
++
++type_init(i2s_register_types)
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 75db27c..a3c96ec 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -14,5 +14,7 @@ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
++system_ss.add(when: 'CONFIG_WM1811', if_true: files('wm1811.c'))
++system_ss.add(when: 'CONFIG_EXYNOS4_I2S', if_true: files('exynos4_i2s.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
+diff --git a/hw/audio/trace-events b/hw/audio/trace-events
+index 30f5921..ea501f4 100644
+--- a/hw/audio/trace-events
++++ b/hw/audio/trace-events
+@@ -1,5 +1,15 @@
+ # See docs/devel/tracing.rst for syntax documentation.
+ 
++# exynos4_i2s.c
++exynos4_i2s_read(uint64_t offset, uint32_t val) "0x%02" PRIx64 " -> 0x%08x"
++exynos4_i2s_write(uint64_t offset, uint64_t val) "0x%02" PRIx64 " <- 0x%08" PRIx64
++exynos4_i2s_idle(int want, uint32_t con) "want %d con 0x%08x"
++exynos4_i2s_pull(int want, int got, uint32_t count) "want %d got %d trncnt %u"
++
++# wm1811.c
++wm1811_write(uint16_t reg, uint16_t val) "R0x%03x <- 0x%04x"
++wm1811_rate(int rate) "AIF1 at %d Hz"
++
+ # cs4231.c
+ cs4231_mem_readl_dreg(uint32_t reg, uint32_t ret) "read dreg %d: 0x%02x"
+ cs4231_mem_readl_reg(uint32_t reg, uint32_t ret) "read reg %d: 0x%08x"
+diff --git a/hw/audio/wm1811.c b/hw/audio/wm1811.c
+new file mode 100644
+index 0000000..a1fa60f
+--- /dev/null
++++ b/hw/audio/wm1811.c
+@@ -0,0 +1,388 @@
++/*
++ * Wolfson WM1811 audio codec
++ *
++ * The codec of Samsung's Galaxy S III: on I2C, with 16-bit register
++ * addresses and values (big-endian).  The model is a register file with
++ * what Linux's wm8994 drivers read back:
++ *  - register 0 reads the device ID, 0x1811; writing it resets the chip;
++ *  - CHIP_REVISION (0x100) gives revision C;
++ *  - the interrupt status registers clear the bits written as 1; the
++ *    interrupt output (GPIO1) is high while an unmasked status bit is set;
++ *  - FLL status bits follow the FLL enables, so the FLLs "lock" at once;
++ *  - no headset is plugged in: jack and microphone detection stay quiet,
++ *    and sound goes to the speaker.
++ *
++ * Sound: AIF1, the interface the SoC's I2S controller drives, plays at the
++ * sample rate set in AIF1_RATE; the model asks the I2S side for frames as
++ * QEMU's audio backend wants them (so the I2S runs at the real rate), and
++ * hands it frames from the backend's input for recording.  AIF1 DAC1's
++ * soft mute silences the output, as on the chip.  The analogue paths
++ * (mixers, speaker and headphone volumes) are not modelled.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/audio/wm1811.h"
++#include "migration/vmstate.h"
++#include "qemu/audio.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define WM1811_NUM_REGS         0x800
++
++#define R_SOFTWARE_RESET        0x000
++#define R_CHIP_REVISION         0x100
++#define R_FLL1_CONTROL_1        0x220
++#define R_FLL2_CONTROL_1        0x240
++#define R_AIF1_RATE             0x210
++#define R_AIF1_CONTROL_1        0x300
++#define R_AIF1_DAC1_FILTERS_1   0x420
++#define R_INT_STATUS_1          0x730
++#define R_INT_STATUS_2          0x731
++#define R_INT_RAW_STATUS_2      0x732
++#define R_INT_STATUS_1_MASK     0x738
++#define R_INT_STATUS_2_MASK     0x739
++#define R_INT_CONTROL           0x740
++
++#define WM1811_ID               0x1811
++#define WM1811_REV_C            0x0002
++
++#define FLL_ENA                 BIT(0)
++#define FLL1_LOCK               BIT(5)  /* raw status 2 and status 2 */
++#define FLL2_LOCK               BIT(6)
++#define IM_IRQ                  BIT(0)  /* INTERRUPT_CONTROL: all masked */
++#define AIF1DAC1_MUTE           BIT(9)
++
++#define WM1811_FRAMES           1024    /* frames moved per round */
++
++OBJECT_DECLARE_SIMPLE_TYPE(WM1811State, WM1811)
++
++struct WM1811State {
++    I2CSlave parent_obj;
++
++    AudioBackend *audio_be;
++    SWVoiceOut *out;
++    SWVoiceIn *in;
++    int rate;
++
++    qemu_irq irq;
++    uint16_t reg[WM1811_NUM_REGS];
++    uint16_t addr;
++    uint16_t data;
++    int count;                  /* bytes of this transfer */
++
++    WM1811PullFn *pull;
++    WM1811PushFn *push;
++    void *dai;
++
++    int16_t buf[WM1811_FRAMES * 2];
++};
++
++static const int wm1811_rates[] = {
++    8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000, 88200,
++    96000,
++};
++
++static void wm1811_update_irq(WM1811State *s)
++{
++    bool level = !(s->reg[R_INT_CONTROL] & IM_IRQ) &&
++        ((s->reg[R_INT_STATUS_1] & ~s->reg[R_INT_STATUS_1_MASK]) ||
++         (s->reg[R_INT_STATUS_2] & ~s->reg[R_INT_STATUS_2_MASK]));
++
++    qemu_set_irq(s->irq, level);
++}
++
++/* The FLLs lock as soon as they are enabled */
++static void wm1811_update_fll(WM1811State *s)
++{
++    uint16_t raw = s->reg[R_INT_RAW_STATUS_2] & ~(FLL1_LOCK | FLL2_LOCK);
++
++    if (s->reg[R_FLL1_CONTROL_1] & FLL_ENA) {
++        raw |= FLL1_LOCK;
++    }
++    if (s->reg[R_FLL2_CONTROL_1] & FLL_ENA) {
++        raw |= FLL2_LOCK;
++    }
++    /* A lock that was not there before raises its interrupt */
++    s->reg[R_INT_STATUS_2] |= raw & ~s->reg[R_INT_RAW_STATUS_2] &
++                              (FLL1_LOCK | FLL2_LOCK);
++    s->reg[R_INT_RAW_STATUS_2] = raw;
++    wm1811_update_irq(s);
++}
++
++static void wm1811_out_cb(void *opaque, int free_bytes)
++{
++    WM1811State *s = opaque;
++    int frames = free_bytes / 4;
++
++    while (frames > 0) {
++        int n = MIN(frames, WM1811_FRAMES);
++        int got = s->pull ? s->pull(s->dai, s->buf, n) : 0;
++
++        if (got <= 0) {
++            break;
++        }
++        if (s->reg[R_AIF1_DAC1_FILTERS_1] & AIF1DAC1_MUTE) {
++            memset(s->buf, 0, got * 4);
++        }
++        audio_be_write(s->audio_be, s->out, s->buf, got * 4);
++        frames -= got;
++        if (got < n) {
++            break;
++        }
++    }
++}
++
++static void wm1811_in_cb(void *opaque, int avail_bytes)
++{
++    WM1811State *s = opaque;
++    int frames = avail_bytes / 4;
++
++    while (frames > 0) {
++        int n = MIN(frames, WM1811_FRAMES);
++        size_t got = audio_be_read(s->audio_be, s->in, s->buf, n * 4) / 4;
++
++        if (!got) {
++            break;
++        }
++        if (s->push) {
++            s->push(s->dai, s->buf, got);
++        }
++        frames -= got;
++    }
++}
++
++/* Open the voices at AIF1's sample rate */
++static void wm1811_update_rate(WM1811State *s)
++{
++    int sr = extract16(s->reg[R_AIF1_RATE], 4, 4);
++    int rate = sr < ARRAY_SIZE(wm1811_rates) ? wm1811_rates[sr] : 44100;
++    struct audsettings as = {
++        .freq = rate,
++        .nchannels = 2,
++        .fmt = AUDIO_FORMAT_S16,
++        .big_endian = false,
++    };
++
++    if (rate == s->rate && s->out) {
++        return;
++    }
++    trace_wm1811_rate(rate);
++    s->rate = rate;
++    s->out = audio_be_open_out(s->audio_be, s->out, "wm1811.aif1", s,
++                               wm1811_out_cb, &as);
++    s->in = audio_be_open_in(s->audio_be, s->in, "wm1811.aif1", s,
++                             wm1811_in_cb, &as);
++    if (s->out) {
++        audio_be_set_active_out(s->audio_be, s->out, true);
++    }
++    if (s->in) {
++        audio_be_set_active_in(s->audio_be, s->in, true);
++    }
++}
++
++void wm1811_set_dai(DeviceState *dev, WM1811PullFn *pull, WM1811PushFn *push,
++                    void *opaque)
++{
++    WM1811State *s = WM1811(dev);
++
++    s->pull = pull;
++    s->push = push;
++    s->dai = opaque;
++}
++
++static void wm1811_reset_regs(WM1811State *s)
++{
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[R_SOFTWARE_RESET] = WM1811_ID;
++    s->reg[R_CHIP_REVISION] = WM1811_REV_C;
++    s->reg[R_INT_STATUS_1_MASK] = 0xffff;
++    s->reg[R_INT_STATUS_2_MASK] = 0xffff;
++    s->reg[R_INT_CONTROL] = IM_IRQ;
++    s->reg[R_AIF1_RATE] = 0x0073;       /* 44.1 kHz, as the phone uses */
++    s->reg[R_AIF1_DAC1_FILTERS_1] = AIF1DAC1_MUTE;
++    wm1811_update_irq(s);
++}
++
++static void wm1811_write(WM1811State *s, uint16_t addr, uint16_t val)
++{
++    trace_wm1811_write(addr, val);
++    if (addr >= WM1811_NUM_REGS) {
++        return;     /* the DSP and other blocks above are not modelled */
++    }
++    switch (addr) {
++    case R_SOFTWARE_RESET:
++        wm1811_reset_regs(s);
++        wm1811_update_rate(s);
++        return;
++    case R_CHIP_REVISION:
++    case R_INT_RAW_STATUS_2:
++        return;
++    case R_INT_STATUS_1:
++    case R_INT_STATUS_2:
++        s->reg[addr] &= ~val;
++        wm1811_update_irq(s);
++        return;
++    }
++    s->reg[addr] = val;
++    switch (addr) {
++    case R_FLL1_CONTROL_1:
++    case R_FLL2_CONTROL_1:
++        wm1811_update_fll(s);
++        break;
++    case R_INT_STATUS_1_MASK:
++    case R_INT_STATUS_2_MASK:
++    case R_INT_CONTROL:
++        wm1811_update_irq(s);
++        break;
++    case R_AIF1_RATE:
++        wm1811_update_rate(s);
++        break;
++    }
++}
++
++static int wm1811_event(I2CSlave *i2c, enum i2c_event event)
++{
++    WM1811State *s = WM1811(i2c);
++
++    switch (event) {
++    case I2C_START_SEND:
++    case I2C_START_SEND_ASYNC:
++        s->count = 0;
++        break;
++    case I2C_START_RECV:
++        /* Reads continue from the register address written before */
++        s->count = 2;
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++static int wm1811_send(I2CSlave *i2c, uint8_t data)
++{
++    WM1811State *s = WM1811(i2c);
++
++    switch (s->count++) {
++    case 0:
++        s->addr = data << 8;
++        break;
++    case 1:
++        s->addr |= data;
++        break;
++    default:
++        if (s->count % 2 == 1) {
++            s->data = data << 8;
++        } else {
++            wm1811_write(s, s->addr++, s->data | data);
++        }
++        break;
++    }
++    return 0;
++}
++
++static uint8_t wm1811_recv(I2CSlave *i2c)
++{
++    WM1811State *s = WM1811(i2c);
++    uint16_t val = s->addr < WM1811_NUM_REGS ? s->reg[s->addr] : 0;
++
++    if (s->count++ % 2 == 0) {
++        return val >> 8;
++    }
++    s->addr++;
++    return val;
++}
++
++static void wm1811_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &WM1811(obj)->irq, "irq", 1);
++}
++
++static void wm1811_realize(DeviceState *dev, Error **errp)
++{
++    WM1811State *s = WM1811(dev);
++
++    if (!audio_be_check(&s->audio_be, errp)) {
++        return;
++    }
++    wm1811_reset_regs(s);
++    wm1811_update_rate(s);
++}
++
++static void wm1811_reset_hold(Object *obj, ResetType type)
++{
++    WM1811State *s = WM1811(obj);
++
++    wm1811_reset_regs(s);
++    s->count = 0;
++    s->addr = 0;
++}
++
++static int wm1811_post_load(void *opaque, int version_id)
++{
++    WM1811State *s = opaque;
++
++    s->rate = 0;
++    wm1811_update_rate(s);
++    wm1811_update_irq(s);
++    return 0;
++}
++
++static const VMStateDescription vmstate_wm1811 = {
++    .name = TYPE_WM1811,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .post_load = wm1811_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, WM1811State),
++        VMSTATE_UINT16_ARRAY(reg, WM1811State, WM1811_NUM_REGS),
++        VMSTATE_UINT16(addr, WM1811State),
++        VMSTATE_UINT16(data, WM1811State),
++        VMSTATE_INT32(count, WM1811State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property wm1811_properties[] = {
++    DEFINE_AUDIO_PROPERTIES(WM1811State, audio_be),
++};
++
++static void wm1811_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++
++    dc->desc = "Wolfson WM1811 audio codec";
++    dc->realize = wm1811_realize;
++    dc->vmsd = &vmstate_wm1811;
++    device_class_set_props(dc, wm1811_properties);
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    RESETTABLE_CLASS(klass)->phases.hold = wm1811_reset_hold;
++    k->event = wm1811_event;
++    k->send = wm1811_send;
++    k->recv = wm1811_recv;
++}
++
++static const TypeInfo wm1811_info = {
++    .name = TYPE_WM1811,
++    .parent = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(WM1811State),
++    .instance_init = wm1811_init,
++    .class_init = wm1811_class_init,
++};
++
++static void wm1811_register_types(void)
++{
++    type_register_static(&wm1811_info);
++}
++
++type_init(wm1811_register_types)
+diff --git a/include/hw/audio/exynos4_i2s.h b/include/hw/audio/exynos4_i2s.h
+new file mode 100644
+index 0000000..0a7e28b
+--- /dev/null
++++ b/include/hw/audio/exynos4_i2s.h
+@@ -0,0 +1,18 @@
++/*
++ * Samsung Exynos4 I2S controller of the audio subsystem
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_AUDIO_EXYNOS4_I2S_H
++#define HW_AUDIO_EXYNOS4_I2S_H
++
++#define TYPE_EXYNOS4_I2S "exynos4.i2s"
++
++/* For the codec: frames to play, and recorded frames (see wm1811.h) */
++int exynos4_i2s_pull(void *opaque, int16_t *buf, int frames);
++void exynos4_i2s_push(void *opaque, const int16_t *buf, int frames);
++
++#endif
+diff --git a/include/hw/audio/wm1811.h b/include/hw/audio/wm1811.h
+new file mode 100644
+index 0000000..542a3e9
+--- /dev/null
++++ b/include/hw/audio/wm1811.h
+@@ -0,0 +1,25 @@
++/*
++ * Wolfson WM1811 audio codec
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_AUDIO_WM1811_H
++#define HW_AUDIO_WM1811_H
++
++#define TYPE_WM1811 "wm1811"
++
++/*
++ * The digital audio interface on the other side of AIF1: @pull fills
++ * @frames stereo 16-bit frames for the codec to play and returns how many
++ * it had; @push hands it @frames recorded ones.
++ */
++typedef int WM1811PullFn(void *opaque, int16_t *buf, int frames);
++typedef void WM1811PushFn(void *opaque, const int16_t *buf, int frames);
++
++void wm1811_set_dai(DeviceState *dev, WM1811PullFn *pull, WM1811PushFn *push,
++                    void *opaque);
++
++#endif

@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 18:41:06 +0100
+Subject: [PATCH] docs/system/arm/exynos: Note console pitfalls when scripting
+ the i9300
+
+A socket console that a script keeps connected without reading fills up,
+and the UART's blocking character write then stops the whole guest until
+it is read again; Linux reports RCU stalls afterwards.  kmscube, like
+other programs that watch their standard input, quits when commands are
+typed on its console.  Say so, and how to avoid both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index 1031bf6..32643ee 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -69,3 +69,13 @@ other UARTs follow in order.  ``-drive if=sd,index=0`` is the microSD card,
+ 
+ The display shows in QEMU's window; the mouse acts as a finger on the
+ touchscreen.  ``-m`` sets the RAM size, 1 GiB by default as on the phone.
++
++Like QEMU's other UARTs, the Exynos UART hands each character to its
++character device and waits until it is taken.  When the console is a
++socket, a client that stays connected without reading lets the socket
++buffer fill up, and the whole guest stops until the client reads again;
++Linux then reports RCU stalls for the time it lost.  Keep reading the
++console, or disconnect, when driving it from a script.  Programs that
++watch their standard input, such as ``kmscube``, quit when commands are
++typed on the console they run from; give them other input, for example
++``sleep 1000 | kmscube``.

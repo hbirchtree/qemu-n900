@@ -1,0 +1,652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:53:16 +0100
+Subject: [PATCH] hw/arm: Add Qualcomm APQ8064 SoC
+
+The APQ8064 (Snapdragon S4 Pro) has four Krait 300 cores with a GICv2
+(QGIC2) at 0x02000000, the Krait subsystem timers and clock/power
+control, GSBI serial engines, the GCC, MMCC and LCC clock controllers
+and the RPM, wired as in Linux's qcom-apq8064.dtsi.  The rest of the
+peripheral space reads as zero; a few blocks that only need to read
+back what is written (GSBI control, TCSR, IMEM, SPS SIC, MMSS SFPB) are
+RAM, and the fuses (QFPROM) read as zero.
+
+Phones and tablets run Linux in the non-secure world under Qualcomm's
+TrustZone firmware, and their device trees say so: secondary cores are
+started through SCM calls (qcom,kpss-acc-v1 enable method).  A small
+stand-in for the secure monitor lives at 0: its vector table is where
+MVBAR points after reset, and its SMC handler passes r0-r7 to a
+secure-only mailbox at 0x1000 and returns r0-r3 from it.  The mailbox
+answers Qualcomm's legacy SCM protocol, register and buffer based calls:
+it records the cold and warm boot addresses, says which calls exist and
+returns "not supported" for the rest (Linux's probe for the newer SMCCC
+convention included).  When Linux powers a core up through its ACC,
+the core starts in non-secure SVC at its cold boot address.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |   9 +
+ hw/arm/meson.build            |   1 +
+ hw/arm/qcom-apq8064.c         | 489 ++++++++++++++++++++++++++++++++++
+ hw/arm/trace-events           |   4 +
+ include/hw/arm/qcom-apq8064.h |  70 +++++
+ 5 files changed, 573 insertions(+)
+ create mode 100644 hw/arm/qcom-apq8064.c
+ create mode 100644 include/hw/arm/qcom-apq8064.h
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6cf997c..9bf3883 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -352,6 +352,15 @@ config ALLWINNER_A10
+     select UNIMP
+     select USB_OHCI_SYSBUS
+ 
++config QCOM_APQ8064
++    bool
++    select ARM_GIC
++    select UNIMP
++    select MSM_UARTDM
++    select QCOM_KPSS
++    select QCOM_APQ8064_CLK
++    select QCOM_RPM
++
+ config ALLWINNER_H3
+     bool
+     default y
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index be60751..e2bf1db 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -45,6 +45,7 @@ else
+ endif
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('allwinner-a10.c', 'cubieboard.c'))
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orangepi.c'))
++arm_common_ss.add(when: 'CONFIG_QCOM_APQ8064', if_true: files('qcom-apq8064.c'))
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40.c', 'bananapi_m2u.c'))
+ arm_common_ss.add(when: 'CONFIG_MAX78000_SOC', if_true: files('max78000_soc.c'))
+ arm_common_ss.add(when: 'CONFIG_RASPI', if_true: files(
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+new file mode 100644
+index 0000000..6adc396
+--- /dev/null
++++ b/hw/arm/qcom-apq8064.c
+@@ -0,0 +1,489 @@
++/*
++ * Qualcomm APQ8064 (Snapdragon S4 Pro) SoC
++ *
++ * Four Krait 300 cores with a GICv2 (QGIC2), Krait subsystem timers and
++ * power control, GSBI serial engines, clock controllers, the RPM and, at
++ * 0, a stand-in for the TrustZone secure monitor.
++ *
++ * Phones and tablets run Linux in the non-secure world under Qualcomm's
++ * TrustZone firmware, and the device trees say so: secondary cores are
++ * started through SCM (secure channel manager) calls.  The stand-in at
++ * 0x00000000 is the monitor vector table (MVBAR resets to 0); its SMC
++ * handler hands r0-r7 to a secure-only mailbox here and returns r0-r3.
++ * The mailbox answers the legacy SCM protocol, register (atomic) and
++ * buffer based calls: it records the cold and warm boot addresses and
++ * says "not supported" to the rest.  When Linux then powers a core up
++ * through its ACC, that core starts at the recorded address.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/units.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/loader.h"
++#include "hw/misc/unimp.h"
++#include "hw/arm/qcom-apq8064.h"
++#include "system/system.h"
++#include "system/address-spaces.h"
++#include "target/arm/arm-powerctl.h"
++#include "trace.h"
++
++/* Krait subsystem: core n has its ACC, SAW and timers at 0x02088000 + 64K n */
++#define APQ8064_KPSS_ACC        0x02008000
++#define APQ8064_KPSS_SAW        0x02009000
++#define APQ8064_KPSS_TIMER      0x0200a000
++#define APQ8064_KPSS_CPU(n)     (0x02088000 + (n) * 0x10000)
++#define APQ8064_GIC_DIST        0x02000000
++#define APQ8064_GIC_CPU         0x02002000
++#define APQ8064_APCS_GCC        0x02011000
++
++#define APQ8064_RPM_MSG_RAM     0x00108000
++#define APQ8064_QFPROM          0x00700000
++#define APQ8064_GCC             0x00900000
++#define APQ8064_MMCC            0x04000000
++#define APQ8064_MMSS_SFPB       0x05700000
++#define APQ8064_SPS_SIC         0x12100000
++#define APQ8064_TCSR            0x1a400000
++#define APQ8064_LCC             0x28000000
++#define APQ8064_IMEM            0x2a03f000
++
++/* Private interrupts of the Krait timers: DGT, GPT0, GPT1 */
++#define APQ8064_PPI_DGT         1
++#define APQ8064_PPI_GPT0        2
++#define APQ8064_PPI_GPT1        3
++
++#define APQ8064_SPI_RPM_ACK     19
++#define APQ8064_SPI_RPM_ERR     21
++#define APQ8064_SPI_RPM_WAKEUP  22
++
++static const hwaddr apq8064_gsbi_base[APQ8064_NUM_GSBI] = {
++    0x12440000, 0x12480000, 0x16200000, 0x16300000,
++    0x1a200000, 0x16500000, 0x16600000,
++};
++
++static const struct {
++    hwaddr base;
++    int spi;
++} apq8064_uart[APQ8064_NUM_UART] = {
++    { 0x16640000, 158 },    /* GSBI7: serial0 (ttyMSM0) on the Nexus 7 */
++    { 0x16540000, 156 },    /* GSBI6: serial1 */
++};
++
++/* The monitor stand-in, from scripts/apq8064-monitor.S */
++static const uint32_t apq8064_monitor[] = {
++    0xeafffffe, /* 00: b .              unused */
++    0xeafffffe, /* 04: b .              undefined */
++    0xea000004, /* 08: b 0x20           smc */
++    0xeafffffe, /* 0c: b .              prefetch abort */
++    0xeafffffe, /* 10: b .              data abort */
++    0xeafffffe, /* 14: b .              unused */
++    0xeafffffe, /* 18: b .              irq */
++    0xeafffffe, /* 1c: b .              fiq */
++    0xe301c000, /* 20: movw r12, #0x1000  SCM mailbox */
++    0xe340c000, /* 24: movt r12, #0 */
++    0xe88c00ff, /* 28: stmia r12, {r0-r7} */
++    0xe58c0020, /* 2c: str r0, [r12, #0x20]  go */
++    0xe89c000f, /* 30: ldmia r12, {r0-r3} */
++    0xe1b0f00e, /* 34: movs pc, lr */
++};
++
++qemu_irq apq8064_spi(QcomApq8064State *s, int n)
++{
++    return qdev_get_gpio_in(DEVICE(&s->gic), n);
++}
++
++static qemu_irq apq8064_ppi(QcomApq8064State *s, int cpu, int ppi)
++{
++    return qdev_get_gpio_in(DEVICE(&s->gic), APQ8064_GIC_NUM_SPI +
++                            cpu * GIC_INTERNAL + GIC_NR_SGIS + ppi);
++}
++
++/*
++ * Secure channel manager, legacy protocol (Linux qcom_scm-legacy.c)
++ */
++#define SCM_LEGACY_CALL             1
++#define SCM_LEGACY_CLASS_REGISTER   BIT(9)
++#define SCM_FNID(svc, cmd)          (((svc) << 10) | (cmd))
++#define SCM_SVC_BOOT                0x01
++#define SCM_BOOT_SET_ADDR           0x01
++#define SCM_BOOT_SET_DLOAD_MODE     0x10
++#define SCM_SVC_INFO                0x06
++#define SCM_INFO_IS_CALL_AVAIL      0x01
++
++#define SCM_OK                      0
++#define SCM_EOPNOTSUPP              ((uint32_t)-4)
++#define SMCCC_NOT_SUPPORTED         ((uint32_t)-1)
++
++static const uint8_t scm_cold_bits[APQ8064_NCPUS] = { 0x00, 0x01, 0x08, 0x20 };
++static const uint8_t scm_warm_bits[APQ8064_NCPUS] = { 0x04, 0x02, 0x10, 0x40 };
++
++static bool scm_call_available(uint32_t fnid)
++{
++    switch (fnid) {
++    case SCM_FNID(SCM_SVC_BOOT, SCM_BOOT_SET_ADDR):
++    case SCM_FNID(SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL):
++        return true;
++    default:
++        return false;
++    }
++}
++
++static uint32_t scm_set_boot_addr(QcomApq8064State *s, uint32_t flags,
++                                  uint32_t addr)
++{
++    int cpu;
++
++    for (cpu = 0; cpu < APQ8064_NCPUS; cpu++) {
++        /* CPU0's cold boot flag is 0: it is always the boot core */
++        if (scm_cold_bits[cpu] && (flags & scm_cold_bits[cpu])) {
++            s->cold_boot_addr[cpu] = addr;
++        }
++        if (flags & scm_warm_bits[cpu]) {
++            s->warm_boot_addr[cpu] = addr;
++        }
++    }
++    trace_apq8064_scm_boot_addr(flags, addr);
++    return SCM_OK;
++}
++
++/* Register based call: r0 = fnid << 12 | flags | nargs, r2.. arguments */
++static uint32_t scm_atomic_call(QcomApq8064State *s, uint32_t *r)
++{
++    uint32_t fnid = r[0] >> 12;
++
++    switch (fnid) {
++    case SCM_FNID(SCM_SVC_BOOT, SCM_BOOT_SET_ADDR):
++        return scm_set_boot_addr(s, r[2], r[3]);
++    default:
++        qemu_log_mask(LOG_UNIMP, "apq8064 scm: atomic call 0x%x\n", fnid);
++        return SCM_EOPNOTSUPP;
++    }
++}
++
++/* Buffer based call: r2 = address of the command */
++static uint32_t scm_buffer_call(QcomApq8064State *s, hwaddr cmd)
++{
++    uint32_t hdr[4], args[4] = { 0 }, resp[3], result = 0, fnid;
++    uint32_t len, buf_offset, resp_offset;
++    MemTxAttrs attrs = MEMTXATTRS_UNSPECIFIED;
++    uint32_t ret = SCM_OK;
++
++    if (address_space_read(&address_space_memory, cmd, attrs, hdr,
++                           sizeof(hdr)) != MEMTX_OK) {
++        return SCM_EOPNOTSUPP;
++    }
++    len = le32_to_cpu(hdr[0]);
++    buf_offset = le32_to_cpu(hdr[1]);
++    resp_offset = le32_to_cpu(hdr[2]);
++    fnid = le32_to_cpu(hdr[3]);
++    if (resp_offset < buf_offset || resp_offset + sizeof(resp) > len) {
++        return SCM_EOPNOTSUPP;
++    }
++    address_space_read(&address_space_memory, cmd + buf_offset, attrs, args,
++                       MIN(sizeof(args), resp_offset - buf_offset));
++
++    switch (fnid) {
++    case SCM_FNID(SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL):
++        result = scm_call_available(le32_to_cpu(args[0]));
++        break;
++    case SCM_FNID(SCM_SVC_BOOT, SCM_BOOT_SET_ADDR):
++        ret = scm_set_boot_addr(s, le32_to_cpu(args[0]),
++                                le32_to_cpu(args[1]));
++        break;
++    case SCM_FNID(SCM_SVC_BOOT, SCM_BOOT_SET_DLOAD_MODE):
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP, "apq8064 scm: call 0x%x\n", fnid);
++        return SCM_EOPNOTSUPP;
++    }
++
++    /* response header, then the result right after it */
++    resp[0] = cpu_to_le32(len - resp_offset);
++    resp[1] = cpu_to_le32(sizeof(resp));
++    resp[2] = cpu_to_le32(1);
++    result = cpu_to_le32(result);
++    address_space_write(&address_space_memory, cmd + resp_offset + sizeof(resp),
++                        attrs, &result, sizeof(result));
++    address_space_write(&address_space_memory, cmd + resp_offset, attrs, resp,
++                        sizeof(resp));
++    return ret;
++}
++
++static void scm_call(QcomApq8064State *s)
++{
++    uint32_t *r = s->scm_regs;
++    uint32_t ret;
++
++    if (r[0] & BIT(31)) {
++        /* SMCCC style: Linux probes for it, but this firmware predates it */
++        ret = SMCCC_NOT_SUPPORTED;
++    } else if (r[0] == SCM_LEGACY_CALL) {
++        ret = scm_buffer_call(s, r[2]);
++    } else if (r[0] & SCM_LEGACY_CLASS_REGISTER) {
++        ret = scm_atomic_call(s, r);
++    } else {
++        ret = SCM_EOPNOTSUPP;
++    }
++    r[0] = ret;
++    r[1] = r[2] = r[3] = 0;
++}
++
++static MemTxResult scm_mailbox_read(void *opaque, hwaddr offset,
++                                    uint64_t *data, unsigned size,
++                                    MemTxAttrs attrs)
++{
++    QcomApq8064State *s = opaque;
++
++    if (!attrs.secure) {
++        return MEMTX_ERROR;
++    }
++    *data = offset / 4 < ARRAY_SIZE(s->scm_regs) ? s->scm_regs[offset / 4] : 0;
++    return MEMTX_OK;
++}
++
++static MemTxResult scm_mailbox_write(void *opaque, hwaddr offset,
++                                     uint64_t data, unsigned size,
++                                     MemTxAttrs attrs)
++{
++    QcomApq8064State *s = opaque;
++
++    if (!attrs.secure) {
++        return MEMTX_ERROR;
++    }
++    if (offset == 0x20) {
++        scm_call(s);
++    } else if (offset / 4 < ARRAY_SIZE(s->scm_regs)) {
++        s->scm_regs[offset / 4] = data;
++    }
++    return MEMTX_OK;
++}
++
++static const MemoryRegionOps scm_mailbox_ops = {
++    .read_with_attrs = scm_mailbox_read,
++    .write_with_attrs = scm_mailbox_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++/* Linux has powered core @n up through its ACC: start it as TrustZone would */
++static void apq8064_cpu_power(void *opaque, int n, int level)
++{
++    QcomApq8064State *s = opaque;
++    uint64_t mpidr = arm_cpu_mp_affinity(&s->cpu[n]);
++
++    if (!level) {
++        return;
++    }
++    if (!s->cold_boot_addr[n]) {
++        qemu_log_mask(LOG_GUEST_ERROR, "apq8064: core %d powered up without "
++                      "a boot address\n", n);
++        return;
++    }
++    trace_apq8064_cpu_on(n, s->cold_boot_addr[n]);
++    arm_set_cpu_on(mpidr, s->cold_boot_addr[n], 0, 1, false);
++}
++
++static void apq8064_ram(QcomApq8064State *s, MemoryRegion *mr,
++                        const char *name, hwaddr base, uint64_t size)
++{
++    memory_region_init_ram(mr, OBJECT(s), name, size, &error_fatal);
++    memory_region_add_subregion(get_system_memory(), base, mr);
++}
++
++static void apq8064_init(Object *obj)
++{
++    QcomApq8064State *s = QCOM_APQ8064(obj);
++    int i;
++
++    for (i = 0; i < APQ8064_NCPUS; i++) {
++        object_initialize_child(obj, "cpu[*]", &s->cpu[i],
++                                ARM_CPU_TYPE_NAME("krait"));
++    }
++    object_initialize_child(obj, "gic", &s->gic, TYPE_ARM_GIC);
++    object_initialize_child(obj, "timer", &s->timer, TYPE_QCOM_KPSS_TIMER);
++    object_initialize_child(obj, "acc", &s->acc, TYPE_QCOM_KPSS_ACC);
++    object_initialize_child(obj, "gcc", &s->gcc, TYPE_QCOM_APQ8064_GCC);
++    object_initialize_child(obj, "mmcc", &s->mmcc, TYPE_QCOM_APQ8064_MMCC);
++    object_initialize_child(obj, "lcc", &s->lcc, TYPE_QCOM_APQ8064_LCC);
++    object_initialize_child(obj, "rpm", &s->rpm, TYPE_QCOM_RPM);
++    for (i = 0; i < APQ8064_NUM_UART; i++) {
++        object_initialize_child(obj, "uart[*]", &s->uart[i], TYPE_MSM_UARTDM);
++    }
++}
++
++static void apq8064_realize(DeviceState *dev, Error **errp)
++{
++    QcomApq8064State *s = QCOM_APQ8064(dev);
++    MemoryRegion *sysmem = get_system_memory();
++    SysBusDevice *sbd;
++    uint32_t blob[ARRAY_SIZE(apq8064_monitor)];
++    int i;
++
++    /* Everything not modelled reads as zero and ignores writes */
++    create_unimplemented_device("apq8064.periph", 0, APQ8064_DRAM_BASE);
++
++    /* CPUs: the boot core runs, the others wait for Linux to start them */
++    for (i = 0; i < APQ8064_NCPUS; i++) {
++        Object *cpuobj = OBJECT(&s->cpu[i]);
++
++        object_property_set_int(cpuobj, "mp-affinity", i, &error_abort);
++        object_property_set_bool(cpuobj, "start-powered-off", i > 0,
++                                 &error_abort);
++        object_property_set_bool(cpuobj, "has_el3", true, &error_abort);
++        if (!qdev_realize(DEVICE(cpuobj), NULL, errp)) {
++            return;
++        }
++    }
++
++    /* GIC */
++    qdev_prop_set_uint32(DEVICE(&s->gic), "num-irq",
++                         APQ8064_GIC_NUM_SPI + GIC_INTERNAL);
++    qdev_prop_set_uint32(DEVICE(&s->gic), "revision", 2);
++    qdev_prop_set_uint32(DEVICE(&s->gic), "num-cpu", APQ8064_NCPUS);
++    qdev_prop_set_bit(DEVICE(&s->gic), "has-security-extensions", false);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->gic), errp)) {
++        return;
++    }
++    sbd = SYS_BUS_DEVICE(&s->gic);
++    sysbus_mmio_map(sbd, 0, APQ8064_GIC_DIST);
++    sysbus_mmio_map(sbd, 1, APQ8064_GIC_CPU);
++    for (i = 0; i < APQ8064_NCPUS; i++) {
++        DeviceState *cpudev = DEVICE(&s->cpu[i]);
++
++        sysbus_connect_irq(sbd, i, qdev_get_gpio_in(cpudev, ARM_CPU_IRQ));
++        sysbus_connect_irq(sbd, i + APQ8064_NCPUS,
++                           qdev_get_gpio_in(cpudev, ARM_CPU_FIQ));
++    }
++
++    /* Secure monitor stand-in and its mailbox */
++    for (i = 0; i < ARRAY_SIZE(apq8064_monitor); i++) {
++        blob[i] = cpu_to_le32(apq8064_monitor[i]);
++    }
++    memory_region_init_rom(&s->monitor_rom, OBJECT(s), "apq8064.monitor",
++                           0x1000, &error_fatal);
++    memory_region_add_subregion(sysmem, APQ8064_MONITOR_BASE,
++                                &s->monitor_rom);
++    rom_add_blob_fixed("apq8064.monitor", blob, sizeof(blob),
++                       APQ8064_MONITOR_BASE);
++    memory_region_init_io(&s->scm_mailbox, OBJECT(s), &scm_mailbox_ops, s,
++                          "apq8064.scm-mailbox", 0x100);
++    memory_region_add_subregion(sysmem, APQ8064_SCM_MAILBOX, &s->scm_mailbox);
++
++    /* Krait subsystem timers */
++    qdev_prop_set_uint32(DEVICE(&s->timer), "num-cpu", APQ8064_NCPUS);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->timer), errp)) {
++        return;
++    }
++    sbd = SYS_BUS_DEVICE(&s->timer);
++    sysbus_mmio_map(sbd, 0, APQ8064_KPSS_TIMER);
++    for (i = 0; i < APQ8064_NCPUS; i++) {
++        sysbus_mmio_map(sbd, 1 + i, APQ8064_KPSS_CPU(i) + 0x2000);
++        sysbus_connect_irq(sbd, i * KPSS_NUM_COUNTERS + KPSS_GPT0,
++                           apq8064_ppi(s, i, APQ8064_PPI_GPT0));
++        sysbus_connect_irq(sbd, i * KPSS_NUM_COUNTERS + KPSS_GPT1,
++                           apq8064_ppi(s, i, APQ8064_PPI_GPT1));
++        sysbus_connect_irq(sbd, i * KPSS_NUM_COUNTERS + KPSS_DGT,
++                           apq8064_ppi(s, i, APQ8064_PPI_DGT));
++    }
++
++    /* Krait subsystem clock and power control */
++    qdev_prop_set_uint32(DEVICE(&s->acc), "num-cpu", APQ8064_NCPUS);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->acc), errp)) {
++        return;
++    }
++    sbd = SYS_BUS_DEVICE(&s->acc);
++    sysbus_mmio_map(sbd, 0, APQ8064_KPSS_ACC);
++    sysbus_mmio_map(sbd, 1, APQ8064_KPSS_SAW);
++    for (i = 0; i < APQ8064_NCPUS; i++) {
++        sysbus_mmio_map(sbd, 2 + 2 * i, APQ8064_KPSS_CPU(i));
++        sysbus_mmio_map(sbd, 3 + 2 * i, APQ8064_KPSS_CPU(i) + 0x1000);
++    }
++    qdev_init_gpio_in_named(dev, apq8064_cpu_power, "cpu-power",
++                            APQ8064_NCPUS);
++    for (i = 0; i < APQ8064_NCPUS; i++) {
++        qdev_connect_gpio_out(DEVICE(&s->acc), i,
++                              qdev_get_gpio_in_named(dev, "cpu-power", i));
++    }
++
++    /* Clock controllers */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->gcc), errp) ||
++        !sysbus_realize(SYS_BUS_DEVICE(&s->mmcc), errp) ||
++        !sysbus_realize(SYS_BUS_DEVICE(&s->lcc), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->gcc), 0, APQ8064_GCC);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->mmcc), 0, APQ8064_MMCC);
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->lcc), 0, APQ8064_LCC);
++
++    /* RPM */
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->rpm), errp)) {
++        return;
++    }
++    sbd = SYS_BUS_DEVICE(&s->rpm);
++    sysbus_mmio_map(sbd, 0, APQ8064_RPM_MSG_RAM);
++    sysbus_mmio_map(sbd, 1, APQ8064_APCS_GCC);
++    sysbus_connect_irq(sbd, 0, apq8064_spi(s, APQ8064_SPI_RPM_ACK));
++    sysbus_connect_irq(sbd, 1, apq8064_spi(s, APQ8064_SPI_RPM_ERR));
++    sysbus_connect_irq(sbd, 2, apq8064_spi(s, APQ8064_SPI_RPM_WAKEUP));
++
++    /* GSBI protocol selection registers */
++    for (i = 0; i < APQ8064_NUM_GSBI; i++) {
++        g_autofree char *name = g_strdup_printf("apq8064.gsbi%d", i + 1);
++
++        apq8064_ram(s, &s->gsbi_regs[i], name, apq8064_gsbi_base[i], 0x100);
++    }
++
++    /* UARTs */
++    for (i = 0; i < APQ8064_NUM_UART; i++) {
++        qdev_prop_set_chr(DEVICE(&s->uart[i]), "chardev", serial_hd(i));
++        if (!sysbus_realize(SYS_BUS_DEVICE(&s->uart[i]), errp)) {
++            return;
++        }
++        sysbus_mmio_map(SYS_BUS_DEVICE(&s->uart[i]), 0, apq8064_uart[i].base);
++        sysbus_connect_irq(SYS_BUS_DEVICE(&s->uart[i]), 0,
++                           apq8064_spi(s, apq8064_uart[i].spi));
++    }
++
++    /* Plain register files: settings that only need to read back */
++    apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
++    apq8064_ram(s, &s->imem, "apq8064.imem", APQ8064_IMEM, 0x1000);
++    apq8064_ram(s, &s->sps_sic, "apq8064.sps-sic", APQ8064_SPS_SIC, 0x10000);
++    apq8064_ram(s, &s->mmss_sfpb, "apq8064.mmss-sfpb", APQ8064_MMSS_SFPB,
++                0x1000);
++    /* Fuses: all zero, the slowest speed and voltage bins */
++    memory_region_init_rom(&s->qfprom, OBJECT(s), "apq8064.qfprom", 0x1000,
++                           &error_fatal);
++    memory_region_add_subregion(sysmem, APQ8064_QFPROM, &s->qfprom);
++}
++
++static void apq8064_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = apq8064_realize;
++    /* Reason: uses serial_hd() and the system address space */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo apq8064_type_info = {
++    .name = TYPE_QCOM_APQ8064,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomApq8064State),
++    .instance_init = apq8064_init,
++    .class_init = apq8064_class_init,
++};
++
++static void apq8064_register_types(void)
++{
++    type_register_static(&apq8064_type_info);
++}
++
++type_init(apq8064_register_types)
+diff --git a/hw/arm/trace-events b/hw/arm/trace-events
+index b62f8e4..4099e33 100644
+--- a/hw/arm/trace-events
++++ b/hw/arm/trace-events
+@@ -108,3 +108,7 @@ sgx530_transfer(uint32_t ctx, uint32_t cmd) "context 0x%08x command 0x%08x"
+ sgx530_raster(uint32_t ctx, uint32_t cmd, uint32_t flags, uint32_t target) "context 0x%08x command 0x%08x flags 0x%x target 0x%08x"
+ sgx530_counts(uint32_t draws, uint32_t vertices, uint32_t primitives, uint64_t pixels, uint32_t unknown) "so far %u draws, %u vertices, %u primitives, %" PRIu64 " pixels, %u unknown instructions or formats"
+ sgx530_time(int64_t chip, int64_t here) "would take %" PRId64 " us, %" PRId64 " us after the start"
++
++# qcom-apq8064.c
++apq8064_scm_boot_addr(uint32_t flags, uint32_t addr) "flags 0x%x addr 0x%x"
++apq8064_cpu_on(int cpu, uint32_t addr) "core %d starts at 0x%x"
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+new file mode 100644
+index 0000000..fbfbcb6
+--- /dev/null
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -0,0 +1,70 @@
++/*
++ * Qualcomm APQ8064 (Snapdragon S4 Pro) SoC
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_ARM_QCOM_APQ8064_H
++#define HW_ARM_QCOM_APQ8064_H
++
++#include "hw/core/sysbus.h"
++#include "hw/intc/arm_gic.h"
++#include "hw/char/msm_uartdm.h"
++#include "hw/timer/qcom_kpss_timer.h"
++#include "hw/misc/qcom_kpss_acc.h"
++#include "hw/misc/qcom_apq8064_clk.h"
++#include "hw/misc/qcom_rpm.h"
++#include "target/arm/cpu.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_APQ8064 "qcom-apq8064"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomApq8064State, QCOM_APQ8064)
++
++#define APQ8064_NCPUS           4
++#define APQ8064_NUM_GSBI        7
++#define APQ8064_NUM_UART        2       /* the GSBI7 and GSBI6 UARTs */
++
++#define APQ8064_DRAM_BASE       0x80000000
++#define APQ8064_DRAM_MAX_SIZE   0x80000000
++
++/* GIC: 256 shared peripheral interrupts after the 32 private ones */
++#define APQ8064_GIC_NUM_SPI     256
++
++/* Secure monitor stand-in (see qcom-apq8064.c) */
++#define APQ8064_MONITOR_BASE    0x00000000
++#define APQ8064_SCM_MAILBOX     0x00001000
++
++struct QcomApq8064State {
++    SysBusDevice parent_obj;
++
++    ARMCPU cpu[APQ8064_NCPUS];
++    GICState gic;
++    QcomKpssTimerState timer;
++    QcomKpssAccState acc;
++    QcomClkCtlState gcc;
++    QcomClkCtlState mmcc;
++    QcomClkCtlState lcc;
++    QcomRpmState rpm;
++    MsmUartDmState uart[APQ8064_NUM_UART];
++
++    MemoryRegion monitor_rom;
++    MemoryRegion scm_mailbox;
++    MemoryRegion gsbi_regs[APQ8064_NUM_GSBI];
++    MemoryRegion tcsr;
++    MemoryRegion imem;
++    MemoryRegion sps_sic;
++    MemoryRegion mmss_sfpb;
++    MemoryRegion qfprom;
++
++    /* secure monitor state */
++    uint32_t scm_regs[9];
++    uint32_t cold_boot_addr[APQ8064_NCPUS];
++    uint32_t warm_boot_addr[APQ8064_NCPUS];
++};
++
++/* GIC input for shared peripheral interrupt @n (GIC_SPI n in the DT) */
++qemu_irq apq8064_spi(QcomApq8064State *s, int n);
++
++#endif /* HW_ARM_QCOM_APQ8064_H */

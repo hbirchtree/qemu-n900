@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:27:13 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add the Adreno 320 GPU
+
+Put the Adreno 320 model at 0x04300000 with its interrupt on SPI 80.
+It reads and writes through the GFX3D IOMMU: "dram" is the view for
+master ID 0 (the user context bank), "dram-priv" the view for master
+ID 16 (the privileged one).  Its power follows the MMCC GFX3D
+footswitch.
+
+drm/msm brings the GPU up once a300_pm4.fw and a300_pfp.fw are in the
+root file system, and kmscube renders on it with Mesa's freedreno:
+
+  renderer: "FD320"
+  Rendered 119 frames in 13.934295 sec (8.540080 fps)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig                |  1 +
+ hw/arm/qcom-apq8064.c         | 37 ++++++++++++++++++++++++++++-------
+ include/hw/arm/qcom-apq8064.h |  2 ++
+ 3 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 6a3ec76..754b9e5 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -372,6 +372,7 @@ config QCOM_APQ8064
+     select QCOM_SDCC
+     select QCOM_MSM_IOMMU
+     select QCOM_MDP4
++    select ADRENO3XX
+ 
+ config ALLWINNER_H3
+     bool
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index f235009..2bf9e87 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -29,6 +29,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/loader.h"
+ #include "hw/core/irq.h"
++#include "qobject/qlist.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/arm/qcom-apq8064.h"
+ #include "system/system.h"
+@@ -365,6 +366,7 @@ static void apq8064_init(Object *obj)
+     }
+     object_initialize_child(obj, "mdp", &s->mdp, TYPE_QCOM_MDP4);
+     object_initialize_child(obj, "dsi", &s->dsi, TYPE_QCOM_DSI);
++    object_initialize_child(obj, "gpu", &s->gpu, TYPE_ADRENO320);
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -543,6 +545,14 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     for (i = 0; i < APQ8064_NUM_IOMMU; i++) {
+         sbd = SYS_BUS_DEVICE(&s->iommu[i]);
+         qdev_prop_set_uint32(DEVICE(sbd), "num-ctx", apq8064_iommu[i].num_ctx);
++        if (i == APQ8064_IOMMU_GFX3D || i == APQ8064_IOMMU_GFX3D1) {
++            /* the GPU's first user and privileged master IDs */
++            QList *mids = qlist_new();
++
++            qlist_append_int(mids, 0);
++            qlist_append_int(mids, 16);
++            qdev_prop_set_array(DEVICE(sbd), "view-mids", mids);
++        }
+         if (!sysbus_realize(sbd, errp)) {
+             return;
+         }
+@@ -566,14 +576,27 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+                        apq8064_spi(s, APQ8064_SPI_DSI));
+ 
+     /*
+-     * GPU: Adreno 320 (Linux's "qcom,adreno-320.2") at 0x04300000 with its
+-     * interrupt on SPI 80.  It fetches through the GFX3D IOMMU (bus master
+-     * IDs 0-31 all map to one context in Linux), its clocks are MMCC
+-     * branches and its power the MMCC GFX3D footswitch ("power" output
+-     * QCOM_APQ8064_MMCC_POWER_GFX3D).  The GPU itself is not modelled yet:
+-     * its registers read as zero, and the Adreno model connects here.
++     * GPU: Adreno 320 ("qcom,adreno-320.2").  It fetches through the GFX3D
++     * IOMMU: its user context bank for master IDs 0-15, the privileged one
++     * for 16-31 (which the command processor uses while switching page
++     * tables).  Its power is the MMCC GFX3D footswitch.
+      */
+-    create_unimplemented_device("apq8064.gpu", APQ8064_GPU, APQ8064_GPU_SIZE);
++    sbd = SYS_BUS_DEVICE(&s->gpu);
++    object_property_set_link(OBJECT(sbd), "dram",
++        OBJECT(qcom_msm_iommu_view(&s->iommu[APQ8064_IOMMU_GFX3D], 0)),
++        &error_abort);
++    object_property_set_link(OBJECT(sbd), "dram-priv",
++        OBJECT(qcom_msm_iommu_view(&s->iommu[APQ8064_IOMMU_GFX3D], 1)),
++        &error_abort);
++    if (!sysbus_realize(sbd, errp)) {
++        return;
++    }
++    sysbus_mmio_map(sbd, 0, APQ8064_GPU);
++    sysbus_connect_irq(sbd, 0, apq8064_spi(s, APQ8064_SPI_GPU));
++    qdev_connect_gpio_out_named(DEVICE(&s->mmcc), "power",
++                                QCOM_APQ8064_MMCC_POWER_GFX3D,
++                                qdev_get_gpio_in_named(DEVICE(sbd), "power",
++                                                       0));
+ 
+     /* Plain register files: settings that only need to read back */
+     apq8064_ram(s, &s->tcsr, "apq8064.tcsr", APQ8064_TCSR, 0x100);
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index b467c5c..721c856 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -22,6 +22,7 @@
+ #include "hw/misc/qcom_msm_iommu.h"
+ #include "hw/display/qcom_mdp4.h"
+ #include "hw/display/qcom_dsi.h"
++#include "hw/misc/adreno3xx.h"
+ #include "target/arm/cpu.h"
+ #include "qom/object.h"
+ 
+@@ -75,6 +76,7 @@ struct QcomApq8064State {
+     QcomMsmIommuState iommu[APQ8064_NUM_IOMMU];
+     QcomMdp4State mdp;
+     QcomDsiState dsi;
++    Adreno3xxState gpu;
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;

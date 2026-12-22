@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 03:56:53 +0100
+Subject: [PATCH] hw/arm/asusflo: Release the keys
+
+The Nexus 7's volume up, power and volume down keys are active low
+inputs on TLMM GPIOs 15, 26 and 36 (the stock kernel's gpio-keys data;
+mainline's device tree agrees on the volume keys).  Pull them high so
+that no key reads as pressed.
+
+Correct the comment on the PM8921 pull-ups: those are the keys of
+Qualcomm's reference boards, not the Nexus 7's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c              | 12 ++++++++++++
+ include/hw/arm/qcom-apq8064.h |  7 +++----
+ 2 files changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index aa60b73..2060622 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -33,6 +33,9 @@
+ #define ASUSFLO_GPIO_ACOK   23
+ #define ASUSFLO_GPIO_USB_ID 77
+ 
++/* The keys, active low on TLMM GPIOs: volume up, power, volume down */
++static const int asusflo_key_gpios[] = { 15, 26, 36 };
++
+ static struct arm_boot_info asusflo_binfo;
+ 
+ /* Secondary cores stay off until Linux starts them through the SoC */
+@@ -74,6 +77,15 @@ static void asusflo_init(MachineState *machine)
+     qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_ACOK), 1);
+     qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_USB_ID), 1);
+ 
++    /*
++     * No key is pressed (Android starts in safe mode when it finds volume
++     * down held at boot).
++     */
++    for (int i = 0; i < ARRAY_SIZE(asusflo_key_gpios); i++) {
++        qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm),
++                                      asusflo_key_gpios[i]), 1);
++    }
++
+     /* eMMC on SDCC1: -drive if=sd,index=0 */
+     dinfo = drive_get(IF_SD, 0, 0);
+     if (dinfo) {
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 3d2df39..9e566bd 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -108,10 +108,9 @@ struct QcomApq8064State {
+ 
+ /*
+  * PM8921 GPIOs that read high when nothing drives them: the active low
+- * keys and switches of the reference boards and the Nexus 7, so that none
+- * reads as pressed (Android starts in safe mode when volume down is held).
+- * Bit n is GPIO n + 1: camera focus/snap 3/4, rotation lock 8/42, home 27,
+- * volume down 30/38, volume up 35.
++ * keys and switches of Qualcomm's APQ8064 reference boards, so that none
++ * reads as pressed.  Bit n is GPIO n + 1: camera focus/snap 3/4, rotation
++ * lock 8/42, home 27, volume down 30/38, volume up 35.
+  */
+ #define APQ8064_PM8921_PULLUPS  (BIT_ULL(2) | BIT_ULL(3) | BIT_ULL(7) | \
+                                  BIT_ULL(26) | BIT_ULL(29) | BIT_ULL(34) | \

@@ -1,0 +1,259 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 19:45:14 +0100
+Subject: [PATCH] hw/misc: Add Exynos4412 DMC registers; byte access to PMU and
+ CMU
+
+Samsung's bus frequency driver reads the memory type from DMC0
+MEMCONTROL and gives up unless it is LPDDR2, which leaves the tables
+its thermal driver then dereferences unset.  Add a register file for
+the two memory controllers reporting LPDDR2 with a ready PHY.
+
+Samsung kernels also make byte accesses to PMU registers (the HDMI PHY
+control), which the 32-bit-only PMU answered with an external abort.
+Let the PMU, CMU and DMC take byte and halfword accesses within a
+word.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos4412_cmu.c |  14 ++++-
+ hw/misc/exynos4412_dmc.c | 128 +++++++++++++++++++++++++++++++++++++++
+ hw/misc/exynos4412_pmu.c |  11 +++-
+ hw/misc/meson.build      |   2 +-
+ 4 files changed, 149 insertions(+), 6 deletions(-)
+ create mode 100644 hw/misc/exynos4412_dmc.c
+
+diff --git a/hw/misc/exynos4412_cmu.c b/hw/misc/exynos4412_cmu.c
+index 04cbcb4..dce97e6 100644
+--- a/hw/misc/exynos4412_cmu.c
++++ b/hw/misc/exynos4412_cmu.c
+@@ -124,19 +124,22 @@ static uint32_t exynos4412_cmu_mux_stat(uint32_t src)
+     return stat;
+ }
+ 
+-static uint64_t exynos4412_cmu_read(void *opaque, hwaddr offset,
++static uint64_t exynos4412_cmu_read(void *opaque, hwaddr addr,
+                                     unsigned size)
+ {
+     Exynos4412CmuState *s = opaque;
++    hwaddr offset = addr;
+     uint32_t val;
+ 
++    offset &= ~3;
+     if (exynos4412_cmu_is_mux_stat(offset)) {
+         val = exynos4412_cmu_mux_stat(s->reg[(offset - MUX_STAT_DELTA) >> 2]);
+     } else {
+         val = s->reg[offset >> 2];
+     }
+     trace_exynos4412_cmu_read(offset, val);
+-    return val;
++    /* Byte and halfword reads come from within the word */
++    return extract32(val, (addr & 3) * 8, size * 8);
+ }
+ 
+ static void exynos4412_cmu_write(void *opaque, hwaddr offset,
+@@ -144,6 +147,11 @@ static void exynos4412_cmu_write(void *opaque, hwaddr offset,
+ {
+     Exynos4412CmuState *s = opaque;
+ 
++    /* Byte and halfword writes update part of the word */
++    if (size < 4) {
++        val = deposit32(s->reg[offset >> 2], (offset & 3) * 8, size * 8, val);
++        offset &= ~3;
++    }
+     trace_exynos4412_cmu_write(offset, val);
+ 
+     switch (offset) {
+@@ -171,7 +179,7 @@ static const MemoryRegionOps exynos4412_cmu_ops = {
+     .write = exynos4412_cmu_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = {
+-        .min_access_size = 4,
++        .min_access_size = 1,
+         .max_access_size = 4,
+     },
+ };
+diff --git a/hw/misc/exynos4412_dmc.c b/hw/misc/exynos4412_dmc.c
+new file mode 100644
+index 0000000..e6d6407
+--- /dev/null
++++ b/hw/misc/exynos4412_dmc.c
+@@ -0,0 +1,128 @@
++/*
++ * Samsung Exynos4412 dynamic memory controller (DMC) registers
++ *
++ * There is no memory controller to emulate; this is a register file
++ * whose MEMCONTROL describes LPDDR2 memory, as Samsung's bus frequency
++ * driver checks before it scales the memory bus (and Samsung kernels read
++ * it through the secure monitor).  Timing registers keep what is written.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "hw/core/sysbus.h"
++#include "migration/vmstate.h"
++#include "qom/object.h"
++
++#define TYPE_EXYNOS4412_DMC "exynos4412.dmc"
++OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412DmcState, EXYNOS4412_DMC)
++
++#define DMC_SIZE        0x200
++
++#define DMC_CONCONTROL  0x000
++#define DMC_MEMCONTROL  0x004
++#define DMC_MEMCONFIG0  0x008
++#define DMC_PHYSTATUS   0x040
++
++/* LPDDR2-S4 (type 5), 32-bit bus, two chips, burst length 4 */
++#define DMC_MEMCONTROL_RESET    0x00312540
++/* Chip base 0x40, 512 MiB, 8 banks, row/column 14/10 bits */
++#define DMC_MEMCONFIG_RESET     0x40e01323
++/* DLL locked, PHY ready */
++#define DMC_PHYSTATUS_RESET     0x0000000f
++
++struct Exynos4412DmcState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t reg[DMC_SIZE / 4];
++};
++
++static uint64_t exynos4412_dmc_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    Exynos4412DmcState *s = opaque;
++
++    return extract32(s->reg[offset >> 2], (offset & 3) * 8, size * 8);
++}
++
++static void exynos4412_dmc_write(void *opaque, hwaddr offset,
++                                 uint64_t val, unsigned size)
++{
++    Exynos4412DmcState *s = opaque;
++
++    if (size < 4) {
++        val = deposit32(s->reg[offset >> 2], (offset & 3) * 8, size * 8, val);
++        offset &= ~3;
++    }
++    if (offset == DMC_PHYSTATUS) {
++        return;
++    }
++    s->reg[offset >> 2] = val;
++}
++
++static const MemoryRegionOps exynos4412_dmc_ops = {
++    .read = exynos4412_dmc_read,
++    .write = exynos4412_dmc_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++static void exynos4412_dmc_reset_hold(Object *obj, ResetType type)
++{
++    Exynos4412DmcState *s = EXYNOS4412_DMC(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->reg[DMC_CONCONTROL >> 2] = 0x0fff30fa;
++    s->reg[DMC_MEMCONTROL >> 2] = DMC_MEMCONTROL_RESET;
++    s->reg[DMC_MEMCONFIG0 >> 2] = DMC_MEMCONFIG_RESET;
++    s->reg[DMC_PHYSTATUS >> 2] = DMC_PHYSTATUS_RESET;
++}
++
++static void exynos4412_dmc_init(Object *obj)
++{
++    Exynos4412DmcState *s = EXYNOS4412_DMC(obj);
++
++    memory_region_init_io(&s->iomem, obj, &exynos4412_dmc_ops, s,
++                          TYPE_EXYNOS4412_DMC, DMC_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static const VMStateDescription exynos4412_dmc_vmstate = {
++    .name = TYPE_EXYNOS4412_DMC,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(reg, Exynos4412DmcState, DMC_SIZE / 4),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void exynos4412_dmc_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->vmsd = &exynos4412_dmc_vmstate;
++    RESETTABLE_CLASS(klass)->phases.hold = exynos4412_dmc_reset_hold;
++}
++
++static const TypeInfo exynos4412_dmc_info = {
++    .name          = TYPE_EXYNOS4412_DMC,
++    .parent        = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Exynos4412DmcState),
++    .instance_init = exynos4412_dmc_init,
++    .class_init    = exynos4412_dmc_class_init,
++};
++
++static void exynos4412_dmc_register(void)
++{
++    type_register_static(&exynos4412_dmc_info);
++}
++
++type_init(exynos4412_dmc_register)
+diff --git a/hw/misc/exynos4412_pmu.c b/hw/misc/exynos4412_pmu.c
+index cd54961..d64c4eb 100644
+--- a/hw/misc/exynos4412_pmu.c
++++ b/hw/misc/exynos4412_pmu.c
+@@ -52,7 +52,8 @@ static uint64_t exynos4412_pmu_read(void *opaque, hwaddr offset,
+     uint32_t val = s->reg[offset >> 2];
+ 
+     trace_exynos4412_pmu_read(offset, val);
+-    return val;
++    /* Byte and halfword reads come from within the word */
++    return extract32(val, (offset & 3) * 8, size * 8);
+ }
+ 
+ static void exynos4412_pmu_core_config(Exynos4412PmuState *s, int core,
+@@ -88,6 +89,12 @@ static void exynos4412_pmu_write(void *opaque, hwaddr offset,
+     Exynos4412PmuState *s = opaque;
+     int core;
+ 
++    /* Byte and halfword writes update part of the word */
++    if (size < 4) {
++        val = deposit32(s->reg[offset >> 2], (offset & 3) * 8, size * 8, val);
++        offset &= ~3;
++    }
++
+     trace_exynos4412_pmu_write(offset, val);
+ 
+     switch (offset) {
+@@ -136,7 +143,7 @@ static const MemoryRegionOps exynos4412_pmu_ops = {
+     .write = exynos4412_pmu_write,
+     .endianness = DEVICE_LITTLE_ENDIAN,
+     .valid = {
+-        .min_access_size = 4,
++        .min_access_size = 1,
+         .max_access_size = 4,
+     },
+ };
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index a67949a..887a1d7 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -67,7 +67,7 @@ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4', if_true: files('exynos4210_pmu.c', 'exynos4210_clk.c', 'exynos4210_rng.c',
+-  'exynos4412_pmu.c', 'exynos4412_cmu.c'))
++  'exynos4412_pmu.c', 'exynos4412_cmu.c', 'exynos4412_dmc.c'))
+ system_ss.add(when: 'CONFIG_MAX77686', if_true: files('max77686.c'))
+ system_ss.add(when: 'CONFIG_MAX77693', if_true: files('max77693.c'))
+ system_ss.add(when: 'CONFIG_MAX17047', if_true: files('max17047.c'))

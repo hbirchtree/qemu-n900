@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:14:04 +0100
+Subject: [PATCH] exynos4412, exynos4_boards: i9300 audio and touch keys
+
+The SoC gets I2S0 at 0x03830000 (interrupt SPI 97, PDMA0 requests 10-12)
+and the audio subsystem's clock registers at 0x03810000.  The i9300 gets
+the WM1811 codec on I2C 4 at 0x1a, interrupt on gpx3-6, playing through
+the machine's audiodev, and the touch key controller on the bit-banged
+I2C bus on gpl0 (address 0x20, interrupt gpj0-3), with QEMU's "menu" and
+"ac_back" keys as Menu and Back.
+
+Without the codec, Samsung's 3.0 kernels never instantiate the sound card
+but still schedule its resume work after a suspend, which crashes the
+kernel; Android suspends shortly after the screen turns off, so the phone
+rebooted every time it was left alone.  With the touch key controller
+answering with current firmware, the kernel no longer spends a minute
+reflashing it on every boot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst  | 21 +++++++++++++----
+ hw/arm/Kconfig              |  3 +++
+ hw/arm/exynos4412.c         | 21 +++++++++++++++++
+ hw/arm/exynos4_boards.c     | 45 +++++++++++++++++++++++++++++++++++++
+ include/hw/arm/exynos4412.h |  1 +
+ 5 files changed, 87 insertions(+), 4 deletions(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index c284ceb..a076a79 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -43,17 +43,20 @@ Supported devices
+   touchscreen (driven by the host pointer), Panasonic AN30259A notification
+   LED (on GPIO bit-banged I2C)
+ * Power, volume and home keys (driven by QEMU's ``power``, ``volumeup``,
+-  ``volumedown`` and ``home`` keys)
++  ``volumedown`` and ``home`` keys), and the Cypress touch key controller
++  of the Menu and Back keys (QEMU's ``menu`` and ``ac_back``)
++* I2S0 of the audio subsystem, with its internal DMA, and the Wolfson
++  WM1811 codec; sound goes to the machine's ``audiodev``
+ * EHCI USB host controller
+ * Thermal management unit, general purpose ADC, DRAM controller registers
+ 
+ Missing devices
+ """""""""""""""
+ 
+-* USB OTG (DesignWare HS OTG), OHCI, audio (I2S, WM1811 codec)
++* USB OTG (DesignWare HS OTG), OHCI, the codec's analogue paths and
++  jack detection (no headset is ever plugged in)
+ * Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator
+-* HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors, the
+-  touch keys
++* HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors
+ * Watchdog
+ 
+ The rest of the peripheral space reads as zero and ignores writes.
+@@ -133,3 +136,13 @@ changed while the phone runs, for example to see the low battery light:
+ 
+   (qemu) qom-get /machine light
+   (qemu) qom-set /machine/max17047 charge 10
++
++Sound plays through the audio backend named by the machine's ``audiodev``
++property, at the rate Android sets on the codec, for example
++
++.. code-block:: bash
++
++  $ qemu-system-arm -M i9300,audiodev=snd -audiodev pa,id=snd ...
++
++Android suspends the phone a little after its screen turns off; the power
++key wakes it.
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index d28cfda..06da56b 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -67,6 +67,9 @@ config EXYNOS4
+     select AN30259A
+     select MALI400
+     select MMS114
++    select CYPRESS_TOUCHKEY
++    select WM1811
++    select EXYNOS4_I2S
+     select PL310 # cache controller
+     select UNIMP
+     select PTIMER
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index abe57a9..49e76e5 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -36,6 +36,7 @@
+ #include "hw/sd/dw_mmc.h"
+ #include "hw/sd/sdhci.h"
+ #include "hw/usb/hcd-ehci.h"
++#include "hw/audio/exynos4_i2s.h"
+ #include "system/address-spaces.h"
+ #include "system/system.h"
+ #include "target/arm/cpu-qom.h"
+@@ -66,6 +67,8 @@
+ #define EXYNOS4412_ADC_ADDR             0x126c0000
+ #define EXYNOS4412_TMU_ADDR             0x100c0000
+ #define EXYNOS4412_PDMA0_ADDR           0x12680000
++#define EXYNOS4412_AUDSS_ADDR           0x03810000
++#define EXYNOS4412_I2S0_ADDR            0x03830000
+ #define EXYNOS4412_PDMA1_ADDR           0x12690000
+ #define EXYNOS4412_MDMA_ADDR            0x12850000
+ #define EXYNOS4412_UART_ADDR(n)         (0x13800000 + 0x10000 * (n))
+@@ -92,6 +95,7 @@ static const hwaddr exynos4412_pinctrl_addr[EXYNOS4412_NUM_PINCTRL] = {
+ #define SPI_USB_HOST        70
+ #define SPI_DSIM0           79
+ #define SPI_G2D             89
++#define SPI_I2S0            97
+ #define SPI_GPIO_LEFT       47      /* pinctrl 0 */
+ #define SPI_GPIO_RIGHT      46      /* pinctrl 1 */
+ #define SPI_GPIO_C2C        72      /* pinctrl 3 */
+@@ -707,6 +711,23 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     exynos4412_pl330(EXYNOS4412_MDMA_ADDR, exynos4412_spi(s, SPI_MDMA),
+                      1, 31, 64);
+ 
++    /*
++     * Audio subsystem: I2S0, with its clock registers; its PL330 requests
++     * are PDMA0's 12 (tx), 11 (rx) and 10 (secondary tx)
++     */
++    dev = qdev_new(TYPE_EXYNOS4_I2S);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, EXYNOS4412_I2S0_ADDR);
++    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, EXYNOS4412_AUDSS_ADDR);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, exynos4412_spi(s, SPI_I2S0));
++    qdev_connect_gpio_out_named(dev, "tx-busy", 0,
++                                qdev_get_gpio_in(pdma0, 12));
++    qdev_connect_gpio_out_named(dev, "rx-busy", 0,
++                                qdev_get_gpio_in(pdma0, 11));
++    qdev_connect_gpio_out_named(dev, "tx-sec-busy", 0,
++                                qdev_get_gpio_in(pdma0, 10));
++    s->i2s0 = dev;
++
+     /* UART DMA requests */
+     sysbus_connect_irq(SYS_BUS_DEVICE(uart[0]), 1, qdev_get_gpio_in(pdma0, 15));
+     sysbus_connect_irq(SYS_BUS_DEVICE(uart[1]), 1, qdev_get_gpio_in(pdma1, 15));
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index 9e0a962..ae19f2b 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -40,6 +40,9 @@
+ #include "hw/net/lan9118.h"
+ #include "ui/input.h"
+ #include "qapi/visitor.h"
++#include "hw/input/cypress_touchkey.h"
++#include "hw/audio/wm1811.h"
++#include "hw/audio/exynos4_i2s.h"
+ #include "hw/misc/an30259a.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/boards.h"
+@@ -229,6 +232,8 @@ typedef struct I9300GpioI2C {
+ static const I9300GpioI2C i9300_i2c_if_pmic = { 1, "gpm2", 0, 1 };
+ /* i2c-10: MAX17047 fuel gauge */
+ static const I9300GpioI2C i9300_i2c_fuel = { 0, "gpf1", 5, 4 };
++/* i2c-8: touch keys */
++static const I9300GpioI2C i9300_i2c_touchkey = { 1, "gpl0", 2, 1 };
+ /* i2c-21: AN30259A notification LED */
+ static const I9300GpioI2C i9300_i2c_led = { 0, "gpf2", 7, 6 };
+ 
+@@ -249,6 +254,18 @@ static const struct {
+     { Q_KEY_CODE_HOME, "gpx0", 1 },
+ };
+ 
++/*
++ * The touch keys left and right of the home key, Menu and Back, are keys
++ * 2 and 1 of the touch key controller; QEMU's "menu" and "ac_back".
++ */
++static const struct {
++    QKeyCode qcode;
++    int key;
++} i9300_touchkeys[] = {
++    { Q_KEY_CODE_MENU, 2 },
++    { Q_KEY_CODE_AC_BACK, 1 },
++};
++
+ typedef struct I9300MachineState {
+     MachineState parent_obj;
+ 
+@@ -256,6 +273,7 @@ typedef struct I9300MachineState {
+     qemu_irq key[ARRAY_SIZE(i9300_keys)];
+     QemuInputHandlerState *key_handler;
+     DeviceState *led;
++    DeviceState *touchkey;
+     uint32_t board_rev;
+     MemoryRegion dram;
+     struct arm_boot_info binfo;
+@@ -306,6 +324,12 @@ static void i9300_key_event(DeviceState *dev, QemuConsole *src,
+             qemu_set_irq(s->key[i], !evt->key.down);
+         }
+     }
++    for (int i = 0; i < ARRAY_SIZE(i9300_touchkeys); i++) {
++        if (i9300_touchkeys[i].qcode == qcode) {
++            cypress_touchkey_event(s->touchkey, i9300_touchkeys[i].key,
++                                   evt->key.down);
++        }
++    }
+ }
+ 
+ static const QemuInputHandler i9300_key_handler = {
+@@ -384,6 +408,26 @@ static void i9300_init(MachineState *machine)
+     qdev_connect_gpio_out_named(dev, "alert", 0,
+                                 exynos4412_gpio_in(soc, 1, "gpx2", 3));
+ 
++    /* Audio codec on I2C 4, its interrupt (GPIO1) on gpx3-6 */
++    dev = DEVICE(i2c_slave_new(TYPE_WM1811, 0x1a));
++    if (machine->audiodev) {
++        qdev_prop_set_string(dev, "audiodev", machine->audiodev);
++    }
++    object_property_add_child(OBJECT(machine), "wm1811", OBJECT(dev));
++    i2c_slave_realize_and_unref(I2C_SLAVE(dev), soc->i2c[4], &error_fatal);
++    qdev_connect_gpio_out_named(dev, "irq", 0,
++                                exynos4412_gpio_in(soc, 1, "gpx3", 6));
++    wm1811_set_dai(dev, exynos4_i2s_pull, exynos4_i2s_push, soc->i2s0);
++
++    /* Touch keys; their interrupt is gpj0-3 */
++    bus = i9300_gpio_i2c(soc, &i9300_i2c_touchkey);
++    s->touchkey = DEVICE(i2c_slave_new(TYPE_CYPRESS_TOUCHKEY, 0x20));
++    object_property_add_child(OBJECT(machine), "touchkey",
++                              OBJECT(s->touchkey));
++    i2c_slave_realize_and_unref(I2C_SLAVE(s->touchkey), bus, &error_fatal);
++    qdev_connect_gpio_out_named(s->touchkey, "irq", 0,
++                                exynos4412_gpio_in(soc, 0, "gpj0", 3));
++
+     /* Notification LED: red, green and blue on channels 1 to 3 */
+     bus = i9300_gpio_i2c(soc, &i9300_i2c_led);
+     s->led = DEVICE(i2c_slave_new(TYPE_AN30259A, 0x30));
+@@ -483,6 +527,7 @@ static void i9300_class_init(ObjectClass *oc, const void *data)
+         "GT-I9300)");
+     mc->default_ram_id = "exynos4412.dram";
+     mc->auto_create_sdcard = true;
++    machine_add_audiodev_property(mc);
+ }
+ 
+ static const TypeInfo i9300_type = {
+diff --git a/include/hw/arm/exynos4412.h b/include/hw/arm/exynos4412.h
+index 619b0e2..cca4d6a 100644
+--- a/include/hw/arm/exynos4412.h
++++ b/include/hw/arm/exynos4412.h
+@@ -62,6 +62,7 @@ struct Exynos4412State {
+ 
+     I2CBus *i2c[EXYNOS4412_NUM_I2C];
+     DeviceState *sdhci[EXYNOS4412_NUM_SDHCI];
++    DeviceState *i2s0;      /* audio subsystem I2S */
+     DeviceState *mshc;      /* DesignWare MMC host, eMMC on phones */
+     DeviceState *fimd;
+     ExynosSysmmuState *sysmmu_fimd;

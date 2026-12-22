@@ -1,0 +1,156 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:27:12 +0100
+Subject: [PATCH] hw/misc/qcom_msm_iommu: Add views for fixed master IDs
+
+Bus masters pass their master ID to the IOMMU in MemTxAttrs, but some
+models cannot: the Adreno 320 model reads through plain memory regions,
+one for its user master IDs and one for its privileged ones.  For each
+MID listed in the new "view-mids" property, provide an IOMMU memory
+region that translates as that MID would, through the context bank its
+M2VCBR register selects.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_msm_iommu.c         | 40 ++++++++++++++++++++++++++++----
+ include/hw/misc/qcom_msm_iommu.h | 15 +++++++++---
+ 2 files changed, 48 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/qcom_msm_iommu.c b/hw/misc/qcom_msm_iommu.c
+index f48835f..1fea5be 100644
+--- a/hw/misc/qcom_msm_iommu.c
++++ b/hw/misc/qcom_msm_iommu.c
+@@ -14,7 +14,8 @@
+  * a context with translation disabled passes addresses through.  There
+  * are no TLBs, so the invalidation operations do nothing.  A translation
+  * fault is recorded in the context's FSR/FAR and raises the fault
+- * interrupt if the context asks for it.
++ * interrupt if the context asks for it.  Views translate for a fixed
++ * MID, for bus masters that cannot pass theirs.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+  *
+@@ -151,8 +152,18 @@ static IOMMUTLBEntry qcom_iommu_translate(IOMMUMemoryRegion *iommu,
+                                           hwaddr addr, IOMMUAccessFlags flag,
+                                           int iommu_idx)
+ {
+-    QcomMsmIommuState *s = container_of(iommu, QcomMsmIommuState, iommu);
+-    int ctx = M2VCBR_CBNDX(s->m2vcbr[iommu_idx % QCOM_MSM_IOMMU_NUM_MIDS]);
++    QcomMsmIommuState *s =
++        QCOM_MSM_IOMMU(memory_region_owner(MEMORY_REGION(iommu)));
++    int mid = iommu_idx % QCOM_MSM_IOMMU_NUM_MIDS;
++    int ctx, i;
++
++    /* a view translates for its own MID */
++    for (i = 0; i < s->num_view_mids; i++) {
++        if (iommu == &s->view[i]) {
++            mid = s->view_mids[i] % QCOM_MSM_IOMMU_NUM_MIDS;
++        }
++    }
++    ctx = M2VCBR_CBNDX(s->m2vcbr[mid]);
+     IOMMUTLBEntry entry = {
+         .target_as = &s->downstream_as,
+         .iova = addr & ~0xfffULL,
+@@ -170,7 +181,7 @@ static IOMMUTLBEntry qcom_iommu_translate(IOMMUMemoryRegion *iommu,
+         entry.perm = IOMMU_NONE;
+         return entry;
+     }
+-    trace_qcom_msm_iommu_translate(iommu_idx, ctx, addr, pa);
++    trace_qcom_msm_iommu_translate(mid, ctx, addr, pa);
+     entry.iova = addr & ~mask;
+     entry.translated_addr = pa & ~mask;
+     entry.addr_mask = mask;
+@@ -183,6 +194,12 @@ static int qcom_iommu_attrs_to_index(IOMMUMemoryRegion *iommu,
+     return attrs.requester_id % QCOM_MSM_IOMMU_NUM_MIDS;
+ }
+ 
++MemoryRegion *qcom_msm_iommu_view(QcomMsmIommuState *s, int i)
++{
++    assert(i < s->num_view_mids);
++    return MEMORY_REGION(&s->view[i]);
++}
++
+ static int qcom_iommu_num_indexes(IOMMUMemoryRegion *iommu)
+ {
+     return QCOM_MSM_IOMMU_NUM_MIDS;
+@@ -292,6 +309,7 @@ static void qcom_iommu_realize(DeviceState *dev, Error **errp)
+ {
+     QcomMsmIommuState *s = QCOM_MSM_IOMMU(dev);
+     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    int i;
+ 
+     if (!s->num_ctx || s->num_ctx > QCOM_MSM_IOMMU_MAX_CTX) {
+         error_setg(errp, "num-ctx must be between 1 and %d",
+@@ -315,6 +333,18 @@ static void qcom_iommu_realize(DeviceState *dev, Error **errp)
+                              UINT32_MAX + 1ULL);
+     address_space_init(&s->dma_as, MEMORY_REGION(&s->iommu),
+                        "qcom-msm-iommu-dma");
++
++    if (s->num_view_mids > QCOM_MSM_IOMMU_MAX_VIEWS) {
++        error_setg(errp, "at most %d view-mids", QCOM_MSM_IOMMU_MAX_VIEWS);
++        return;
++    }
++    for (i = 0; i < s->num_view_mids; i++) {
++        g_autofree char *name = g_strdup_printf("view[%d]", i);
++
++        memory_region_init_iommu(&s->view[i], sizeof(s->view[i]),
++                                 TYPE_QCOM_MSM_IOMMU_MR, OBJECT(s), name,
++                                 UINT32_MAX + 1ULL);
++    }
+ }
+ 
+ static const VMStateDescription vmstate_qcom_iommu_ctx = {
+@@ -347,6 +377,8 @@ static const Property qcom_iommu_properties[] = {
+     DEFINE_PROP_UINT32("num-ctx", QcomMsmIommuState, num_ctx, 2),
+     DEFINE_PROP_LINK("downstream", QcomMsmIommuState, downstream,
+                      TYPE_MEMORY_REGION, MemoryRegion *),
++    DEFINE_PROP_ARRAY("view-mids", QcomMsmIommuState, num_view_mids,
++                      view_mids, qdev_prop_uint32, uint32_t),
+ };
+ 
+ static void qcom_iommu_class_init(ObjectClass *klass, const void *data)
+diff --git a/include/hw/misc/qcom_msm_iommu.h b/include/hw/misc/qcom_msm_iommu.h
+index e7212db..68c2606 100644
+--- a/include/hw/misc/qcom_msm_iommu.h
++++ b/include/hw/misc/qcom_msm_iommu.h
+@@ -21,6 +21,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomMsmIommuState, QCOM_MSM_IOMMU)
+ #define QCOM_MSM_IOMMU_MAX_CTX      4
+ #define QCOM_MSM_IOMMU_NUM_MIDS     64
+ #define QCOM_MSM_IOMMU_CTX_REGS     (0x1000 / 4)
++#define QCOM_MSM_IOMMU_MAX_VIEWS    4
+ 
+ typedef struct QcomMsmIommuCtx {
+     uint32_t regs[QCOM_MSM_IOMMU_CTX_REGS];
+@@ -28,15 +29,20 @@ typedef struct QcomMsmIommuCtx {
+ 
+ /*
+  * MMIO 0: registers.  IRQ 0: non-secure fault, 1: secure fault.
+- * Bus masters read and write through the "dma" address space (or the
+- * memory region "iommu"), with their master ID (MID) in
+- * MemTxAttrs.requester_id; the MID picks the context bank.
++ * Bus masters read and write through the memory region "iommu" with their
++ * master ID (MID) in MemTxAttrs.requester_id; the MID picks the context
++ * bank.  Masters that cannot pass a MID use a view: for each MID in the
++ * "view-mids" property there is a memory region "view[i]" (also
++ * qcom_msm_iommu_view()) translating for that MID.
+  */
+ struct QcomMsmIommuState {
+     SysBusDevice parent_obj;
+ 
+     MemoryRegion iomem;
+     IOMMUMemoryRegion iommu;
++    IOMMUMemoryRegion view[QCOM_MSM_IOMMU_MAX_VIEWS];
++    uint32_t num_view_mids;
++    uint32_t *view_mids;
+     AddressSpace dma_as;
+     MemoryRegion *downstream;
+     AddressSpace downstream_as;
+@@ -49,4 +55,7 @@ struct QcomMsmIommuState {
+     QcomMsmIommuCtx ctx[QCOM_MSM_IOMMU_MAX_CTX];
+ };
+ 
++/* The memory region translating for the @i-th MID of "view-mids" */
++MemoryRegion *qcom_msm_iommu_view(QcomMsmIommuState *s, int i);
++
+ #endif /* HW_MISC_QCOM_MSM_IOMMU_H */

@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:31:53 +0100
+Subject: [PATCH] hw/misc/qcom_pm8xxx: Add the PM8921 XOADC
+
+Linux 3.4's PM8921 thermal driver reads the die temperature through the
+XOADC user arbiter and waits, without a timeout, for the end of
+conversion.  Finish conversions at once, with readings in line with the
+calibration channels (625 mV, 1.25 V): a 3.8 V battery, room
+temperature, nothing on the charger inputs, and raise the end of
+conversion interrupt (78).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_pm8xxx.c | 49 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 48 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/qcom_pm8xxx.c b/hw/misc/qcom_pm8xxx.c
+index fe3a74f..80a4ece 100644
+--- a/hw/misc/qcom_pm8xxx.c
++++ b/hw/misc/qcom_pm8xxx.c
+@@ -14,7 +14,9 @@
+  *  - the PM8921 GPIOs: banked configuration registers, and input levels
+  *    as real-time status of their interrupts (0xc0 + n);
+  *  - the PM8921 power key (press and release interrupts 50 and 51);
+- *  - the PM8921 RTC, counting seconds on the host clock.
++ *  - the PM8921 RTC, counting seconds on the host clock;
++ *  - the PM8921 XOADC: conversions finish at once with plausible readings
++ *    (a charged battery, room temperature, no charger).
+  * Regulators are controlled through the RPM and are not modelled here.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+@@ -57,6 +59,16 @@
+ #define PM8921_IRQ_PWRKEY_PRESS     50
+ #define PM8921_IRQ_PWRKEY_RELEASE   51
+ 
++/* XOADC user arbiter */
++#define REG_ADC_CNTRL1      0x197
++#define ADC_CNTRL1_EN_ARB   BIT(0)
++#define ADC_CNTRL1_EOC      BIT(6)
++#define ADC_CNTRL1_REQ      BIT(7)
++#define REG_ADC_AMUX        0x198
++#define REG_ADC_DATA1       0x19c
++#define REG_ADC_DATA0       0x19d
++#define PM8921_IRQ_ADC_EOC  78
++
+ #define REG_RTC_CTRL        0x11d
+ #define REG_RTC_WRITE       0x11f
+ #define REG_RTC_READ        0x123
+@@ -133,6 +145,35 @@ static void pm8xxx_set_rt(QcomPm8xxxState *s, int n, bool level)
+     pm8xxx_update(s);
+ }
+ 
++/*
++ * XOADC: the input of each AMUX channel in millivolts as the ADC sees it
++ * (after the channel's prescaler), and codes linear in the input as the
++ * calibration channels (625 mV, 1.25 V) define them.
++ */
++static const uint16_t pm8921_adc_mv[16] = {
++    [0] = 1500,     /* VCOIN, 3 V / 2 */
++    [1] = 1267,     /* VBAT, 3.8 V / 3 */
++    [4] = 1267,     /* VPH_PWR, 3.8 V / 3 */
++    [6] = 600, [7] = 600,
++    [8] = 600,      /* battery thermistor */
++    [9] = 600,      /* battery ID */
++    [11] = 650,     /* die temperature, about 25 C */
++    [12] = 625, [13] = 1250,
++    [14] = 650,     /* charger temperature */
++};
++
++static void pm8xxx_adc_convert(QcomPm8xxxState *s)
++{
++    unsigned chan = s->regs[REG_ADC_AMUX] >> 4;
++    uint16_t code = 0x2000 + pm8921_adc_mv[chan] * 16;
++
++    s->regs[REG_ADC_DATA0] = code;
++    s->regs[REG_ADC_DATA1] = code >> 8;
++    s->regs[REG_ADC_CNTRL1] = ADC_CNTRL1_EN_ARB | ADC_CNTRL1_EOC;
++    pm8xxx_set_rt(s, PM8921_IRQ_ADC_EOC, 1);
++    pm8xxx_set_rt(s, PM8921_IRQ_ADC_EOC, 0);
++}
++
+ static uint32_t pm8xxx_rtc_now(QcomPm8xxxState *s)
+ {
+     return qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND +
+@@ -217,6 +258,12 @@ static void qcom_pm8xxx_write(QcomPm8xxxState *s, uint16_t addr,
+             }
+             return;
+         }
++        case REG_ADC_CNTRL1:
++            s->regs[addr] = val;
++            if ((val & ADC_CNTRL1_REQ) && (val & ADC_CNTRL1_EN_ARB)) {
++                pm8xxx_adc_convert(s);
++            }
++            return;
+         case REG_RTC_WRITE ... REG_RTC_WRITE + 3:
+             s->rtc_write[addr - REG_RTC_WRITE] = val;
+             if (addr == REG_RTC_WRITE) {

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:31:53 +0100
+Subject: [PATCH] hw/arm/asusflo: Nothing plugged into the USB port
+
+The charger's ACOK line (GPIO 23, active low) and the USB ID pin (GPIO
+77, low for an OTG cable) are pulled up on the board.  With them low,
+Linux 3.4 sees a charger and runs the ASUS charging code for a charger
+chip that is not modelled, which oopses.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index 0607b6d..aa60b73 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -23,12 +23,16 @@
+ #include "system/block-backend.h"
+ #include "hw/core/qdev-properties-system.h"
+ #include "hw/sd/sd.h"
++#include "hw/core/irq.h"
+ 
+ /* Machine number of the Nexus 7 (2013) in its Linux 3.4 kernels (ATAGs) */
+ #define ASUSFLO_BOARD_ID    7801
+ 
+ #define ASUSFLO_SMEM_SIZE   (2 * MiB)
+ 
++#define ASUSFLO_GPIO_ACOK   23
++#define ASUSFLO_GPIO_USB_ID 77
++
+ static struct arm_boot_info asusflo_binfo;
+ 
+ /* Secondary cores stay off until Linux starts them through the SoC */
+@@ -62,6 +66,14 @@ static void asusflo_init(MachineState *machine)
+     memory_region_add_subregion(get_system_memory(), APQ8064_DRAM_BASE,
+                                 machine->ram);
+ 
++    /*
++     * Nothing plugged into the micro-USB port: the charger's ACOK (GPIO
++     * 23, active low) and the USB ID pin (GPIO 77, low for an OTG cable)
++     * are pulled high.
++     */
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_ACOK), 1);
++    qemu_set_irq(qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_USB_ID), 1);
++
+     /* eMMC on SDCC1: -drive if=sd,index=0 */
+     dinfo = drive_get(IF_SD, 0, 0);
+     if (dinfo) {

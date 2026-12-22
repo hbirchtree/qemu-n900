@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:06:39 +0100
+Subject: [PATCH] hw/arm/boot: Optional ATAG_REVISION for kernels booted with
+ ATAGs
+
+Boot loaders pass the board revision in ATAG_REVISION, and board files
+of the ATAG era pick GPIO layouts and peripherals by it (system_rev).
+Let a machine set it through arm_boot_info.board_rev; nothing changes
+for machines that leave it 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/boot.c         | 6 ++++++
+ include/hw/arm/boot.h | 2 ++
+ 2 files changed, 8 insertions(+)
+
+diff --git a/hw/arm/boot.c b/hw/arm/boot.c
+index 9b7553d..d5647c3 100644
+--- a/hw/arm/boot.c
++++ b/hw/arm/boot.c
+@@ -320,6 +320,12 @@ static void set_kernel_args(const struct arm_boot_info *info, AddressSpace *as)
+         WRITE_WORD(p, 0x54410009);
+         p += cmdline_size * 4;
+     }
++    if (info->board_rev) {
++        /* ATAG_REVISION */
++        WRITE_WORD(p, 3);
++        WRITE_WORD(p, 0x54410007);
++        WRITE_WORD(p, info->board_rev);
++    }
+     if (info->atag_board) {
+         /* ATAG_BOARD */
+         int atag_board_len;
+diff --git a/include/hw/arm/boot.h b/include/hw/arm/boot.h
+index 94386fd..c1d6187 100644
+--- a/include/hw/arm/boot.h
++++ b/include/hw/arm/boot.h
+@@ -61,6 +61,8 @@ struct arm_boot_info {
+     hwaddr smp_bootreg_addr;
+     hwaddr gic_cpu_if_addr;
+     int board_id;
++    /* Board revision for kernels booted with ATAGs (ATAG_REVISION if not 0) */
++    uint32_t board_rev;
+     /* ARM machines that support the ARM Security Extensions use this field to
+      * control whether Linux is booted as secure(true) or non-secure(false).
+      */

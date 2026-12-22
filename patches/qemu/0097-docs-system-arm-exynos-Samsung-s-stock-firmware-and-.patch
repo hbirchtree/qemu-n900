@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:30:40 +0100
+Subject: [PATCH] docs/system/arm/exynos: Samsung's stock firmware and the 2D
+ accelerator
+
+List FIMG2D among the emulated devices, and note what Samsung's own
+Android firmware for the phone needs beyond the generic instructions:
+the boot loader's androidboot.debug_level parameter, and a factorymode
+file on the EFS partition to stay out of factory test mode.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ docs/system/arm/exynos.rst | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/docs/system/arm/exynos.rst b/docs/system/arm/exynos.rst
+index ca4f793..b4f5883 100644
+--- a/docs/system/arm/exynos.rst
++++ b/docs/system/arm/exynos.rst
+@@ -36,6 +36,8 @@ Supported devices
+ * Display controller (FIMD) behind its System MMU, MIPI DSI master and the
+   command interface of the S6E8AA0 720x1280 AMOLED panel
+ * ARM Mali-400 MP4 GPU (drm/lima with Mesa, or Mali's own r3p2 driver)
++* FIMG2D 2D graphics accelerator behind its System MMU (bit blits as
++  Samsung's own driver uses them)
+ * MAX77686 PMIC with its RTC, MAX77693 charger and micro-USB interface
+   controller, MAX17047 fuel gauge (on GPIO bit-banged I2C), MELFAS MMS114
+   touchscreen (driven by the host pointer)
+@@ -46,7 +48,7 @@ Missing devices
+ """""""""""""""
+ 
+ * USB OTG (DesignWare HS OTG), OHCI, audio (I2S, WM1811 codec)
+-* Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator, G2D
++* Camera (FIMC, MIPI CSIS, ISP), video codec (MFC), JPEG, rotator
+ * HDMI, mixer and the MHL bridge; Wi-Fi/Bluetooth, modem, sensors, keys
+ * Watchdog
+ 
+@@ -99,3 +101,12 @@ partition table the image's ``fstab`` expects:
+ SurfaceFlinger runs on the emulated Mali-400 with the image's own Mali
+ driver.  The modem, Wi-Fi and
+ sensors are absent; Android boots without them.
++
++Samsung's own firmware also expects what its boot loader puts on the
++command line: without ``androidboot.debug_level`` the framework fails to
++create its settings database and never starts its window manager.  Add
++``androidboot.debug_level=0x4f4c`` (and, for apps that look at it,
++``androidboot.bootloader=`` with the firmware version).  An empty ``EFS``
++partition makes the firmware run in factory test mode; a
++``FactoryApp/factorymode`` file containing ``ON`` on it selects normal
++mode.

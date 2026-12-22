@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:46:18 +0100
+Subject: [PATCH] hw/arm/exynos4412: Put FIMD behind its System MMU
+
+Linux attaches the display controller to the SysMMU at 0x11e20000 and
+programs frame buffer addresses as IOMMU addresses.  Add that SysMMU and
+let FIMD fetch through it.  With this, Exynos DRM (FIMD, DSI and the
+S6E8AA0 panel) drives the 720x1280 display and fbcon shows up in the
+QEMU window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c         | 15 ++++++++++++++-
+ include/hw/arm/exynos4412.h |  2 ++
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 5e5fa35..7905358 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -31,6 +31,7 @@
+ #include "hw/arm/exynos4210.h"
+ #include "hw/arm/exynos4412.h"
+ #include "hw/i2c/i2c.h"
++#include "hw/misc/exynos_sysmmu.h"
+ #include "hw/misc/unimp.h"
+ #include "hw/sd/sdhci.h"
+ #include "hw/usb/hcd-ehci.h"
+@@ -53,6 +54,7 @@
+ #define EXYNOS4412_RNG_ADDR             0x10830400
+ #define EXYNOS4412_FIMD0_ADDR           0x11c00000
+ #define EXYNOS4412_DSIM0_ADDR           0x11c80000
++#define EXYNOS4412_SYSMMU_FIMD0_ADDR    0x11e20000
+ #define EXYNOS4412_SDHCI_ADDR(n)        (0x12510000 + 0x10000 * (n))
+ #define EXYNOS4412_EHCI_ADDR            0x12580000
+ #define EXYNOS4412_PDMA0_ADDR           0x12680000
+@@ -93,6 +95,7 @@ static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
+ #define COMBINER_GPIO_AUDIO 10, 0   /* pinctrl 2 */
+ #define COMBINER_FIMD0      11      /* bits 0-2: fifo, vsync, lcd_sys */
+ #define COMBINER_MCT_G(n)   12, 4 + (n)
++#define COMBINER_SYSMMU_FIMD0 5, 2
+ 
+ /* MCT local timers are a per-CPU interrupt, PPI 12 (ID 28) */
+ #define PPI_MCT_LOCAL       12
+@@ -566,10 +569,20 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+         s->sdhci[n] = dev;
+     }
+ 
+-    /* Display controller */
++    /* Display controller, behind its System MMU */
++    dev = qdev_new(TYPE_EXYNOS_SYSMMU);
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_SYSMMU_FIMD0_ADDR);
++    sysbus_connect_irq(sbd, 0,
++                       exynos4412_combiner_irq(s, COMBINER_SYSMMU_FIMD0));
++    s->sysmmu_fimd = EXYNOS_SYSMMU(dev);
++
+     dev = qdev_new("exynos4210.fimd");
+     object_property_set_link(OBJECT(dev), "framebuffer-memory",
+                              OBJECT(sysmem), &error_fatal);
++    object_property_set_link(OBJECT(dev), "dma-memory",
++                             OBJECT(&s->sysmmu_fimd->iommu), &error_fatal);
+     sbd = SYS_BUS_DEVICE(dev);
+     sysbus_realize_and_unref(sbd, &error_fatal);
+     sysbus_mmio_map(sbd, 0, EXYNOS4412_FIMD0_ADDR);
+diff --git a/include/hw/arm/exynos4412.h b/include/hw/arm/exynos4412.h
+index 49c7a50..205d774 100644
+--- a/include/hw/arm/exynos4412.h
++++ b/include/hw/arm/exynos4412.h
+@@ -14,6 +14,7 @@
+ #include "hw/intc/exynos4210_gic.h"
+ #include "hw/intc/exynos4210_combiner.h"
+ #include "hw/misc/exynos4412_pmu.h"
++#include "hw/misc/exynos_sysmmu.h"
+ #include "hw/gpio/exynos4x12_pinctrl.h"
+ #include "hw/arm/boot.h"
+ #include "qom/object.h"
+@@ -61,6 +62,7 @@ struct Exynos4412State {
+     I2CBus *i2c[EXYNOS4412_NUM_I2C];
+     DeviceState *sdhci[EXYNOS4412_NUM_SDHCI];
+     DeviceState *fimd;
++    ExynosSysmmuState *sysmmu_fimd;
+ };
+ 
+ /* An interrupt line into the GIC (SPI n) or into combiner group/bit */

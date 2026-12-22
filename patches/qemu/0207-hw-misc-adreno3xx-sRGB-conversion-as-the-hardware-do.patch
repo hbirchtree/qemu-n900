@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:39:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: sRGB conversion as the hardware does it
+
+The texture unit and the RB do not use the sRGB formula: decoding is a
+piecewise approximation, up to 0.6 % off, and encoding has thresholds of
+its own.  Use tables read back from an Adreno 320 (all 256 codes decoded,
+4096 values encoded).  Alpha written to sRGB targets goes through half
+floats (truncated, scaled, rounded).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c     | 73 +++++++++++++++++++++++++++++++++---
+ hw/misc/adreno3xx_internal.h |  2 +
+ hw/misc/adreno3xx_tex.c      | 46 +++++++++++++++++++++--
+ 3 files changed, 113 insertions(+), 8 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 9382e9f..5716d89 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -921,20 +921,83 @@ static void setup_line(A3xxJob *j, uint32_t a, uint32_t b, uint32_t prov)
+ /* ------------------------------------------------------------------ */
+ /* Render backend                                                      */
+ 
++/*
++ * Linear to sRGB as the RB does it: the code whose threshold (in 1/131072)
++ * the value reaches, read back from an Adreno 320 for all 255 steps.
++ */
++static const uint32_t srgb_encode_thr[255] = {
++        12,     52,     92,    132,    172,    212,    252,    292,
++       340,    380,    420,    460,    500,    548,    604,    652,
++       708,    756,    828,    884,    956,   1012,   1084,   1164,
++      1236,   1316,   1396,   1476,   1564,   1652,   1748,   1844,
++      1948,   2036,   2149,   2261,   2373,   2485,   2589,   2717,
++      2845,   2973,   3093,   3229,   3373,   3517,   3661,   3805,
++      3949,   4093,   4261,   4429,   4589,   4757,   4917,   5085,
++      5269,   5453,   5637,   5821,   6013,   6198,   6406,   6614,
++      6830,   7030,   7246,   7462,   7686,   7910,   8126,   8374,
++      8622,   8870,   9118,   9358,   9606,   9854,  10102,  10367,
++     10663,  10943,  11223,  11503,  11783,  12063,  12335,  12639,
++     12943,  13255,  13559,  13863,  14175,  14488,  14824,  15152,
++     15512,  15848,  16176,  16528,  16880,  17248,  17600,  17968,
++     18320,  18689,  19073,  19457,  19857,  20241,  20609,  21025,
++     21457,  21857,  22273,  22658,  23090,  23522,  23954,  24386,
++     24834,  25282,  25746,  26210,  26659,  27123,  27587,  28035,
++     28547,  29011,  29523,  30019,  30531,  31028,  31540,  32036,
++     32548,  33056,  33600,  34144,  34688,  35233,  35745,  36289,
++     36833,  37409,  37985,  38561,  39138,  39714,  40290,  40866,
++     41442,  42050,  42658,  43267,  43875,  44483,  45123,  45731,
++     46403,  47043,  47748,  48356,  48996,  49668,  50340,  51012,
++     51685,  52357,  53029,  53765,  54469,  55173,  55878,  56582,
++     57286,  58022,  58758,  59495,  60231,  60967,  61671,  62471,
++     63239,  64008,  64808,  65608,  66376,  67144,  67913,  68617,
++     69513,  70345,  71177,  71946,  72778,  73610,  74506,  75338,
++     76171,  77003,  77835,  78731,  79627,  80460,  81356,  82252,
++     83148,  84045,  85005,  85901,  86797,  87693,  88590,  89550,
++     90510,  91470,  92367,  93327,  94351,  95311,  96272,  97168,
++     98256,  99216, 100240, 101265, 102289, 103249, 104273, 105298,
++    106322, 107410, 108434, 109523, 110547, 111635, 112660, 113748,
++    114772, 115860, 116949, 118101, 119189, 120277, 121366, 122518,
++    123606, 124758, 125975, 127127, 128279, 129432, 130584,
++};
++
++
+ static void srgb_encode(float *c)
+ {
++    /*
++     * Alpha goes through half floats: truncated, scaled, then rounded
++     * (fitted to 4096 values read back from an Adreno 320).
++     */
++    {
++        float a = MIN(MAX(c[3], 0.0f), 1.0f);
++        uint32_t u = a3xx_fui(a);
++        float h, v;
++
++        h = ((u >> 23) & 0xff) < 127 - 14 ? 0 : a3xx_uif(u & ~0x1fffu);
++        v = a3xx_f16_to_f32(a3xx_f32_to_f16(h * 255));
++        c[3] = floorf(v + 0.5f) / 255;
++    }
+     for (int i = 0; i < 3; i++) {
+-        float x = MIN(MAX(c[i], 0.0f), 1.0f);
+-        c[i] = x <= 0.0031308f ? x * 12.92f :
+-               1.055f * powf(x, 1.0f / 2.4f) - 0.055f;
++        float x = MIN(MAX(c[i], 0.0f), 1.0f) * 131072.0f;
++        int lo = 0, hi = 255;
++
++        while (lo < hi) {               /* codes with threshold <= x */
++            int mid = (lo + hi + 1) / 2;
++            if (srgb_encode_thr[mid - 1] <= x) {
++                lo = mid;
++            } else {
++                hi = mid - 1;
++            }
++        }
++        c[i] = lo / 255.0f;
+     }
+ }
+ 
+ static void srgb_decode(float *c)
+ {
+     for (int i = 0; i < 3; i++) {
+-        float x = c[i];
+-        c[i] = x <= 0.04045f ? x / 12.92f : powf((x + 0.055f) / 1.055f, 2.4f);
++        int k = MIN(MAX((int)lrintf(c[i] * 255), 0), 255);
++
++        c[i] = a3xx_srgb_table[k] / 131072.0f;
+     }
+ }
+ 
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 74665a1..096b2e4 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -569,6 +569,8 @@ void a3xx_draw(struct A3xxGpu *g, const A3xxDrawParams *dp);
+ void a3xx_draw_init(struct A3xxGpu *g);
+ void a3xx_draw_fini(struct A3xxGpu *g);
+ void a3xx_event_zpass(struct A3xxGpu *g);
++/* sRGB to linear for codes 0..255, in 1/131072, as the hardware does it */
++extern const uint32_t a3xx_srgb_table[256];
+ uint32_t a3xx_surface_addr(uint32_t base, uint32_t pitch, uint32_t tile,
+                            int x, int y, int cpp);
+ 
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 6187a38..6cb3434 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1264,6 +1264,46 @@ static uint32_t texel_addr(const TexView *v, int l, int x, int y, int z)
+     return base + z * layer + (y / bw) * pitch + (x / bw) * v->tf.cpp;
+ }
+ 
++/*
++ * sRGB to linear as the texture unit does it, in units of 1/131072: a
++ * piecewise approximation of the sRGB curve (read back from an Adreno
++ * 320, all 256 codes), up to 0.6 % off the exact curve.
++ */
++const uint32_t a3xx_srgb_table[256] = {
++         0,     40,     80,    112,    159,    199,    239,    279,
++       308,    353,    398,    443,    488,    533,    578,    623,
++       679,    743,    807,    871,    935,    999,   1063,   1127,
++      1186,   1274,   1362,   1450,   1538,   1626,   1714,   1802,
++      1850,   1973,   2096,   2218,   2342,   2464,   2588,   2710,
++      2834,   2956,   3080,   3202,   3326,   3448,   3572,   3694,
++      3824,   4002,   4180,   4356,   4536,   4712,   4892,   5068,
++      5248,   5424,   5604,   5780,   5960,   6136,   6316,   6492,
++      6672,   6908,   7144,   7380,   7616,   7852,   8088,   8320,
++      8560,   8792,   9032,   9264,   9504,   9736,   9976,  10208,
++     10480,  10776,  11072,  11368,  11664,  11960,  12256,  12552,
++     12848,  13144,  13440,  13736,  14032,  14328,  14624,  14920,
++     15248,  15616,  15984,  16352,  16720,  17088,  17456,  17824,
++     18192,  18560,  18928,  19296,  19664,  20032,  20400,  20768,
++     21120,  21568,  22016,  22464,  22912,  23360,  23808,  24256,
++     24704,  25152,  25600,  26048,  26496,  26944,  27392,  27840,
++     28256,  28768,  29280,  29792,  30304,  30816,  31328,  31840,
++     32352,  32864,  33376,  33888,  34400,  34912,  35424,  35936,
++     36416,  37024,  37632,  38240,  38848,  39456,  40064,  40672,
++     41280,  41888,  42496,  43104,  43712,  44320,  44928,  45536,
++     46016,  46688,  47360,  48032,  48704,  49376,  50048,  50720,
++     51392,  52064,  52736,  53408,  54080,  54752,  55424,  56096,
++     56768,  57536,  58304,  59072,  59840,  60608,  61376,  62144,
++     62912,  63680,  64448,  65216,  65984,  66752,  67520,  68288,
++     68736,  69632,  70528,  71424,  72320,  73216,  74112,  75008,
++     75904,  76800,  77696,  78592,  79488,  80384,  81280,  82176,
++     83072,  83968,  84864,  85760,  86656,  87552,  88448,  89344,
++     90240,  91136,  92032,  92928,  93824,  94720,  95616,  96512,
++     97280,  98368,  99456, 100544, 101632, 102720, 103808, 104896,
++    105984, 107072, 108160, 109248, 110336, 111424, 112512, 113600,
++    114688, 115776, 116864, 117952, 119040, 120128, 121216, 122304,
++    123392, 124480, 125568, 126656, 127744, 128832, 129920, 131072,
++};
++
+ static void fetch(Ir3Env *env, const TexView *v, int l, int x, int y, int z,
+                   float out[4], uint32_t iout[4])
+ {
+@@ -1289,13 +1329,13 @@ static void fetch(Ir3Env *env, const TexView *v, int l, int x, int y, int z,
+     }
+     if (v->srgb) {
+         for (int c = 0; c < 3; c++) {
+-            float s = out[c];
+-            out[c] = s <= 0.04045f ? s / 12.92f :
+-                     powf((s + 0.055f) / 1.055f, 2.4f);
++            int i = MIN(MAX((int)lrintf(out[c] * 255), 0), 255);
++            out[c] = a3xx_srgb_table[i] / 131072.0f;
+         }
+     }
+ }
+ 
++
+ static bool tex_view_decode(Ir3Env *env, int tex, TexView *v)
+ {
+     const A3xxStageState *st = env->st;

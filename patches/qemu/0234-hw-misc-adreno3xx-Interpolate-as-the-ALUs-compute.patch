@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:56:13 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Interpolate as the ALUs compute
+
+bary.f now takes its plane's differences, products and sums the way the
+ALUs round them, toward zero, each truncated to a float: interp_highp
+differs from a Nexus 7 in 314 values by at most 32 ulps (665 by 64
+before), interp_persp in 545 (760).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_ir3.c | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index f3af054..bdd6185 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -1648,7 +1648,11 @@ static void exec_bary(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+         float v1 = a3xx_uif(pr->v[1]->vary[vl]);
+         float v2 = a3xx_uif(pr->v[2]->vary[vl]);
+ 
+-        v = v0 + i * (v1 - v0) + j * (v2 - v0);
++        /* as the ALUs do: each step truncated */
++        float d1 = f32_rtz((double)v1 - v0), d2 = f32_rtz((double)v2 - v0);
++
++        v = f32_rtz((double)f32_rtz((double)v0 + f32_rtz((double)i * d1)) +
++                    f32_rtz((double)j * d2));
+     }
+     dst_f(t, op->dst + rpt, op->dst_half, false, v);
+ }

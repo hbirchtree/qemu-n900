@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:53:17 +0100
+Subject: [PATCH] hw/arm: Add the Asus Nexus 7 2013 (asusflo) machine
+
+Add an "asusflo" machine for the Wi-Fi Nexus 7 (2013), board "flo",
+product razor: APQ8064 with 2 GiB of RAM at 0x80000000, of which the
+first 2 MiB are shared memory (SMEM) and left out of what Linux is
+given, as the boot loader does.  The GSBI7 UART is the first serial
+port, GSBI6 the second.
+
+The unmodified postmarketOS kernel (linux-postmarketos-qcom-apq8064)
+and the qcom-apq8064-asus-nexus7-flo device tree boot to a shell on the
+serial console with all four cores online:
+
+  qemu-system-arm -M asusflo -kernel zImage \
+      -dtb qcom-apq8064-asus-nexus7-flo.dtb -initrd initramfs \
+      -append console=ttyMSM0,115200 -nographic
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig     |  6 ++++
+ hw/arm/asusflo.c   | 84 ++++++++++++++++++++++++++++++++++++++++++++++
+ hw/arm/meson.build |  1 +
+ 3 files changed, 91 insertions(+)
+ create mode 100644 hw/arm/asusflo.c
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 9bf3883..dc91222 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -352,6 +352,12 @@ config ALLWINNER_A10
+     select UNIMP
+     select USB_OHCI_SYSBUS
+ 
++config ASUSFLO
++    bool
++    default y
++    depends on TCG && ARM
++    select QCOM_APQ8064
++
+ config QCOM_APQ8064
+     bool
+     select ARM_GIC
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+new file mode 100644
+index 0000000..c7cdfc1
+--- /dev/null
++++ b/hw/arm/asusflo.c
+@@ -0,0 +1,84 @@
++/*
++ * Asus/Google Nexus 7 (2013) Wi-Fi tablet, "flo" (product razor)
++ *
++ * APQ8064 (Snapdragon S4 Pro) with 2 GiB of RAM, the PM8921 and PM8821
++ * PMICs, eMMC on SDCC1 and a 1920x1200 JDI DSI panel.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/error-report.h"
++#include "qemu/units.h"
++#include "hw/arm/boot.h"
++#include "hw/arm/machines-qom.h"
++#include "hw/arm/qcom-apq8064.h"
++#include "hw/core/boards.h"
++#include "hw/core/qdev-properties.h"
++#include "system/address-spaces.h"
++
++/* Linux machine number of the Nexus 7 (2013), for ATAG boots */
++#define ASUSFLO_BOARD_ID    4392
++
++#define ASUSFLO_SMEM_SIZE   (2 * MiB)
++
++static struct arm_boot_info asusflo_binfo;
++
++/* Secondary cores stay off until Linux starts them through the SoC */
++static void asusflo_write_secondary(ARMCPU *cpu,
++                                    const struct arm_boot_info *info)
++{
++}
++
++static void asusflo_reset_secondary(ARMCPU *cpu,
++                                    const struct arm_boot_info *info)
++{
++}
++
++static void asusflo_init(MachineState *machine)
++{
++    QcomApq8064State *soc;
++
++    if (machine->ram_size > APQ8064_DRAM_MAX_SIZE ||
++        machine->ram_size < 64 * MiB) {
++        error_report("RAM size must be between 64 and %d MiB",
++                     (int)(APQ8064_DRAM_MAX_SIZE / MiB));
++        exit(1);
++    }
++
++    soc = QCOM_APQ8064(object_new(TYPE_QCOM_APQ8064));
++    object_property_add_child(OBJECT(machine), "soc", OBJECT(soc));
++    object_unref(OBJECT(soc));
++    sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
++
++    memory_region_add_subregion(get_system_memory(), APQ8064_DRAM_BASE,
++                                machine->ram);
++
++    /*
++     * The first 2 MiB of RAM hold shared memory (SMEM) with the RPM and
++     * the other processors; the boot loader gives Linux the rest.
++     */
++    asusflo_binfo.loader_start = APQ8064_DRAM_BASE + ASUSFLO_SMEM_SIZE;
++    asusflo_binfo.ram_size = machine->ram_size - ASUSFLO_SMEM_SIZE;
++    asusflo_binfo.board_id = ASUSFLO_BOARD_ID;
++    asusflo_binfo.write_secondary_boot = asusflo_write_secondary;
++    asusflo_binfo.secondary_cpu_reset_hook = asusflo_reset_secondary;
++    arm_load_kernel(&soc->cpu[0], machine, &asusflo_binfo);
++}
++
++static void asusflo_machine_init(MachineClass *mc)
++{
++    mc->desc = "Asus Nexus 7 2013 Wi-Fi \"flo\" (APQ8064, Krait 300)";
++    mc->init = asusflo_init;
++    mc->max_cpus = APQ8064_NCPUS;
++    mc->min_cpus = APQ8064_NCPUS;
++    mc->default_cpus = APQ8064_NCPUS;
++    mc->default_ram_size = 2 * GiB;
++    mc->default_ram_id = "asusflo.ram";
++    mc->ignore_memory_transaction_failures = false;
++}
++
++DEFINE_MACHINE_ARM("asusflo", asusflo_machine_init)
+diff --git a/hw/arm/meson.build b/hw/arm/meson.build
+index e2bf1db..af02165 100644
+--- a/hw/arm/meson.build
++++ b/hw/arm/meson.build
+@@ -46,6 +46,7 @@ endif
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('allwinner-a10.c', 'cubieboard.c'))
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-h3.c', 'orangepi.c'))
+ arm_common_ss.add(when: 'CONFIG_QCOM_APQ8064', if_true: files('qcom-apq8064.c'))
++arm_common_ss.add(when: 'CONFIG_ASUSFLO', if_true: files('asusflo.c'))
+ arm_common_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40.c', 'bananapi_m2u.c'))
+ arm_common_ss.add(when: 'CONFIG_MAX78000_SOC', if_true: files('max78000_soc.c'))
+ arm_common_ss.add(when: 'CONFIG_RASPI', if_true: files(

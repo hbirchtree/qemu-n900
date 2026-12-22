@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:20:50 +0100
+Subject: [PATCH] hw/char/exynos4210_uart: Fix Rx DMA requests and empty-FIFO
+ timeouts
+
+Linux's samsung serial driver starts the PL330 receive program before
+it switches the UART into Rx DMA mode.  The UART told the DMA controller
+it was ready whenever Rx DMA mode was off, so the PL330 ran through its
+whole buffer reading an empty URXH: the console filled with NULs or
+garbage.  Only request DMA in Rx DMA mode with data in the FIFO, and
+reevaluate when UCON changes.
+
+The Rx timeout was only armed when data arrived and cancelled when the
+FIFO reached its trigger level.  Once DMA had emptied the FIFO no
+timeout followed, and the driver, which collects DMA data on the
+timeout interrupt (EMPTYINT_EN), never saw it.  Restart the timeout on
+every FIFO read, as the hardware counts it from the last access.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/char/exynos4210_uart.c | 17 ++++++++++++++---
+ 1 file changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/hw/char/exynos4210_uart.c b/hw/char/exynos4210_uart.c
+index 46fc4e3..d9959c2 100644
+--- a/hw/char/exynos4210_uart.c
++++ b/hw/char/exynos4210_uart.c
+@@ -265,15 +265,17 @@ exynos4210_uart_Rx_FIFO_trigger_level(const Exynos4210UartState *s)
+ }
+ 
+ /*
+- * Update Rx DMA busy signal if Rx DMA is enabled. For simplicity,
+- * mark DMA as busy if DMA is enabled and the receive buffer is empty.
++ * Update the Rx DMA busy signal: the UART requests DMA only while Rx DMA
++ * mode is selected and there is data to take.  Linux programs the DMA
++ * controller before it switches the UART to DMA mode, so a UART still in
++ * interrupt mode must hold it off too.
+  */
+ static void exynos4210_uart_update_dmabusy(Exynos4210UartState *s)
+ {
+     bool rx_dma_enabled = (s->reg[I_(UCON)] & 0x03) == 0x02;
+     uint32_t count = fifo_elements_number(&s->rx);
+ 
+-    if (rx_dma_enabled && !count) {
++    if (!rx_dma_enabled || !count) {
+         qemu_irq_raise(s->dmairq);
+         trace_exynos_uart_dmabusy(s->channel);
+     } else {
+@@ -469,6 +471,9 @@ static void exynos4210_uart_write(void *opaque, hwaddr offset,
+         exynos4210_uart_update_irq(s);
+         break;
+     case UCON:
++        s->reg[I_(UCON)] = val;
++        exynos4210_uart_update_dmabusy(s);
++        break;
+     case UMCON:
+     default:
+         s->reg[I_(offset)] = val;
+@@ -504,6 +509,12 @@ static uint64_t exynos4210_uart_read(void *opaque, hwaddr offset,
+             if (fifo_elements_number(&s->rx)) {
+                 res = fifo_retrieve(&s->rx);
+                 trace_exynos_uart_rx(s->channel, res);
++                /*
++                 * The Rx timeout counts from the last FIFO access; with
++                 * EMPTYINT_EN it fires on an empty FIFO too, which is how
++                 * DMA receive learns that input has paused.
++                 */
++                exynos4210_uart_rx_timeout_set(s);
+                 if (!fifo_elements_number(&s->rx)) {
+                     s->reg[I_(UTRSTAT)] &= ~UTRSTAT_Rx_BUFFER_DATA_READY;
+                 } else {

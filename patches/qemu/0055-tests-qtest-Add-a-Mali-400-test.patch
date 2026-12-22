@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:57:27 +0100
+Subject: [PATCH] tests/qtest: Add a Mali-400 test
+
+Add mali400-test for the virt machine's optional Mali-400: version and
+L2 registers, the MMU page directory write test and commands, GP and PP
+soft resets, PMU power commands, an empty polygon list builder job and a
+PP job that clears a tile and writes it back.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ tests/qtest/mali400-test.c | 173 +++++++++++++++++++++++++++++++++++++
+ tests/qtest/meson.build    |   2 +
+ 2 files changed, 175 insertions(+)
+ create mode 100644 tests/qtest/mali400-test.c
+
+diff --git a/tests/qtest/mali400-test.c b/tests/qtest/mali400-test.c
+new file mode 100644
+index 0000000..5ccaec7
+--- /dev/null
++++ b/tests/qtest/mali400-test.c
+@@ -0,0 +1,173 @@
++/*
++ * QTest for the ARM Mali-400 MP GPU model on the virt machine
++ *
++ * Copyright (c) 2026 The QEMU Project contributors
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ *
++ * Checks what drivers probe (version and cache registers, the MMU
++ * page-table base write test, soft resets, PMU power commands) and runs
++ * two tiny jobs: an empty polygon list builder job and a PP job that
++ * clears one tile and writes it back.
++ */
++
++#include "qemu/osdep.h"
++#include "libqtest.h"
++
++#define MALI_BASE       0x09100000ULL
++#define GP(r)           (MALI_BASE + (r))
++#define L2(r)           (MALI_BASE + 0x1000 + (r))
++#define PMU(r)          (MALI_BASE + 0x2000 + (r))
++#define GPMMU(r)        (MALI_BASE + 0x3000 + (r))
++#define PPMMU(i, r)     (MALI_BASE + 0x4000 + (i) * 0x1000 + (r))
++#define PP(i, r)        (MALI_BASE + 0x8000 + (i) * 0x2000 + (r))
++
++#define RAM             0x40000000ULL
++
++static QTestState *start(void)
++{
++    return qtest_init("-machine virt,mali400=on");
++}
++
++static void wait_bits(QTestState *qts, uint64_t addr, uint32_t bits)
++{
++    for (int i = 0; i < 100000; i++) {
++        if ((qtest_readl(qts, addr) & bits) == bits) {
++            return;
++        }
++        g_usleep(10);
++    }
++    g_assert_cmphex(qtest_readl(qts, addr) & bits, ==, bits);
++}
++
++static void test_ids(void)
++{
++    QTestState *qts = start();
++
++    /* Mali-400 GP and PP product ids, r1p1 */
++    g_assert_cmphex(qtest_readl(qts, GP(0x6c)), ==, 0x0b070101);
++    for (int i = 0; i < 4; i++) {
++        g_assert_cmphex(qtest_readl(qts, PP(i, 0x1000)), ==, 0xcd070101);
++    }
++    g_assert_cmphex(qtest_readl(qts, L2(0x04)), ==, 0x07110306);
++    qtest_quit(qts);
++}
++
++static void test_mmu(void)
++{
++    QTestState *qts = start();
++    uint64_t mmus[5] = {
++        GPMMU(0), PPMMU(0, 0), PPMMU(1, 0), PPMMU(2, 0), PPMMU(3, 0)
++    };
++
++    for (int i = 0; i < 5; i++) {
++        uint64_t m = mmus[i];
++
++        /* the page directory base keeps only its page-aligned bits */
++        qtest_writel(qts, m + 0x00, 0xcafebabe);
++        g_assert_cmphex(qtest_readl(qts, m + 0x00), ==, 0xcafeb000);
++        /* hard reset clears it */
++        qtest_writel(qts, m + 0x08, 6);
++        g_assert_cmphex(qtest_readl(qts, m + 0x00), ==, 0);
++        /* enable paging, enable/disable stall */
++        qtest_writel(qts, m + 0x08, 0);
++        g_assert_cmphex(qtest_readl(qts, m + 0x04) & 1, ==, 1);
++        qtest_writel(qts, m + 0x08, 2);
++        g_assert_cmphex(qtest_readl(qts, m + 0x04) & 4, ==, 4);
++        qtest_writel(qts, m + 0x08, 3);
++        g_assert_cmphex(qtest_readl(qts, m + 0x04) & 4, ==, 0);
++    }
++    qtest_quit(qts);
++}
++
++static void test_resets_pmu(void)
++{
++    QTestState *qts = start();
++
++    /* GP soft reset reports completion in the raw status */
++    qtest_writel(qts, GP(0x28), 0xffffffff);
++    qtest_writel(qts, GP(0x20), 1 << 10);
++    g_assert_cmphex(qtest_readl(qts, GP(0x24)) & (1 << 19), ==, 1 << 19);
++
++    /* PP soft reset leaves exactly "reset completed" */
++    for (int i = 0; i < 4; i++) {
++        qtest_writel(qts, PP(i, 0x100c), 1 << 7);
++        g_assert_cmphex(qtest_readl(qts, PP(i, 0x1020)), ==, 1 << 12);
++        g_assert_cmphex(qtest_readl(qts, PP(i, 0x1008)) & 1, ==, 0);
++    }
++
++    /* PMU: power some domains down and up again */
++    qtest_writel(qts, PMU(0x04), 0x4);
++    g_assert_cmphex(qtest_readl(qts, PMU(0x08)), ==, 0x4);
++    g_assert_cmphex(qtest_readl(qts, PMU(0x10)) & 1, ==, 1);
++    qtest_writel(qts, PMU(0x18), 1);
++    qtest_writel(qts, PMU(0x00), 0x4);
++    g_assert_cmphex(qtest_readl(qts, PMU(0x08)), ==, 0);
++    g_assert_cmphex(qtest_readl(qts, PMU(0x10)) & 1, ==, 1);
++    qtest_quit(qts);
++}
++
++static void test_plbu_job(void)
++{
++    QTestState *qts = start();
++    uint64_t list = RAM + 0x10000;
++
++    /* a polygon list builder command list holding only END */
++    qtest_writel(qts, list, 0);
++    qtest_writel(qts, list + 4, 0x50000000);
++
++    /* MMU paging off: GPU addresses are physical */
++    qtest_writel(qts, GP(0x08), list);
++    qtest_writel(qts, GP(0x0c), list + 8);
++    qtest_writel(qts, GP(0x2c), 0x3);
++    qtest_writel(qts, GP(0x20), 1 << 1);
++    wait_bits(qts, GP(0x24), 1 << 1);
++    g_assert_cmphex(qtest_readl(qts, GP(0x30)), ==, 1 << 1);
++    g_assert_cmphex(qtest_readl(qts, GP(0x68)) & (1 << 3), ==, 0);
++    qtest_quit(qts);
++}
++
++static void test_pp_clear(void)
++{
++    QTestState *qts = start();
++    uint64_t stream = RAM + 0x20000, fb = RAM + 0x30000;
++
++    /* PP command stream: tile (0, 0), end of frame */
++    qtest_writel(qts, stream + 0, 0);
++    qtest_writel(qts, stream + 4, 0xb8000000);
++    qtest_writel(qts, stream + 8, 0);
++    qtest_writel(qts, stream + 12, 0xbc000000);
++    qtest_memset(qts, fb, 0, 16 * 16 * 4);
++
++    qtest_writel(qts, PP(0, 0x00), stream);          /* render list */
++    qtest_writel(qts, PP(0, 0x18), 0x11223344);      /* clear colour */
++    qtest_writel(qts, PP(0, 0x28), 15);              /* width - 1 */
++    qtest_writel(qts, PP(0, 0x2c), 15);              /* height - 1 */
++    /* writeback unit 0: colour, B8G8R8A8, linear, 64 byte pitch */
++    qtest_writel(qts, PP(0, 0x100), 2);
++    qtest_writel(qts, PP(0, 0x104), fb);
++    qtest_writel(qts, PP(0, 0x108), 3);
++    qtest_writel(qts, PP(0, 0x110), 0);
++    qtest_writel(qts, PP(0, 0x114), 64 / 8);
++    qtest_writel(qts, PP(0, 0x1028), 1);
++    qtest_writel(qts, PP(0, 0x100c), 1 << 6);
++    wait_bits(qts, PP(0, 0x1020), 1);
++    g_assert_cmphex(qtest_readl(qts, PP(0, 0x102c)), ==, 1);
++
++    /* red 0x44, green 0x33, blue 0x22, alpha 0x11 stored as B, G, R, A */
++    g_assert_cmphex(qtest_readl(qts, fb), ==, 0x11443322);
++    g_assert_cmphex(qtest_readl(qts, fb + 15 * 64 + 15 * 4), ==, 0x11443322);
++    qtest_quit(qts);
++}
++
++int main(int argc, char **argv)
++{
++    g_test_init(&argc, &argv, NULL);
++
++    qtest_add_func("/mali400/ids", test_ids);
++    qtest_add_func("/mali400/mmu", test_mmu);
++    qtest_add_func("/mali400/resets-pmu", test_resets_pmu);
++    qtest_add_func("/mali400/plbu-job", test_plbu_job);
++    qtest_add_func("/mali400/pp-clear", test_pp_clear);
++    return g_test_run();
++}
+diff --git a/tests/qtest/meson.build b/tests/qtest/meson.build
+index 78b3010..4119968 100644
+--- a/tests/qtest/meson.build
++++ b/tests/qtest/meson.build
+@@ -274,6 +274,8 @@ qtests_aarch64 = \
+   (config_all_devices.has_key('CONFIG_IOMMU_TESTDEV') and
+    config_all_devices.has_key('CONFIG_ARM_VIRT') ?
+    ['iommu-smmuv3-test'] : []) + \
++  (config_all_devices.has_key('CONFIG_MALI400') and
++   config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['mali400-test'] : []) + \
+   qtests_cxl +                                                                                  \
+   ['arm-cpu-features',
+    'numa-test',

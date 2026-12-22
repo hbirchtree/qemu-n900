@@ -1,0 +1,354 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:28:21 +0100
+Subject: [PATCH] hw/input: Add MELFAS MMS114 touchscreen controller
+
+The MMS114 reports touches over I2C as 8-byte events, read from register
+0x10 after the event count from 0x0f, on a falling edge of its interrupt
+line.  Model it with QEMU's absolute pointer as the finger: the left
+button touches the screen at the pointer position, scaled to the
+"width" and "height" properties (720x1280 by default).  The
+configuration registers are a plain register file; the version registers
+answer Linux's mms114 driver.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/input/Kconfig      |   4 +
+ hw/input/meson.build  |   1 +
+ hw/input/mms114.c     | 292 ++++++++++++++++++++++++++++++++++++++++++
+ hw/input/trace-events |   4 +
+ 4 files changed, 301 insertions(+)
+ create mode 100644 hw/input/mms114.c
+
+diff --git a/hw/input/Kconfig b/hw/input/Kconfig
+index 6daae7d..299a572 100644
+--- a/hw/input/Kconfig
++++ b/hw/input/Kconfig
+@@ -37,3 +37,7 @@ config LASIPS2
+ config TSC2005
+     bool
+     depends on SSI
++
++config MMS114
++    bool
++    depends on I2C
+diff --git a/hw/input/meson.build b/hw/input/meson.build
+index 1b1645b..ce58647 100644
+--- a/hw/input/meson.build
++++ b/hw/input/meson.build
+@@ -11,3 +11,4 @@ system_ss.add(when: 'CONFIG_VIRTIO_INPUT', if_true: files('virtio-input-hid.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO_INPUT_HOST', if_true: files('virtio-input-host.c'))
+ 
+ system_ss.add(when: 'CONFIG_LASIPS2', if_true: files('lasips2.c'))
++system_ss.add(when: 'CONFIG_MMS114', if_true: files('mms114.c'))
+diff --git a/hw/input/mms114.c b/hw/input/mms114.c
+new file mode 100644
+index 0000000..c67e456
+--- /dev/null
++++ b/hw/input/mms114.c
+@@ -0,0 +1,292 @@
++/*
++ * MELFAS MMS114 touchscreen controller
++ *
++ * An I2C device reporting touches as 8-byte events: the host reads the
++ * number of pending bytes from register 0x0f and the events from 0x10,
++ * prompted by a falling edge on the interrupt line.  The configuration
++ * registers (mode, resolution, thresholds) are a plain register file;
++ * the version registers at 0xf0 answer the probe.
++ *
++ * Touches come from QEMU's absolute pointer: the left button is a finger
++ * on the screen at the pointer position, scaled to the panel size given
++ * by the "width" and "height" properties.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/i2c/i2c.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "migration/vmstate.h"
++#include "ui/input.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_MMS114 "mms114"
++OBJECT_DECLARE_SIMPLE_TYPE(Mms114State, MMS114)
++
++#define REG_PACKET_SIZE     0x0f
++#define REG_INFORMATION     0x10
++#define REG_TSP_REV         0xf0
++
++#define EVENT_SIZE          8
++#define MAX_EVENTS          10
++
++#define FLAG_TOUCHSCREEN    (1 << 5)
++#define FLAG_PRESSED        BIT(7)
++
++struct Mms114State {
++    I2CSlave parent_obj;
++
++    uint8_t reg[256];
++    uint8_t ptr;
++    bool addr_phase;
++
++    /* Pending events, and the one being read out */
++    uint8_t events[MAX_EVENTS * EVENT_SIZE];
++    uint8_t num_events;
++    uint8_t out[MAX_EVENTS * EVENT_SIZE];
++    uint8_t out_len;
++
++    /* Pointer state */
++    uint32_t abs_x, abs_y;
++    bool pressed, was_pressed;
++
++    qemu_irq irq;
++    QemuInputHandlerState *input;
++    uint32_t width, height;
++};
++
++static void mms114_update_irq(Mms114State *s)
++{
++    /* Low while events wait to be read; Linux triggers on the edge */
++    qemu_set_irq(s->irq, s->num_events == 0);
++}
++
++static void mms114_push_event(Mms114State *s)
++{
++    uint8_t *e;
++    uint32_t x = s->abs_x * (s->width - 1) / INPUT_EVENT_ABS_MAX;
++    uint32_t y = s->abs_y * (s->height - 1) / INPUT_EVENT_ABS_MAX;
++
++    if (s->num_events == MAX_EVENTS) {
++        /* Keep the newest position */
++        memmove(s->events, s->events + EVENT_SIZE,
++                (MAX_EVENTS - 1) * EVENT_SIZE);
++        s->num_events--;
++    }
++    e = &s->events[s->num_events++ * EVENT_SIZE];
++    memset(e, 0, EVENT_SIZE);
++    e[0] = FLAG_TOUCHSCREEN | 1 | (s->pressed ? FLAG_PRESSED : 0);
++    e[1] = ((x >> 8) & 0xf) | ((y >> 8) & 0xf) << 4;
++    e[2] = x & 0xff;
++    e[3] = y & 0xff;
++    e[4] = s->pressed ? 10 : 0;     /* width */
++    e[5] = s->pressed ? 40 : 0;     /* strength */
++    trace_mms114_touch(x, y, s->pressed);
++    mms114_update_irq(s);
++}
++
++static void mms114_input_event(DeviceState *dev, QemuConsole *src,
++                               QemuInputEvent *evt)
++{
++    Mms114State *s = MMS114(dev);
++
++    switch (evt->type) {
++    case INPUT_EVENT_KIND_ABS:
++        if (evt->abs.axis == INPUT_AXIS_X) {
++            s->abs_x = evt->abs.value;
++        } else if (evt->abs.axis == INPUT_AXIS_Y) {
++            s->abs_y = evt->abs.value;
++        }
++        break;
++    case INPUT_EVENT_KIND_BTN:
++        if (evt->btn.button == INPUT_BUTTON_LEFT) {
++            s->pressed = evt->btn.down;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void mms114_input_sync(DeviceState *dev)
++{
++    Mms114State *s = MMS114(dev);
++
++    /* Fingers move only while down; report every change then */
++    if (s->pressed || s->was_pressed) {
++        mms114_push_event(s);
++    }
++    s->was_pressed = s->pressed;
++}
++
++static const QemuInputHandler mms114_input_handler = {
++    .name  = "MELFAS MMS114 touchscreen",
++    .mask  = INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS,
++    .event = mms114_input_event,
++    .sync  = mms114_input_sync,
++};
++
++static int mms114_event(I2CSlave *i2c, enum i2c_event event)
++{
++    Mms114State *s = MMS114(i2c);
++
++    switch (event) {
++    case I2C_START_SEND:
++        s->addr_phase = true;
++        break;
++    case I2C_START_RECV:
++        if (s->ptr == REG_INFORMATION) {
++            /* Hand out the pending events in one packet */
++            s->out_len = s->num_events * EVENT_SIZE;
++            memcpy(s->out, s->events, s->out_len);
++            s->num_events = 0;
++            mms114_update_irq(s);
++        }
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++static uint8_t mms114_recv(I2CSlave *i2c)
++{
++    Mms114State *s = MMS114(i2c);
++    uint8_t reg = s->ptr;
++    uint8_t val;
++
++    if (reg == REG_PACKET_SIZE) {
++        val = s->num_events * EVENT_SIZE;
++    } else if (reg >= REG_INFORMATION &&
++               reg < REG_INFORMATION + sizeof(s->out)) {
++        int i = reg - REG_INFORMATION;
++
++        val = i < s->out_len ? s->out[i] : 0;
++    } else {
++        val = s->reg[reg];
++    }
++    s->ptr++;
++    return val;
++}
++
++static int mms114_send(I2CSlave *i2c, uint8_t data)
++{
++    Mms114State *s = MMS114(i2c);
++
++    if (s->addr_phase) {
++        s->addr_phase = false;
++        s->ptr = data;
++        return 0;
++    }
++    trace_mms114_write(s->ptr, data);
++    s->reg[s->ptr++] = data;
++    return 0;
++}
++
++static void mms114_reset_hold(Object *obj, ResetType type)
++{
++    Mms114State *s = MMS114(obj);
++
++    memset(s->reg, 0, sizeof(s->reg));
++    s->ptr = 0;
++    s->num_events = 0;
++    s->out_len = 0;
++    s->pressed = s->was_pressed = false;
++    /* TSP revision, hardware revision, firmware version */
++    s->reg[REG_TSP_REV] = 0x01;
++    s->reg[REG_TSP_REV + 1] = 0x01;
++    s->reg[REG_TSP_REV + 3] = 0x10;
++}
++
++static void mms114_reset_exit(Object *obj, ResetType type)
++{
++    mms114_update_irq(MMS114(obj));
++}
++
++static void mms114_realize(DeviceState *dev, Error **errp)
++{
++    Mms114State *s = MMS114(dev);
++
++    if (!s->width || !s->height || s->width > 4096 || s->height > 4096) {
++        error_setg(errp, "width and height must be between 1 and 4096");
++        return;
++    }
++    s->input = qemu_input_handler_register(dev, &mms114_input_handler);
++}
++
++static void mms114_unrealize(DeviceState *dev)
++{
++    qemu_input_handler_unregister(MMS114(dev)->input);
++}
++
++static void mms114_init(Object *obj)
++{
++    qdev_init_gpio_out_named(DEVICE(obj), &MMS114(obj)->irq, "irq", 1);
++}
++
++static const VMStateDescription vmstate_mms114 = {
++    .name = TYPE_MMS114,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_I2C_SLAVE(parent_obj, Mms114State),
++        VMSTATE_UINT8_ARRAY(reg, Mms114State, 256),
++        VMSTATE_UINT8(ptr, Mms114State),
++        VMSTATE_BOOL(addr_phase, Mms114State),
++        VMSTATE_UINT8_ARRAY(events, Mms114State, MAX_EVENTS * EVENT_SIZE),
++        VMSTATE_UINT8(num_events, Mms114State),
++        VMSTATE_UINT8_ARRAY(out, Mms114State, MAX_EVENTS * EVENT_SIZE),
++        VMSTATE_UINT8(out_len, Mms114State),
++        VMSTATE_UINT32(abs_x, Mms114State),
++        VMSTATE_UINT32(abs_y, Mms114State),
++        VMSTATE_BOOL(pressed, Mms114State),
++        VMSTATE_BOOL(was_pressed, Mms114State),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property mms114_properties[] = {
++    DEFINE_PROP_UINT32("width", Mms114State, width, 720),
++    DEFINE_PROP_UINT32("height", Mms114State, height, 1280),
++};
++
++static void mms114_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    I2CSlaveClass *k = I2C_SLAVE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    dc->desc = "MELFAS MMS114 touchscreen";
++    dc->realize = mms114_realize;
++    dc->unrealize = mms114_unrealize;
++    dc->vmsd = &vmstate_mms114;
++    set_bit(DEVICE_CATEGORY_INPUT, dc->categories);
++    device_class_set_props(dc, mms114_properties);
++    k->event = mms114_event;
++    k->recv = mms114_recv;
++    k->send = mms114_send;
++    rc->phases.hold = mms114_reset_hold;
++    rc->phases.exit = mms114_reset_exit;
++}
++
++static const TypeInfo mms114_info = {
++    .name          = TYPE_MMS114,
++    .parent        = TYPE_I2C_SLAVE,
++    .instance_size = sizeof(Mms114State),
++    .instance_init = mms114_init,
++    .class_init    = mms114_class_init,
++};
++
++static void mms114_register_types(void)
++{
++    type_register_static(&mms114_info);
++}
++
++type_init(mms114_register_types)
+diff --git a/hw/input/trace-events b/hw/input/trace-events
+index 4390091..5560fc2 100644
+--- a/hw/input/trace-events
++++ b/hw/input/trace-events
+@@ -53,3 +53,7 @@ virtio_input_queue_full(void) "queue full"
+ lasips2_reg_read(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s -> 0x%"PRIx64
+ lasips2_reg_write(unsigned int size, int id, uint64_t addr, const char *name, uint64_t val) "%u %d addr 0x%"PRIx64 "%s <- 0x%"PRIx64
+ lasips2_intr(unsigned int val) "%d"
++
++# mms114.c
++mms114_touch(uint32_t x, uint32_t y, bool pressed) "x %u y %u pressed %d"
++mms114_write(uint8_t reg, uint8_t val) "reg 0x%02x <- 0x%02x"

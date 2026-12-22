@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:42:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: The ALUs round toward zero, mad is not
+ fused
+
+An Adreno 320's float add, mul and mad round toward zero, and mad
+truncates its product to a float before adding: on a Nexus 7,
+-1234.567 * 1e6 is -1234566912, -125 * 0.01 is -1.2499999, and
+normalize(vec3(120 * 0.1 - 12.0, ...)).x is exactly 0.  The model
+rounded to nearest and fused the multiply-add.
+
+Against the tablet (emulated KitKat's compiler): p_round, p_cvt_int,
+p_pack and s_loop now match; p_vec, vs_vec and vs_div differ in one
+value instead of 663-821, p_trig_inv in 2 instead of 630, p_rcp in 15
+instead of 299, p_div in 256 instead of 871.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_ir3.c | 28 ++++++++++++++++++++++++----
+ 1 file changed, 24 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 1e34d9d..f3af054 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -1071,6 +1071,21 @@ static void exec_repeated(Ir3Env *env, Ir3Thread *t, const Ir3Op *op,
+     t->npend = -1;
+ }
+ 
++/*
++ * The ALUs round toward zero (a Nexus 7: -1234.567 * 1e6 is -1234566912,
++ * -125 * 0.01 is -1.2499999): float results of add and mul are the exact
++ * value truncated, mad truncates its product and then its sum.
++ */
++static float f32_rtz(double d)
++{
++    float f = d;
++
++    if (isfinite(f) && fabs((double)f) > fabs(d)) {
++        f = nextafterf(f, 0.0f);
++    }
++    return f;
++}
++
+ static void dst_f(Ir3Thread *t, int idx, bool half, bool sat, float f)
+ {
+     if (sat) {
+@@ -1289,7 +1304,8 @@ static void exec_cat2(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+ 
+     switch (op->opc) {
+     case 0:     /* add.f */
+-        dst_f(t, d, h, op->sat, src_f(env, t, a, rpt) + src_f(env, t, b, rpt));
++        dst_f(t, d, h, op->sat, f32_rtz((double)src_f(env, t, a, rpt) +
++                                        src_f(env, t, b, rpt)));
+         return;
+     case 1:     /* min.f */
+         fa = src_f(env, t, a, rpt);
+@@ -1302,7 +1318,8 @@ static void exec_cat2(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+         dst_f(t, d, h, op->sat, isnan(fa) ? fb : isnan(fb) ? fa : MAX(fa, fb));
+         return;
+     case 3:     /* mul.f */
+-        dst_f(t, d, h, op->sat, src_f(env, t, a, rpt) * src_f(env, t, b, rpt));
++        dst_f(t, d, h, op->sat, f32_rtz((double)src_f(env, t, a, rpt) *
++                                        src_f(env, t, b, rpt)));
+         return;
+     case 4:     /* sign.f */
+         fa = src_f(env, t, a, rpt);
+@@ -1458,8 +1475,11 @@ static void exec_cat3(Ir3Env *env, Ir3Thread *t, const Ir3Op *op, int rpt)
+ 
+     switch (op->opc) {
+     case 6: case 7:         /* mad.f16, mad.f32 */
+-        dst_f(t, d, h, op->sat, src_f(env, t, a, rpt) * src_f(env, t, b, rpt) +
+-              src_f(env, t, c, rpt));
++        /* not fused: the product is truncated to a float first */
++        dst_f(t, d, h, op->sat,
++              f32_rtz((double)f32_rtz((double)src_f(env, t, a, rpt) *
++                                      src_f(env, t, b, rpt)) +
++                      src_f(env, t, c, rpt)));
+         return;
+     case 12: case 13: {     /* sel.f16/f32: b >= 0 ? a : c */
+         /*

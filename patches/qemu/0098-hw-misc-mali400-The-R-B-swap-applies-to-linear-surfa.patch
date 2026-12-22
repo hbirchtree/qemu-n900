@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:44:25 +0100
+Subject: [PATCH] hw/misc/mali400: The R/B swap applies to linear surfaces too
+
+The texture descriptor's swap bit and writeback flag 4 both swap red and
+blue whatever the memory layout.  The model applied them to tiled
+surfaces only (and to linear textures without a stride), which cancels
+out while the GPU only reads what it wrote itself, but not when the CPU,
+the 2D engine or the display controller reads or writes the same bytes.
+
+Measured on a Galaxy S III: gralloc buffers filled by the CPU and
+sampled through an EGLImage, as SurfaceFlinger does, read R, G, B, A for
+RGBA and RGBX buffers (Mali's driver sets the swap bit, word0 0x96/0x97,
+linear with a stride) and B, G, R, A for BGRA buffers (bit clear), in
+OpenGL ES 1.1 and 2.0 alike.  The driver renders into RGBA gralloc
+buffers with writeback flag 4 and into BGRA ones without.  Samsung's
+stock firmware composes into a BGRA frame buffer with OpenGL ES 1.1 and
+came out with red and blue exchanged; CM11, whose frame buffer is
+scanned out the same way, now goes through the same path consistently.
+All GLES 1.1, 2.0, BGRA and gralloc probes still match the phone.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 13 ++++++-------
+ 1 file changed, 6 insertions(+), 7 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 21f156c..680b99d 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -807,11 +807,11 @@ static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
+         break;
+     }
+     /*
+-     * The swap acts on tiled textures and on linear ones without a stride
+-     * (Mali's driver's upload staging); linear textures with a stride,
+-     * such as window buffers, are read B, G, R, A whatever the bit says.
++     * The formats are stored B, G, R, A; the swap bit makes them R, G, B,
++     * A, whatever the layout.  Mali's own driver sets it for gralloc
++     * RGBA and RGBX buffers and leaves it clear for BGRA ones.
+      */
+-    if (t->swap_rb && (t->tiled || !t->stride)) {
++    if (t->swap_rb) {
+         float tmp = r;
+ 
+         r = bl;
+@@ -2667,9 +2667,8 @@ static uint32_t unn(float v, int bits)
+ static void pp_pack_pixel(PPState *st, const uint32_t *wb, int i, uint8_t *out)
+ {
+     uint32_t fmt = wb[2];
+-    int u = (wb - st->job->wb[0]) / PP_WB_REGS;
+-    /* likewise the swap flag only acts when the target holds tiles */
+-    bool swap = (wb[6] & 4) && st->wb_tiled[u];
++    /* likewise flag 4 writes R, G, B, A instead of B, G, R, A */
++    bool swap = wb[6] & 4;
+     float c[4];
+ 
+     memcpy(c, st->color[i], 16);

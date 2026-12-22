@@ -1,0 +1,478 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:52:51 +0100
+Subject: [PATCH] hw/timer: Add Qualcomm Krait subsystem timers
+
+Each Krait core has two general purpose timers on the 32 kHz sleep
+clock, a debug timer (DGT) on the 27 MHz crystal behind a divider and a
+watchdog, reached through a banked window by the core itself and at
+per-core addresses by all.  A timer counts up while enabled and pulses
+its per-core interrupt when the count reaches the match value,
+optionally clearing the count to run periodically.  Linux's timer-qcom
+uses the DGT as clocksource and GPT0 for clock events.
+
+The watchdog registers keep their values but the watchdog never bites.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/timer/meson.build               |   1 +
+ hw/timer/qcom_kpss_timer.c         | 373 +++++++++++++++++++++++++++++
+ include/hw/timer/qcom_kpss_timer.h |  59 +++++
+ 3 files changed, 433 insertions(+)
+ create mode 100644 hw/timer/qcom_kpss_timer.c
+ create mode 100644 include/hw/timer/qcom_kpss_timer.h
+
+diff --git a/hw/timer/meson.build b/hw/timer/meson.build
+index 8232988..b92f324 100644
+--- a/hw/timer/meson.build
++++ b/hw/timer/meson.build
+@@ -35,3 +35,4 @@ specific_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_timer.c'))
+ system_ss.add(when: 'CONFIG_SIFIVE_PWM', if_true: files('sifive_pwm.c'))
+ 
+ system_ss.add(when: 'CONFIG_AVR_TIMER16', if_true: files('avr_timer16.c'))
++system_ss.add(when: 'CONFIG_QCOM_KPSS', if_true: files('qcom_kpss_timer.c'))
+diff --git a/hw/timer/qcom_kpss_timer.c b/hw/timer/qcom_kpss_timer.c
+new file mode 100644
+index 0000000..226dd59
+--- /dev/null
++++ b/hw/timer/qcom_kpss_timer.c
+@@ -0,0 +1,373 @@
++/*
++ * Qualcomm Krait processor subsystem (KPSS) timers
++ *
++ * Each Krait core has two general purpose timers (GPT0/1, on the 32 kHz
++ * sleep clock), a debug timer (DGT, on the 27 MHz crystal behind a small
++ * divider) and a watchdog.  A core reaches its own timers through a
++ * banked window; all of them are also visible at per-core addresses.
++ * A timer counts up while enabled and raises its per-core interrupt
++ * (a PPI) when the count reaches the match value, optionally clearing
++ * the count to run periodically.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/timer/qcom_kpss_timer.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/core/cpu.h"
++#include "migration/vmstate.h"
++#include "qapi/error.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++#define TMR_MATCH           0x0
++#define TMR_COUNT           0x4
++#define TMR_ENABLE          0x8
++#define TMR_CLEAR           0xc
++#define TMR_ENABLE_EN       BIT(0)
++#define TMR_ENABLE_CLR_ON_MATCH BIT(1)
++
++#define GPT0_BASE           0x04
++#define GPT1_BASE           0x14
++#define DGT_BASE            0x24
++#define DGT_CLK_CTL         0x34
++#define WDT_BASE            0x38
++#define WDT_END             0x5c
++#define TMR_STS             0x88
++
++static uint64_t kpss_counter_now(QcomKpssCounter *c, int64_t now)
++{
++    if (!(c->enable & TMR_ENABLE_EN)) {
++        return c->base_count;
++    }
++    return c->base_count + muldiv64(now - c->base_ns, c->freq,
++                                    NANOSECONDS_PER_SECOND);
++}
++
++static void kpss_counter_rebase(QcomKpssCounter *c, int64_t now)
++{
++    c->base_count = kpss_counter_now(c, now);
++    c->base_ns = now;
++}
++
++static void kpss_counter_schedule(QcomKpssCounter *c, int64_t now)
++{
++    uint64_t elapsed, target;
++
++    if (!(c->enable & TMR_ENABLE_EN) || !c->freq) {
++        timer_del(c->timer);
++        return;
++    }
++    /* cycles since the base, and cycles from the base to the next match */
++    elapsed = muldiv64(now - c->base_ns, c->freq, NANOSECONDS_PER_SECOND);
++    target = (uint32_t)(c->match - c->base_count);
++    while (target <= elapsed) {
++        target += 1ULL << 32;
++    }
++    timer_mod(c->timer, c->base_ns +
++              muldiv64(target, NANOSECONDS_PER_SECOND, c->freq) + 1);
++}
++
++static void kpss_counter_expire(void *opaque)
++{
++    QcomKpssCounter *c = opaque;
++    QcomKpssTimerState *s = c->parent;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++
++    qemu_irq_pulse(s->cpu[c->cpu].irq[c->index]);
++    if (c->enable & TMR_ENABLE_CLR_ON_MATCH) {
++        c->base_count = 0;
++        c->base_ns = now;
++        kpss_counter_schedule(c, now);
++    }
++}
++
++static uint32_t kpss_dgt_freq(QcomKpssTimerState *s, QcomKpssCpuTimers *t)
++{
++    return s->dgt_freq / ((t->dgt_clk_ctl & 3) + 1);
++}
++
++static QcomKpssCounter *kpss_counter_at(QcomKpssCpuTimers *t, hwaddr offset,
++                                        hwaddr *reg)
++{
++    if (offset >= GPT0_BASE && offset < GPT1_BASE) {
++        *reg = offset - GPT0_BASE;
++        return &t->counter[KPSS_GPT0];
++    } else if (offset >= GPT1_BASE && offset < DGT_BASE) {
++        *reg = offset - GPT1_BASE;
++        return &t->counter[KPSS_GPT1];
++    } else if (offset >= DGT_BASE && offset < DGT_CLK_CTL) {
++        *reg = offset - DGT_BASE;
++        return &t->counter[KPSS_DGT];
++    }
++    return NULL;
++}
++
++static uint64_t kpss_timer_read_cpu(QcomKpssTimerState *s, int cpu,
++                                    hwaddr offset)
++{
++    QcomKpssCpuTimers *t = &s->cpu[cpu];
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    QcomKpssCounter *c;
++    hwaddr reg;
++
++    c = kpss_counter_at(t, offset, &reg);
++    if (c) {
++        switch (reg) {
++        case TMR_MATCH:
++            return c->match;
++        case TMR_COUNT:
++            return (uint32_t)kpss_counter_now(c, now);
++        case TMR_ENABLE:
++            return c->enable;
++        default:
++            return 0;
++        }
++    }
++    if (offset == DGT_CLK_CTL) {
++        return t->dgt_clk_ctl;
++    }
++    if (offset >= WDT_BASE && offset <= WDT_END) {
++        return t->wdt[(offset - WDT_BASE) / 4];
++    }
++    if (offset == TMR_STS) {
++        return 0;   /* clears complete at once */
++    }
++    qemu_log_mask(LOG_UNIMP, "%s: unimplemented read at 0x%" HWADDR_PRIx "\n",
++                  __func__, offset);
++    return 0;
++}
++
++static void kpss_timer_write_cpu(QcomKpssTimerState *s, int cpu,
++                                 hwaddr offset, uint32_t val)
++{
++    QcomKpssCpuTimers *t = &s->cpu[cpu];
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    QcomKpssCounter *c;
++    hwaddr reg;
++
++    c = kpss_counter_at(t, offset, &reg);
++    if (c) {
++        switch (reg) {
++        case TMR_MATCH:
++            c->match = val;
++            break;
++        case TMR_COUNT:
++            c->base_count = val;
++            c->base_ns = now;
++            break;
++        case TMR_ENABLE:
++            kpss_counter_rebase(c, now);
++            c->enable = val & (TMR_ENABLE_EN | TMR_ENABLE_CLR_ON_MATCH);
++            break;
++        case TMR_CLEAR:
++            c->base_count = 0;
++            c->base_ns = now;
++            break;
++        }
++        kpss_counter_schedule(c, now);
++        return;
++    }
++    if (offset == DGT_CLK_CTL) {
++        c = &t->counter[KPSS_DGT];
++        kpss_counter_rebase(c, now);
++        t->dgt_clk_ctl = val & 3;
++        c->freq = kpss_dgt_freq(s, t);
++        kpss_counter_schedule(c, now);
++        return;
++    }
++    if (offset >= WDT_BASE && offset <= WDT_END) {
++        t->wdt[(offset - WDT_BASE) / 4] = val;
++        return;
++    }
++    qemu_log_mask(LOG_UNIMP, "%s: unimplemented write at 0x%" HWADDR_PRIx
++                  " value 0x%x\n", __func__, offset, val);
++}
++
++static int kpss_timer_current_cpu(QcomKpssTimerState *s)
++{
++    if (current_cpu && current_cpu->cpu_index < s->num_cpu) {
++        return current_cpu->cpu_index;
++    }
++    return 0;
++}
++
++static uint64_t kpss_timer_private_read(void *opaque, hwaddr offset,
++                                        unsigned size)
++{
++    QcomKpssTimerState *s = opaque;
++
++    return kpss_timer_read_cpu(s, kpss_timer_current_cpu(s), offset);
++}
++
++static void kpss_timer_private_write(void *opaque, hwaddr offset,
++                                     uint64_t value, unsigned size)
++{
++    QcomKpssTimerState *s = opaque;
++
++    kpss_timer_write_cpu(s, kpss_timer_current_cpu(s), offset, value);
++}
++
++static const MemoryRegionOps kpss_timer_private_ops = {
++    .read = kpss_timer_private_read,
++    .write = kpss_timer_private_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static uint64_t kpss_timer_cpu_read(void *opaque, hwaddr offset,
++                                    unsigned size)
++{
++    QcomKpssCpuTimers *t = opaque;
++    QcomKpssTimerState *s = t->counter[0].parent;
++
++    return kpss_timer_read_cpu(s, t->counter[0].cpu, offset);
++}
++
++static void kpss_timer_cpu_write(void *opaque, hwaddr offset,
++                                 uint64_t value, unsigned size)
++{
++    QcomKpssCpuTimers *t = opaque;
++    QcomKpssTimerState *s = t->counter[0].parent;
++
++    kpss_timer_write_cpu(s, t->counter[0].cpu, offset, value);
++}
++
++static const MemoryRegionOps kpss_timer_cpu_ops = {
++    .read = kpss_timer_cpu_read,
++    .write = kpss_timer_cpu_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void kpss_timer_reset(DeviceState *dev)
++{
++    QcomKpssTimerState *s = QCOM_KPSS_TIMER(dev);
++    int i, j;
++
++    for (i = 0; i < s->num_cpu; i++) {
++        QcomKpssCpuTimers *t = &s->cpu[i];
++
++        t->dgt_clk_ctl = 0;
++        memset(t->wdt, 0, sizeof(t->wdt));
++        for (j = 0; j < KPSS_NUM_COUNTERS; j++) {
++            QcomKpssCounter *c = &t->counter[j];
++
++            timer_del(c->timer);
++            c->match = c->enable = c->base_count = 0;
++            c->base_ns = 0;
++            c->freq = j == KPSS_DGT ? kpss_dgt_freq(s, t) : s->gpt_freq;
++        }
++    }
++}
++
++static void kpss_timer_realize(DeviceState *dev, Error **errp)
++{
++    QcomKpssTimerState *s = QCOM_KPSS_TIMER(dev);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
++    int i, j;
++
++    if (!s->num_cpu || s->num_cpu > QCOM_KPSS_TIMER_MAX_CPUS) {
++        error_setg(errp, "num-cpu must be between 1 and %d",
++                   QCOM_KPSS_TIMER_MAX_CPUS);
++        return;
++    }
++
++    memory_region_init_io(&s->private_mem, OBJECT(s), &kpss_timer_private_ops,
++                          s, "kpss-timer", 0x100);
++    sysbus_init_mmio(sbd, &s->private_mem);
++
++    for (i = 0; i < s->num_cpu; i++) {
++        QcomKpssCpuTimers *t = &s->cpu[i];
++        g_autofree char *name = g_strdup_printf("kpss-timer.cpu%d", i);
++
++        for (j = 0; j < KPSS_NUM_COUNTERS; j++) {
++            QcomKpssCounter *c = &t->counter[j];
++
++            c->parent = s;
++            c->cpu = i;
++            c->index = j;
++            c->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, kpss_counter_expire,
++                                    c);
++            sysbus_init_irq(sbd, &t->irq[j]);
++        }
++        memory_region_init_io(&s->cpu_mem[i], OBJECT(s), &kpss_timer_cpu_ops,
++                              t, name, 0x100);
++        sysbus_init_mmio(sbd, &s->cpu_mem[i]);
++    }
++}
++
++static const VMStateDescription vmstate_kpss_counter = {
++    .name = "qcom-kpss-timer/counter",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_TIMER_PTR(timer, QcomKpssCounter),
++        VMSTATE_UINT32(match, QcomKpssCounter),
++        VMSTATE_UINT32(enable, QcomKpssCounter),
++        VMSTATE_UINT32(base_count, QcomKpssCounter),
++        VMSTATE_INT64(base_ns, QcomKpssCounter),
++        VMSTATE_UINT32(freq, QcomKpssCounter),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_kpss_cpu_timers = {
++    .name = "qcom-kpss-timer/cpu",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_ARRAY(counter, QcomKpssCpuTimers, KPSS_NUM_COUNTERS, 1,
++                             vmstate_kpss_counter, QcomKpssCounter),
++        VMSTATE_UINT32(dgt_clk_ctl, QcomKpssCpuTimers),
++        VMSTATE_UINT32_ARRAY(wdt, QcomKpssCpuTimers, 10),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const VMStateDescription vmstate_kpss_timer = {
++    .name = TYPE_QCOM_KPSS_TIMER,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_ARRAY(cpu, QcomKpssTimerState, QCOM_KPSS_TIMER_MAX_CPUS,
++                             1, vmstate_kpss_cpu_timers, QcomKpssCpuTimers),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static const Property kpss_timer_properties[] = {
++    DEFINE_PROP_UINT32("num-cpu", QcomKpssTimerState, num_cpu, 1),
++    DEFINE_PROP_UINT32("gpt-freq", QcomKpssTimerState, gpt_freq, 32768),
++    DEFINE_PROP_UINT32("dgt-freq", QcomKpssTimerState, dgt_freq, 27000000),
++};
++
++static void kpss_timer_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = kpss_timer_realize;
++    device_class_set_legacy_reset(dc, kpss_timer_reset);
++    dc->vmsd = &vmstate_kpss_timer;
++    device_class_set_props(dc, kpss_timer_properties);
++}
++
++static const TypeInfo kpss_timer_info = {
++    .name = TYPE_QCOM_KPSS_TIMER,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomKpssTimerState),
++    .class_init = kpss_timer_class_init,
++};
++
++static void kpss_timer_register_types(void)
++{
++    type_register_static(&kpss_timer_info);
++}
++
++type_init(kpss_timer_register_types)
+diff --git a/include/hw/timer/qcom_kpss_timer.h b/include/hw/timer/qcom_kpss_timer.h
+new file mode 100644
+index 0000000..36b451c
+--- /dev/null
++++ b/include/hw/timer/qcom_kpss_timer.h
+@@ -0,0 +1,59 @@
++/*
++ * Qualcomm Krait processor subsystem (KPSS) timers
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_TIMER_QCOM_KPSS_TIMER_H
++#define HW_TIMER_QCOM_KPSS_TIMER_H
++
++#include "hw/core/sysbus.h"
++#include "qemu/timer.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_KPSS_TIMER "qcom-kpss-timer"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomKpssTimerState, QCOM_KPSS_TIMER)
++
++#define QCOM_KPSS_TIMER_MAX_CPUS 4
++
++enum {
++    KPSS_GPT0,
++    KPSS_GPT1,
++    KPSS_DGT,
++    KPSS_NUM_COUNTERS
++};
++
++typedef struct QcomKpssCounter {
++    struct QcomKpssTimerState *parent;
++    QEMUTimer *timer;
++    uint32_t match;
++    uint32_t enable;
++    uint32_t base_count;    /* count when last (re)started */
++    int64_t base_ns;        /* QEMU_CLOCK_VIRTUAL then */
++    uint32_t freq;
++    int cpu;
++    int index;
++} QcomKpssCounter;
++
++typedef struct QcomKpssCpuTimers {
++    QcomKpssCounter counter[KPSS_NUM_COUNTERS];
++    uint32_t dgt_clk_ctl;
++    uint32_t wdt[10];       /* watchdog registers, kept but not acted on */
++    qemu_irq irq[KPSS_NUM_COUNTERS];
++} QcomKpssCpuTimers;
++
++struct QcomKpssTimerState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion private_mem;   /* banked: the accessing CPU's timers */
++    MemoryRegion cpu_mem[QCOM_KPSS_TIMER_MAX_CPUS];
++
++    uint32_t num_cpu;
++    uint32_t gpt_freq;
++    uint32_t dgt_freq;
++    QcomKpssCpuTimers cpu[QCOM_KPSS_TIMER_MAX_CPUS];
++};
++
++#endif /* HW_TIMER_QCOM_KPSS_TIMER_H */

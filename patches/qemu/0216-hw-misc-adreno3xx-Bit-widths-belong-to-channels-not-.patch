@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 19:02:22 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Bit widths belong to channels, not slots
+
+A colour format's bit widths stay with their channels when the swap
+reorders them: GL's 5551, RB_R5G5B5A1 with the XYZW swap, has alpha in
+bit 0 and red in bits 11-15.  The render target wrote it with five bits
+of alpha at the bottom; rendering to a 5551 texture and sampling it now
+matches a Nexus 7 (rt_5551: 256 -> 29 differences, the rest dither).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_tex.c | 28 +++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 95e10d4..8b8c940 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -157,6 +157,20 @@ static const uint8_t swap_slots[4][4] = {
+     { 3, 2, 1, 0 },     /* XYZW */
+ };
+ 
++/*
++ * Bit widths of a format's slots, lowest first: the widths belong to the
++ * channels, so a swap that reverses the channels reverses them too
++ * (GL's 5551 is RB_R5G5B5A1 with XYZW: alpha in bit 0).
++ */
++static void slot_bits(const ColorFmt *f, uint32_t swap, uint8_t *bits)
++{
++    for (int i = 0; i < 4; i++) {
++        int c = f->nc >= 3 ? swap_slots[swap & 3][i] : i;
++
++        bits[i] = c < f->nc ? f->bits[c] : f->bits[i];
++    }
++}
++
+ static uint64_t ld_bytes(const uint8_t *p, int n)
+ {
+     uint64_t v = 0;
+@@ -193,7 +207,9 @@ void a3xx_color_unpack(uint32_t fmt, uint32_t swap, const uint8_t *src,
+     uint32_t iv[4] = { 0, 0, 0, 1 };
+     uint32_t slot[4] = { 0 };
+     int nslots = f->nc;
++    uint8_t sbits[4];
+ 
++    slot_bits(f, swap, sbits);
+     if ((fmt & 63) == FMT_8888_UNORM) {
+         /* the usual window and texture format: straight from a table */
+         for (int i = 0; i < 4; i++) {
+@@ -227,13 +243,13 @@ void a3xx_color_unpack(uint32_t fmt, uint32_t swap, const uint8_t *src,
+         int sh = 0;
+ 
+         for (int i = 0; i < nslots; i++) {
+-            slot[i] = (v >> sh) & ((1ull << f->bits[i]) - 1);
+-            sh += f->bits[i];
++            slot[i] = (v >> sh) & ((1ull << sbits[i]) - 1);
++            sh += sbits[i];
+         }
+     }
+     for (int i = 0; i < nslots; i++) {
+         int c = nslots >= 3 ? swap_slots[swap & 3][i] : i;
+-        uint32_t bits = f->bits[i];
++        uint32_t bits = sbits[i];
+         uint32_t u = slot[i];
+ 
+         if (c > 3) {
+@@ -282,10 +298,12 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+     const ColorFmt *f = &color_fmts[fmt & 63];
+     int nslots = f->nc;
+     uint32_t slot[4] = { 0 };
++    uint8_t sbits[4];
+ 
+     if (!f->cpp) {
+         return;
+     }
++    slot_bits(f, swap, sbits);
+     if ((fmt & 63) == FMT_8888_UNORM && rgba) {
+         for (int i = 0; i < 4; i++) {
+             int c = swap_slots[swap & 3][i];
+@@ -310,7 +328,7 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+     }
+     for (int i = 0; i < nslots; i++) {
+         int c = nslots >= 3 ? swap_slots[swap & 3][i] : i;
+-        uint32_t bits = f->bits[i];
++        uint32_t bits = sbits[i];
+         uint64_t maxu = (1ull << bits) - 1;
+ 
+         if (c > 3) {
+@@ -380,7 +398,7 @@ void a3xx_color_pack(uint32_t fmt, uint32_t swap, const float *rgba,
+ 
+         for (int i = 0; i < nslots; i++) {
+             v |= (uint64_t)slot[i] << sh;
+-            sh += f->bits[i];
++            sh += sbits[i];
+         }
+         st_bytes(dst, f->cpp, v);
+     }

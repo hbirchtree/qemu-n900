@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:56:13 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Timing model: lone scalar instructions
+
+A scalar instruction (no repeat) takes about half a vector slot's time
+on a Nexus 7: 32 highp scalar muls or adds cost 0.6 ns a pixel against
+4.7 for vec4 ones, mediump 0.25.  Measured with the device's own driver
+in the emulator, the model charged them 36-81% too much.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c     |  2 ++
+ hw/misc/adreno3xx_internal.h |  5 ++++-
+ hw/misc/adreno3xx_ir3.c      | 12 ++++++++----
+ 3 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index a0220ee..53df914 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -1390,6 +1390,8 @@ static double fs_time(const double *c, int npix)
+ {
+     double alu = c[IR3C_ALU] * A3XX_T_ALU + c[IR3C_MAD] * A3XX_T_MAD +
+                  c[IR3C_ALU_HALF] * A3XX_T_ALU_HALF +
++                 c[IR3C_ALU_S] * A3XX_T_ALU_S +
++                 c[IR3C_ALU_HALF_S] * A3XX_T_ALU_HALF_S +
+                  c[IR3C_MAD_HALF] * A3XX_T_MAD_HALF +
+                  c[IR3C_NOP] * A3XX_T_NOP +
+                  MAX(c[IR3C_VARY] - 4.0 * npix, 0) * A3XX_T_VARY +
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index f21a8ed..f933c8e 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -491,7 +491,8 @@ struct A3xxPrim;
+  */
+ enum {
+     IR3C_ALU, IR3C_ALU_HALF, IR3C_MAD, IR3C_MAD_HALF, IR3C_NOP, IR3C_SFU,
+-    IR3C_VARY, IR3C_MEM, IR3C_BRANCH, IR3C_TEX, IR3C_N
++    IR3C_VARY, IR3C_MEM, IR3C_BRANCH, IR3C_TEX, IR3C_ALU_S, IR3C_ALU_HALF_S,
++    IR3C_N
+ };
+ 
+ typedef struct Ir3Env {
+@@ -678,6 +679,8 @@ typedef struct A3xxGpu {
+ #define A3XX_T_HIDDEN           0.10
+ #define A3XX_T_ALU              0.0388
+ #define A3XX_T_ALU_HALF         0.0195
++#define A3XX_T_ALU_S            0.019   /* a scalar instruction (no repeat) */
++#define A3XX_T_ALU_HALF_S       0.008
+ #define A3XX_T_MAD              0.052
+ #define A3XX_T_MAD_HALF         0.0285
+ #define A3XX_T_NOP              0.0025
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index bdd6185..983cc8e 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -1972,11 +1972,15 @@ static void ir3_count(Ir3Env *env, const Ir3Op *op, int nact)
+         }
+         break;
+     case 1:
+-        kind = op->dst_half ? IR3C_ALU_HALF : IR3C_ALU;
+-        break;
+     case 2:
+-        kind = op->opc == 57 ? IR3C_VARY :
+-               op->dst_half ? IR3C_ALU_HALF : IR3C_ALU;
++        if (op->cat == 2 && op->opc == 57) {
++            kind = IR3C_VARY;
++        } else if (op->repeat) {
++            kind = op->dst_half ? IR3C_ALU_HALF : IR3C_ALU;
++        } else {
++            /* a lone scalar issues in half a vector slot's time */
++            kind = op->dst_half ? IR3C_ALU_HALF_S : IR3C_ALU_S;
++        }
+         break;
+     case 3:
+         kind = op->dst_half ? IR3C_MAD_HALF : IR3C_MAD;

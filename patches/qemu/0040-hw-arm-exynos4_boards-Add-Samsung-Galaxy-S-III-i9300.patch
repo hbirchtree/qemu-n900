@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:40:23 +0100
+Subject: [PATCH] hw/arm/exynos4_boards: Add Samsung Galaxy S III (i9300)
+
+Add an "i9300" machine for the GT-I9300 phone: Exynos4412, 1 GiB of RAM
+by default, the MAX77686 PMIC and its RTC on I2C 7, the MAX77693
+charger/MUIC PMIC on the GPIO bit-banged bus i2c-9 (gpm2-0/1), and the
+microSD slot on SDHCI 2 with its card detect on gpx3-4.
+
+The unmodified postmarketOS kernel and the mainline exynos4412-i9300 device
+tree boot to a shell on UART2 (the first serial port) with all four cores
+online:
+
+  qemu-system-arm -M i9300 -kernel zImage -dtb exynos4412-i9300.dtb \
+      -initrd initramfs -append console=ttySAC2,115200 -nographic
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig          |   4 +
+ hw/arm/exynos4_boards.c | 157 ++++++++++++++++++++++++++++++++++++++++
+ 2 files changed, 161 insertions(+)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 3a97a45..b1c2a66 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -59,7 +59,11 @@ config EXYNOS4
+     select A9MPCORE
+     select I2C
+     select LAN9118
++    select BITBANG_I2C
++    select MAX77686
++    select MAX77693
+     select PL310 # cache controller
++    select UNIMP
+     select PTIMER
+     select SDHCI
+     select USB_EHCI_SYSBUS
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index 1b8c9b6..c002858 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -23,6 +23,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/units.h"
++#include "qemu/cutils.h"
+ #include "qapi/error.h"
+ #include "qemu/error-report.h"
+ #include "hw/core/sysbus.h"
+@@ -31,6 +32,11 @@
+ #include "hw/arm/machines-qom.h"
+ #include "system/address-spaces.h"
+ #include "hw/arm/exynos4210.h"
++#include "hw/arm/exynos4412.h"
++#include "hw/i2c/i2c.h"
++#include "hw/i2c/bitbang_i2c.h"
++#include "hw/sd/sd.h"
++#include "system/blockdev.h"
+ #include "hw/net/lan9118.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/boards.h"
+@@ -197,10 +203,161 @@ static const TypeInfo smdkc210_type = {
+     .interfaces = arm_machine_interfaces,
+ };
+ 
++/*
++ * Samsung Galaxy S III (GT-I9300), on the "midas" platform: Exynos4412,
++ * 1 GiB of RAM, MAX77686 PMIC on I2C 7, microSD slot on SDHCI 2.
++ */
++#define I9300_PMIC_I2C_BUS      7
++#define I9300_PMIC_I2C_ADDR     0x09
++#define I9300_PMIC_RTC_I2C_ADDR 0x06
++
++/*
++ * Buses bit-banged over GPIOs (Linux "i2c-gpio"): controller, SDA, SCL.
++ * Only the ones with devices modelled here are wired up.
++ */
++typedef struct I9300GpioI2C {
++    int ctrl;
++    const char *bank;
++    int sda, scl;
++} I9300GpioI2C;
++
++/* i2c-9: MAX77693 (charger, MUIC, haptic) */
++static const I9300GpioI2C i9300_i2c_if_pmic = { 1, "gpm2", 0, 1 };
++
++typedef struct I9300MachineState {
++    MachineState parent_obj;
++
++    Exynos4412State soc;
++    MemoryRegion dram;
++    struct arm_boot_info binfo;
++} I9300MachineState;
++
++#define TYPE_I9300_MACHINE MACHINE_TYPE_NAME("i9300")
++OBJECT_DECLARE_SIMPLE_TYPE(I9300MachineState, I9300_MACHINE)
++
++static void i9300_write_board_setup(ARMCPU *cpu,
++                                    const struct arm_boot_info *info)
++{
++    /* The board setup code is part of the SoC's boot ROM */
++}
++
++static void i9300_write_secondary(ARMCPU *cpu,
++                                  const struct arm_boot_info *info)
++{
++    /* Secondary cores start in the boot ROM when the PMU powers them up */
++}
++
++static void i9300_reset_secondary(ARMCPU *cpu,
++                                  const struct arm_boot_info *info)
++{
++}
++
++static I2CBus *i9300_gpio_i2c(Exynos4412State *soc, const I9300GpioI2C *bus)
++{
++    DeviceState *dev = sysbus_create_simple(TYPE_GPIO_I2C, -1, NULL);
++
++    /* What the SoC drives goes to the bridge, the line level comes back */
++    exynos4412_gpio_connect_out(soc, bus->ctrl, bus->bank, bus->sda,
++                                qdev_get_gpio_in(dev, BITBANG_I2C_SDA));
++    exynos4412_gpio_connect_out(soc, bus->ctrl, bus->bank, bus->scl,
++                                qdev_get_gpio_in(dev, BITBANG_I2C_SCL));
++    qdev_connect_gpio_out(dev, 0, exynos4412_gpio_in(soc, bus->ctrl,
++                                                     bus->bank, bus->sda));
++    return I2C_BUS(qdev_get_child_bus(dev, "i2c"));
++}
++
++static void i9300_init(MachineState *machine)
++{
++    I9300MachineState *s = I9300_MACHINE(machine);
++    Exynos4412State *soc = &s->soc;
++    DeviceState *dev;
++    DriveInfo *di;
++    I2CBus *bus;
++
++    if (machine->ram_size > EXYNOS4412_DRAM_MAX_SIZE) {
++        g_autofree char *max = size_to_str(EXYNOS4412_DRAM_MAX_SIZE);
++
++        error_report("RAM size must not exceed %s", max);
++        exit(1);
++    }
++    memory_region_add_subregion(get_system_memory(), EXYNOS4412_DRAM_BASE_ADDR,
++                                machine->ram);
++
++    object_initialize_child(OBJECT(machine), "soc", soc, TYPE_EXYNOS4412_SOC);
++    sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
++
++    /* PMIC; its interrupt is gpx0-7, active low */
++    dev = DEVICE(i2c_slave_create_simple(soc->i2c[I9300_PMIC_I2C_BUS],
++                                         "max77686", I9300_PMIC_I2C_ADDR));
++    qdev_connect_gpio_out_named(dev, "irq", 0,
++                                exynos4412_gpio_in(soc, 1, "gpx0", 7));
++    i2c_slave_create_simple(soc->i2c[I9300_PMIC_I2C_BUS], "max77686-rtc",
++                            I9300_PMIC_RTC_I2C_ADDR);
++
++    /* Charger PMIC with the micro-USB switch; interrupt on gpx1-5 */
++    bus = i9300_gpio_i2c(soc, &i9300_i2c_if_pmic);
++    dev = DEVICE(i2c_slave_create_simple(bus, "max77693", 0x66));
++    qdev_connect_gpio_out_named(dev, "irq", 0,
++                                exynos4412_gpio_in(soc, 1, "gpx1", 5));
++    i2c_slave_create_simple(bus, "max77693-muic", 0x25);
++    i2c_slave_create_simple(bus, "max77693-haptic", 0x48);
++
++    /* microSD slot; card detect on gpx3-4, active low */
++    di = drive_get(IF_SD, 0, 0);
++    if (di) {
++        dev = qdev_new(TYPE_SD_CARD);
++        qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(di),
++                                &error_fatal);
++        qdev_realize_and_unref(dev, qdev_get_child_bus(soc->sdhci[2],
++                                                       "sd-bus"),
++                               &error_fatal);
++    }
++    qemu_set_irq(exynos4412_gpio_in(soc, 1, "gpx3", 4), di ? 0 : 1);
++
++    s->binfo.ram_size = machine->ram_size;
++    s->binfo.loader_start = EXYNOS4412_DRAM_BASE_ADDR;
++    s->binfo.board_id = -1;
++    /* Linux runs in the non-secure world under the boot ROM's monitor */
++    s->binfo.board_setup_addr = EXYNOS4412_BOARD_SETUP_ADDR;
++    s->binfo.write_board_setup = i9300_write_board_setup;
++    s->binfo.secure_board_setup = true;
++    s->binfo.write_secondary_boot = i9300_write_secondary;
++    s->binfo.secondary_cpu_reset_hook = i9300_reset_secondary;
++    arm_load_kernel(soc->cpu[0], machine, &s->binfo);
++}
++
++static void i9300_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    static const char * const valid_cpu_types[] = {
++        ARM_CPU_TYPE_NAME("cortex-a9"),
++        NULL
++    };
++
++    mc->desc = "Samsung Galaxy S III GT-I9300 (Exynos4412)";
++    mc->init = i9300_init;
++    mc->valid_cpu_types = valid_cpu_types;
++    mc->max_cpus = EXYNOS4412_NCPUS;
++    mc->min_cpus = EXYNOS4412_NCPUS;
++    mc->default_cpus = EXYNOS4412_NCPUS;
++    mc->default_ram_size = 1 * GiB;
++    mc->default_ram_id = "exynos4412.dram";
++    mc->auto_create_sdcard = true;
++}
++
++static const TypeInfo i9300_type = {
++    .name = TYPE_I9300_MACHINE,
++    .parent = TYPE_MACHINE,
++    .instance_size = sizeof(I9300MachineState),
++    .class_init = i9300_class_init,
++    .interfaces = arm_machine_interfaces,
++};
++
+ static void exynos4_machines_init(void)
+ {
+     type_register_static(&nuri_type);
+     type_register_static(&smdkc210_type);
++    type_register_static(&i9300_type);
+ }
+ 
+ type_init(exynos4_machines_init)

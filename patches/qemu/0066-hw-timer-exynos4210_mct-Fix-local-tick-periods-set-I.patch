@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 19:45:14 +0100
+Subject: [PATCH] hw/timer/exynos4210_mct: Fix local tick periods set ICNTB
+ first
+
+To keep interrupts from swamping the guest, ICNTB writes making
+TCNTB * ICNTB small were raised to a minimum, in the guest-visible
+register.  The product ignored that the period is (TCNTB + 1) *
+(ICNTB + 1), so with TCNTB still at its reset value 0 any ICNTB was
+replaced by 256.  Samsung's 3.0 kernels write ICNTB before TCNTB when
+they start the periodic tick, so every reload used a 257-clock period:
+an interrupt storm that hung boot.
+
+Apply the minimum to the period actually counted, computed from both
+registers, and leave the registers as written.  A TCNTB write also
+passed the internal ICNTB + 1 back in as a register value, adding one to
+the interrupt count each time; use the register instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/timer/exynos4210_mct.c | 47 ++++++++++++++++++++-------------------
+ 1 file changed, 24 insertions(+), 23 deletions(-)
+
+diff --git a/hw/timer/exynos4210_mct.c b/hw/timer/exynos4210_mct.c
+index f7511bb..68a6289 100644
+--- a/hw/timer/exynos4210_mct.c
++++ b/hw/timer/exynos4210_mct.c
+@@ -977,6 +977,23 @@ static void exynos4210_ltick_timer_event(struct tick_timer *s)
+  * then handler called but after handler finished no
+  * timer reload occurs.
+  */
++/*
++ * ICNTB as used for counting: the tick period is (TCNTB + 1) * (ICNTB + 1)
++ * timer clocks; very short periods are stretched to MCT_LT_CNT_LOW_LIMIT
++ * so that interrupts leave the guest time to run.  The guest-visible
++ * registers keep what was written.
++ */
++static uint32_t exynos4210_ltick_eff_icntb(Exynos4210MCTLT *lt)
++{
++    uint64_t tcnt = (uint64_t)lt->reg.cnt[L_REG_CNT_TCNTB] + 1;
++    uint32_t icntb = lt->reg.cnt[L_REG_CNT_ICNTB];
++
++    if (tcnt * ((uint64_t)icntb + 1) < MCT_LT_CNT_LOW_LIMIT) {
++        icntb = DIV_ROUND_UP(MCT_LT_CNT_LOW_LIMIT, tcnt) - 1;
++    }
++    return icntb;
++}
++
+ static void exynos4210_ltick_event(void *opaque)
+ {
+     Exynos4210MCTLT * s = (Exynos4210MCTLT *)opaque;
+@@ -1017,7 +1034,7 @@ static void exynos4210_ltick_event(void *opaque)
+         if (s->reg.tcon & L_TCON_INTERVAL_MODE) {
+             exynos4210_ltick_set_cntb(&s->tick_timer,
+                     s->reg.cnt[L_REG_CNT_TCNTB],
+-                    s->reg.cnt[L_REG_CNT_ICNTB]);
++                    exynos4210_ltick_eff_icntb(s));
+         }
+     } else {
+         /* reload TCNTB */
+@@ -1439,14 +1456,14 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+          * Due to this we should reload timer to nearest moment when CNT is
+          * expired and then in event handler update tcntb to new TCNTB value.
+          */
++        s->l_timer[lt_i].reg.wstat |= L_WSTAT_TCNTB_WRITE;
++        s->l_timer[lt_i].reg.cnt[L_REG_CNT_TCNTB] = value;
++
+         exynos4210_ltick_tx_begin(&s->l_timer[lt_i].tick_timer);
+         exynos4210_ltick_set_cntb(&s->l_timer[lt_i].tick_timer, value,
+-                s->l_timer[lt_i].tick_timer.icntb);
++                exynos4210_ltick_eff_icntb(&s->l_timer[lt_i]));
+         exynos4210_ltick_tx_commit(&s->l_timer[lt_i].tick_timer);
+ 
+-        s->l_timer[lt_i].reg.wstat |= L_WSTAT_TCNTB_WRITE;
+-        s->l_timer[lt_i].reg.cnt[L_REG_CNT_TCNTB] = value;
+-
+ #ifdef DEBUG_MCT
+         if (tcntb_min[lt_i] > value) {
+             tcntb_min[lt_i] = value;
+@@ -1467,26 +1484,10 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         s->l_timer[lt_i].reg.cnt[L_REG_CNT_ICNTB] = value &
+                 ~L_ICNTB_MANUAL_UPDATE;
+ 
+-        /*
+-         * We need to avoid too small values for TCNTB*ICNTB. If not, IRQ event
+-         * could raise too fast disallowing QEMU to execute target code.
+-         */
+-        if (s->l_timer[lt_i].reg.cnt[L_REG_CNT_ICNTB] *
+-            s->l_timer[lt_i].reg.cnt[L_REG_CNT_TCNTB] < MCT_LT_CNT_LOW_LIMIT) {
+-            if (!s->l_timer[lt_i].reg.cnt[L_REG_CNT_TCNTB]) {
+-                s->l_timer[lt_i].reg.cnt[L_REG_CNT_ICNTB] =
+-                        MCT_LT_CNT_LOW_LIMIT;
+-            } else {
+-                s->l_timer[lt_i].reg.cnt[L_REG_CNT_ICNTB] =
+-                        MCT_LT_CNT_LOW_LIMIT /
+-                        s->l_timer[lt_i].reg.cnt[L_REG_CNT_TCNTB];
+-            }
+-        }
+-
+         if (value & L_ICNTB_MANUAL_UPDATE) {
+             exynos4210_ltick_set_cntb(&s->l_timer[lt_i].tick_timer,
+-                    s->l_timer[lt_i].tick_timer.tcntb,
+-                    s->l_timer[lt_i].reg.cnt[L_REG_CNT_ICNTB]);
++                    s->l_timer[lt_i].reg.cnt[L_REG_CNT_TCNTB],
++                    exynos4210_ltick_eff_icntb(&s->l_timer[lt_i]));
+         }
+ 
+ #ifdef DEBUG_MCT

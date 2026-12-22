@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 12:55:37 +0100
+Subject: [PATCH] hw/sd/qcom_sdcc: Start data with the data command only
+
+The data path was armed by any command after DATACTRL was written.
+Linux 3.4's msm_sdcc sets the data path (and the BAM descriptors) up
+before it sends CMD13 and then the CMD25 it belongs to: the written data
+went to the card in the middle of CMD13, which dropped it ("not in
+Receiving-Data state", tens of thousands of times a boot), and Android
+lost writes to its file systems.  Data now moves only for the command
+with the DATCMD flag, which both msm_sdcc and mainline's mmci set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/sd/qcom_sdcc.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/hw/sd/qcom_sdcc.c b/hw/sd/qcom_sdcc.c
+index 2c31cf6..bba0fc3 100644
+--- a/hw/sd/qcom_sdcc.c
++++ b/hw/sd/qcom_sdcc.c
+@@ -50,6 +50,7 @@
+ #define CMD_LONGRSP         BIT(7)
+ #define CMD_ENABLE          BIT(10)
+ #define CMD_PROGENA         BIT(11)     /* report the end of busy */
++#define CMD_DATCMD          BIT(12)     /* the data path belongs to this one */
+ 
+ #define DATA_ENABLE         BIT(0)
+ #define DATA_DIRECTION      BIT(1)  /* card to controller */
+@@ -261,7 +262,14 @@ static void qcom_sdcc_command(QcomSdccState *s)
+     } else {
+         s->status |= ST_CMDSENT;
+     }
+-    s->data_started = true;
++    /*
++     * Data moves for the command flagged as having it: Linux sets the data
++     * path up first, and may send other commands (CMD13) before the one
++     * it belongs to, whose data the card would then not take.
++     */
++    if (s->cmd & CMD_DATCMD) {
++        s->data_started = true;
++    }
+ }
+ 
+ static uint64_t qcom_sdcc_read(void *opaque, hwaddr offset, unsigned size)

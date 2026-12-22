@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:29:47 +0100
+Subject: [PATCH] hw/misc/mali400: PLBU register loads
+
+PLBU command 0x9 loads a PLBU register from memory, the counterpart of
+the 0xa register store.  Mali's own driver uses it to continue a frame's
+tile heap pointer, heap end and viewport in the command list of its next
+flush; the model logged it as an unknown command and kept going with
+stale values.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_gp.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index a9ee4e2..931605d 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -1317,6 +1317,17 @@ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+                               "mali400: unknown PLBU command %08x %08x\n",
+                               lo, hi);
+             }
++        } else if ((hi & 0xff000000) == 0x90000000) {
++            /*
++             * Load a register from memory at lo, the counterpart of the
++             * store: Mali's own driver continues a frame's tile heap and
++             * viewport this way in the list of its next flush.
++             */
++            if (!plb_write_reg(&pl, hi & 0xfff, mali_ld32(m, lo))) {
++                qemu_log_mask(LOG_UNIMP,
++                              "mali400: unknown PLBU command %08x %08x\n",
++                              lo, hi);
++            }
+         } else if (hi == 0xd0000000) {
+             /* end of the command list */
+             break;

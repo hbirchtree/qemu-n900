@@ -1,0 +1,477 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:53:01 +0100
+Subject: [PATCH] hw/misc: Add the Qualcomm APQ8064 clock controllers
+
+The APQ8064 global (GCC), multimedia (MMCC) and low power audio (LCC)
+clock controllers are banks of PLL, root clock generator, branch enable
+and reset registers.  Model them as register files in which PLLs report
+lock at once and each branch clock's halt status bit follows its enable
+bit, so that Linux sees its clocks start and stop.  PLLs the boot loader
+leaves running (PLL3, PLL8, PLL14, PLL2, PLL15, PLL4) start out set up
+for their usual rates.
+
+The branch and PLL tables are extracted from Linux's gcc-msm8960.c,
+mmcc-msm8960.c and lcc-msm8960.c (the APQ8064 clock lists).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/Kconfig                    |   3 +
+ hw/misc/meson.build                |   1 +
+ hw/misc/qcom_apq8064_clk.c         | 385 +++++++++++++++++++++++++++++
+ include/hw/misc/qcom_apq8064_clk.h |  30 +++
+ 4 files changed, 419 insertions(+)
+ create mode 100644 hw/misc/qcom_apq8064_clk.c
+ create mode 100644 include/hw/misc/qcom_apq8064_clk.h
+
+diff --git a/hw/misc/Kconfig b/hw/misc/Kconfig
+index 124445f..eea3aa9 100644
+--- a/hw/misc/Kconfig
++++ b/hw/misc/Kconfig
+@@ -292,3 +292,6 @@ config MALI400
+ 
+ config QCOM_KPSS
+     bool
++
++config QCOM_APQ8064_CLK
++    bool
+diff --git a/hw/misc/meson.build b/hw/misc/meson.build
+index 8185f31..cc2c3da 100644
+--- a/hw/misc/meson.build
++++ b/hw/misc/meson.build
+@@ -64,6 +64,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_H3', if_true: files('allwinner-sid.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-ccu.c'))
+ system_ss.add(when: 'CONFIG_ALLWINNER_R40', if_true: files('allwinner-r40-dramc.c'))
+ system_ss.add(when: 'CONFIG_QCOM_KPSS', if_true: files('qcom_kpss_acc.c'))
++system_ss.add(when: 'CONFIG_QCOM_APQ8064_CLK', if_true: files('qcom_apq8064_clk.c'))
+ system_ss.add(when: 'CONFIG_AXP2XX_PMU', if_true: files('axp2xx.c'))
+ system_ss.add(when: 'CONFIG_REALVIEW', if_true: files('arm_sysctl.c'))
+ system_ss.add(when: 'CONFIG_ECCMEMCTL', if_true: files('eccmemctl.c'))
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+new file mode 100644
+index 0000000..7dc81b8
+--- /dev/null
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -0,0 +1,385 @@
++/*
++ * Qualcomm APQ8064 clock controllers (GCC, MMCC, LCC)
++ *
++ * The global, multimedia and low power audio clock controllers are banks
++ * of PLL, root clock generator, branch enable and reset registers.  Here
++ * they keep what is written, PLLs report lock at once, and each branch
++ * clock's halt status bit follows its enable bit, so that Linux sees
++ * clocks start and stop.  PLLs that the boot loader leaves running start
++ * out configured for their usual rates.
++ *
++ * The branch and PLL tables are taken from Linux's gcc-msm8960.c,
++ * mmcc-msm8960.c and lcc-msm8960.c (APQ8064 clock lists).
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/misc/qcom_apq8064_clk.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++
++typedef struct QcomClkBranch {
++    uint16_t halt_reg;
++    uint8_t halt_bit;
++    uint16_t enable_reg;
++    uint8_t enable_bit;
++    bool inverted;          /* status bit set while the clock runs */
++} QcomClkBranch;
++
++typedef struct QcomClkLock {
++    uint16_t status_reg;
++    uint8_t bit;
++} QcomClkLock;
++
++typedef struct QcomClkReset {
++    uint16_t reg;
++    uint32_t value;
++} QcomClkReset;
++
++typedef struct QcomClkCtlClass {
++    SysBusDeviceClass parent_class;
++
++    uint32_t size;
++    const QcomClkBranch *branches;
++    size_t num_branches;
++    const QcomClkLock *locks;
++    size_t num_locks;
++    const QcomClkReset *resets;
++    size_t num_resets;
++} QcomClkCtlClass;
++
++DECLARE_CLASS_CHECKERS(QcomClkCtlClass, QCOM_CLKCTL, TYPE_QCOM_CLKCTL)
++
++static uint64_t qcom_clkctl_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomClkCtlState *s = opaque;
++    QcomClkCtlClass *c = QCOM_CLKCTL_GET_CLASS(s);
++    uint32_t val = s->regs[offset / 4];
++    size_t i;
++
++    for (i = 0; i < c->num_locks; i++) {
++        if (c->locks[i].status_reg == offset) {
++            val |= BIT(c->locks[i].bit);
++        }
++    }
++    for (i = 0; i < c->num_branches; i++) {
++        const QcomClkBranch *b = &c->branches[i];
++
++        if (b->halt_reg == offset) {
++            bool on = s->regs[b->enable_reg / 4] & BIT(b->enable_bit);
++
++            if (on != b->inverted) {
++                val &= ~BIT(b->halt_bit);
++            } else {
++                val |= BIT(b->halt_bit);
++            }
++        }
++    }
++    return val;
++}
++
++static void qcom_clkctl_write(void *opaque, hwaddr offset, uint64_t value,
++                              unsigned size)
++{
++    QcomClkCtlState *s = opaque;
++
++    s->regs[offset / 4] = value;
++}
++
++static const MemoryRegionOps qcom_clkctl_ops = {
++    .read = qcom_clkctl_read,
++    .write = qcom_clkctl_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void qcom_clkctl_reset(DeviceState *dev)
++{
++    QcomClkCtlState *s = QCOM_CLKCTL(dev);
++    QcomClkCtlClass *c = QCOM_CLKCTL_GET_CLASS(s);
++    size_t i;
++
++    memset(s->regs, 0, s->num_regs * 4);
++    for (i = 0; i < c->num_resets; i++) {
++        s->regs[c->resets[i].reg / 4] = c->resets[i].value;
++    }
++}
++
++static void qcom_clkctl_init(Object *obj)
++{
++    QcomClkCtlState *s = QCOM_CLKCTL(obj);
++    QcomClkCtlClass *c = QCOM_CLKCTL_GET_CLASS(s);
++
++    s->num_regs = c->size / 4;
++    s->regs = g_new0(uint32_t, s->num_regs);
++    memory_region_init_io(&s->iomem, obj, &qcom_clkctl_ops, s,
++                          object_get_typename(obj), c->size);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++}
++
++static void qcom_clkctl_finalize(Object *obj)
++{
++    QcomClkCtlState *s = QCOM_CLKCTL(obj);
++
++    g_free(s->regs);
++}
++
++static const VMStateDescription vmstate_qcom_clkctl = {
++    .name = TYPE_QCOM_CLKCTL,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_VARRAY_UINT32_ALLOC(regs, QcomClkCtlState, num_regs, 0,
++                                    vmstate_info_uint32, uint32_t),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void qcom_clkctl_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, qcom_clkctl_reset);
++    dc->vmsd = &vmstate_qcom_clkctl;
++}
++
++/* PLL mode: output enabled, out of bypass and reset */
++#define PLL_RUNNING 7
++
++/* PXO is 27 MHz; rate = 27 MHz * (L + M / N) */
++static const QcomClkReset gcc_resets[] = {
++    { 0x3140, PLL_RUNNING }, { 0x3144, 14 }, { 0x3148, 2 }, { 0x314c, 9 },
++    { 0x3160, PLL_RUNNING }, { 0x3164, 44 }, { 0x3168, 4 }, { 0x316c, 9 },
++    { 0x31c0, PLL_RUNNING }, { 0x31c4, 17 }, { 0x31c8, 7 }, { 0x31cc, 9 },
++};
++
++static const QcomClkReset mmcc_resets[] = {
++    { 0x031c, PLL_RUNNING }, { 0x0320, 29 }, { 0x0324, 17 }, { 0x0328, 27 },
++    { 0x0338, PLL_RUNNING }, { 0x033c, 36 }, { 0x0340, 1 }, { 0x0344, 9 },
++};
++
++static const QcomClkReset lcc_resets[] = {
++    /* 393.216 MHz */
++    { 0x0000, PLL_RUNNING }, { 0x0004, 14 }, { 0x0008, 0x7d0 },
++    { 0x000c, 0xd8a },
++};
++
++/* Extracted from Linux gcc-msm8960.c, gcc_apq8064_clks */
++static const QcomClkBranch gcc_branches[] = {
++    { 0x2fc0, 12, 0x2c20,  4, 0 }, /* sata_a_clk */
++    { 0x2fc0, 13, 0x22c0,  4, 0 }, /* pcie_a_clk */
++    { 0x2fc4, 14, 0x2480,  4, 0 }, /* sfab_sata_s_h_clk */
++    { 0x2fc4, 16, 0x36c4,  4, 0 }, /* ce3_h_clk */
++    { 0x2fc8,  0, 0x290c,  9, 0 }, /* usb_hs1_xcvr_clk */
++    { 0x2fc8,  1, 0x2900,  4, 0 }, /* usb_hs1_h_clk */
++    { 0x2fc8,  2, 0x2928,  9, 0 }, /* usb_hsic_xcvr_fs_clk */
++    { 0x2fc8,  2, 0x372c,  9, 0 }, /* usb_hs4_xcvr_clk */
++    { 0x2fc8,  3, 0x288c,  9, 0 }, /* sdc4_clk */
++    { 0x2fc8,  4, 0x286c,  9, 0 }, /* sdc3_clk */
++    { 0x2fc8,  5, 0x284c,  9, 0 }, /* sdc2_clk */
++    { 0x2fc8,  6, 0x282c,  9, 0 }, /* sdc1_clk */
++    { 0x2fc8,  7, 0x3720,  4, 0 }, /* usb_hs4_h_clk */
++    { 0x2fc8,  8, 0x2880,  4, 0 }, /* sdc4_h_clk */
++    { 0x2fc8,  9, 0x2860,  4, 0 }, /* sdc3_h_clk */
++    { 0x2fc8, 10, 0x2840,  4, 0 }, /* sdc2_h_clk */
++    { 0x2fc8, 11, 0x2820,  4, 0 }, /* sdc1_h_clk */
++    { 0x2fc8, 12, 0x25c0,  4, 0 }, /* dma_bam_h_clk */
++    { 0x2fc8, 20, 0x25a0,  4, 0 }, /* pmem_clk */
++    { 0x2fc8, 30, 0x370c,  9, 0 }, /* usb_hs3_xcvr_clk */
++    { 0x2fc8, 31, 0x3700,  4, 0 }, /* usb_hs3_h_clk */
++    { 0x2fcc,  0, 0x2a0c,  9, 0 }, /* gsbi3_qup_clk */
++    { 0x2fcc,  2, 0x2a14,  9, 0 }, /* gsbi3_uart_clk */
++    { 0x2fcc,  3, 0x2a00,  4, 0 }, /* gsbi3_h_clk */
++    { 0x2fcc,  4, 0x29ec,  9, 0 }, /* gsbi2_qup_clk */
++    { 0x2fcc,  6, 0x29f4,  9, 0 }, /* gsbi2_uart_clk */
++    { 0x2fcc,  7, 0x29e0,  4, 0 }, /* gsbi2_h_clk */
++    { 0x2fcc,  9, 0x29cc,  9, 0 }, /* gsbi1_qup_clk */
++    { 0x2fcc, 10, 0x29d4,  9, 0 }, /* gsbi1_uart_clk */
++    { 0x2fcc, 11, 0x29c0,  4, 0 }, /* gsbi1_h_clk */
++    { 0x2fcc, 12, 0x2c40,  4, 0 }, /* sata_phy_cfg_clk */
++    { 0x2fcc, 15, 0x2968,  9, 0 }, /* usb_fs1_xcvr_fs_clk */
++    { 0x2fcc, 16, 0x296c,  4, 0 }, /* usb_fs1_system_clk */
++    { 0x2fcc, 17, 0x2960,  4, 0 }, /* usb_fs1_h_clk */
++    { 0x2fcc, 19, 0x2b44,  0, 0 }, /* usb_hsic_hsic_clk */
++    { 0x2fcc, 23, 0x2b48,  0, 0 }, /* usb_hsic_hsio_cal_clk */
++    { 0x2fcc, 24, 0x292c,  4, 0 }, /* usb_hsic_system_clk */
++    { 0x2fcc, 28, 0x2920,  4, 0 }, /* usb_hsic_h_clk */
++    { 0x2fd0, 12, 0x2a8c,  9, 0 }, /* gsbi7_qup_clk */
++    { 0x2fd0, 14, 0x2a94,  9, 0 }, /* gsbi7_uart_clk */
++    { 0x2fd0, 15, 0x2a80,  4, 0 }, /* gsbi7_h_clk */
++    { 0x2fd0, 16, 0x2a6c,  9, 0 }, /* gsbi6_qup_clk */
++    { 0x2fd0, 18, 0x2a74,  9, 0 }, /* gsbi6_uart_clk */
++    { 0x2fd0, 19, 0x2a60,  4, 0 }, /* gsbi6_h_clk */
++    { 0x2fd0, 20, 0x2a4c,  9, 0 }, /* gsbi5_qup_clk */
++    { 0x2fd0, 22, 0x2a54,  9, 0 }, /* gsbi5_uart_clk */
++    { 0x2fd0, 23, 0x2a40,  4, 0 }, /* gsbi5_h_clk */
++    { 0x2fd0, 24, 0x2a2c,  9, 0 }, /* gsbi4_qup_clk */
++    { 0x2fd0, 26, 0x2a34,  9, 0 }, /* gsbi4_uart_clk */
++    { 0x2fd0, 27, 0x2a20,  4, 0 }, /* gsbi4_h_clk */
++    { 0x2fd4,  5, 0x2710,  9, 0 }, /* tsif_ref_clk */
++    { 0x2fd4,  7, 0x2700,  4, 0 }, /* tsif_h_clk */
++    { 0x2fd4,  8, 0x22cc,  4, 0 }, /* pcie_h_clk */
++    { 0x2fd8,  5, 0x2d64,  9, 0 }, /* gp2_clk */
++    { 0x2fd8,  6, 0x2d44,  9, 0 }, /* gp1_clk */
++    { 0x2fd8,  7, 0x2d24,  9, 0 }, /* gp0_clk */
++    { 0x2fd8, 10, 0x3080, 10, 0 }, /* prng_clk */
++    { 0x2fd8, 12, 0x3080,  6, 0 }, /* rpm_msg_ram_h_clk */
++    { 0x2fd8, 21, 0x3080,  9, 0 }, /* pmic_arb1_h_clk */
++    { 0x2fd8, 22, 0x3080,  8, 0 }, /* pmic_arb0_h_clk */
++    { 0x2fd8, 23, 0x3080,  7, 0 }, /* pmic_ssbi2_clk */
++    { 0x2fdc,  5, 0x36cc,  4, 0 }, /* ce3_core_clk */
++    { 0x2fdc, 13, 0x3080,  3, 0 }, /* adm0_pbus_clk */
++    { 0x2fdc, 14, 0x3080,  2, 0 }, /* adm0_clk */
++    { 0x2fdc, 24, 0x2c14,  4, 0 }, /* sata_phy_ref_clk */
++    { 0x2fdc, 25, 0x2c10,  4, 0 }, /* sata_pmalive_clk */
++    { 0x2fdc, 26, 0x2c0c,  4, 0 }, /* sata_rxoob_clk */
++    { 0x2fdc, 27, 0x2c00,  4, 0 }, /* sata_h_clk */
++    { 0x2fdc, 29, 0x22d0,  4, 0 }, /* pcie_phy_ref_clk */
++};
++
++static const QcomClkLock gcc_locks[] = {
++    { 0x3158, 16 }, /* pll8 */
++    { 0x3178, 16 }, /* pll3 */
++    { 0x31d8, 16 }, /* pll14 */
++};
++
++/* Extracted from Linux mmcc-msm8960.c, mmcc_apq8064_clks */
++static const QcomClkBranch mmcc_branches[] = {
++    { 0x01c8,  4, 0x0080,  0, 0 }, /* gfx3d_clk */
++    { 0x01c8, 19, 0x00a4,  0, 0 }, /* jpegd_clk */
++    { 0x01c8, 24, 0x0098,  0, 0 }, /* ijpeg_clk */
++    { 0x01c8, 28, 0x0110,  0, 0 }, /* vpe_clk */
++    { 0x01cc,  6, 0x0104,  0, 0 }, /* vfe_clk */
++    { 0x01cc,  8, 0x0104, 12, 0 }, /* vfe_csi_clk */
++    { 0x01cc, 13, 0x0040,  0, 0 }, /* csi0_clk */
++    { 0x01cc, 14, 0x0024,  0, 0 }, /* csi1_clk */
++    { 0x01cc, 20, 0x00b4,  0, 0 }, /* dsi2_byte_clk */
++    { 0x01cc, 21, 0x0090,  0, 0 }, /* dsi1_byte_clk */
++    { 0x01cc, 22, 0x0058,  6, 0 }, /* mdp_vsync_clk */
++    { 0x01cc, 25, 0x005c, 11, 0 }, /* hdmi_app_clk */
++    { 0x01cc, 29, 0x022c,  0, 0 }, /* csi2_clk */
++    { 0x01d0,  2, 0x004c,  0, 0 }, /* dsi1_clk */
++    { 0x01d0,  6, 0x0130,  0, 0 }, /* dsi1_pixel_clk */
++    { 0x01d0, 10, 0x00c0,  0, 0 }, /* mdp_clk */
++    { 0x01d0, 15, 0x00e0,  0, 0 }, /* rot_clk */
++    { 0x01d0, 20, 0x003c,  0, 0 }, /* dsi2_clk */
++    { 0x01d0, 29, 0x00f8,  0, 0 }, /* vcodec_clk */
++    { 0x01d4, 10, 0x00ec, 10, 0 }, /* tv_dac_clk */
++    { 0x01d4, 11, 0x00ec, 12, 0 }, /* hdmi_tv_clk */
++    { 0x01d4, 12, 0x00ec,  0, 0 }, /* mdp_tv_clk */
++    { 0x01d8,  0, 0x0018, 18, 0 }, /* vfe_axi_clk */
++    { 0x01d8,  1, 0x0020, 26, 0 }, /* vpe_axi_clk */
++    { 0x01d8,  2, 0x0020, 24, 0 }, /* rot_axi_clk */
++    { 0x01d8,  3, 0x0018, 19, 0 }, /* vcodec_axi_clk */
++    { 0x01d8,  4, 0x0018, 21, 0 }, /* ijpeg_axi_clk */
++    { 0x01d8,  5, 0x0018, 25, 0 }, /* jpegd_axi_clk */
++    { 0x01d8,  6, 0x0018, 24, 0 }, /* gmem_axi_clk */
++    { 0x01d8,  7, 0x0018, 22, 0 }, /* mmss_imem_axi_clk */
++    { 0x01d8,  8, 0x0018, 23, 0 }, /* mdp_axi_clk */
++    { 0x01d8, 18, 0x0008, 17, 0 }, /* dsi2_m_ahb_clk */
++    { 0x01dc,  4, 0x0008,  3, 0 }, /* gfx3d_ahb_clk */
++    { 0x01dc,  5, 0x0008, 14, 0 }, /* hdmi_m_ahb_clk */
++    { 0x01dc,  6, 0x0008,  4, 0 }, /* hdmi_s_ahb_clk */
++    { 0x01dc,  7, 0x0008, 21, 0 }, /* jpegd_ahb_clk */
++    { 0x01dc,  9, 0x0008,  5, 0 }, /* ijpeg_ahb_clk */
++    { 0x01dc, 10, 0x0008,  6, 0 }, /* mmss_imem_ahb_clk */
++    { 0x01dc, 11, 0x0008, 10, 0 }, /* mdp_ahb_clk */
++    { 0x01dc, 12, 0x0008, 11, 0 }, /* vcodec_ahb_clk */
++    { 0x01dc, 13, 0x0008, 12, 0 }, /* rot_ahb_clk */
++    { 0x01dc, 14, 0x0008, 13, 0 }, /* vfe_ahb_clk */
++    { 0x01dc, 15, 0x0008, 16, 0 }, /* vpe_ahb_clk */
++    { 0x01dc, 16, 0x0008,  7, 0 }, /* csi_ahb_clk */
++    { 0x01dc, 18, 0x0008, 24, 0 }, /* amp_ahb_clk */
++    { 0x01dc, 19, 0x0008,  9, 0 }, /* dsi_m_ahb_clk */
++    { 0x01dc, 20, 0x0008, 22, 0 }, /* dsi2_s_ahb_clk */
++    { 0x01dc, 21, 0x0008, 18, 0 }, /* dsi_s_ahb_clk */
++    { 0x01dc, 22, 0x0008, 15, 0 }, /* smmu_ahb_clk */
++    { 0x01e8,  1, 0x00cc,  0, 0 }, /* dsi1_esc_clk */
++    { 0x01e8,  3, 0x013c,  0, 0 }, /* dsi2_esc_clk */
++    { 0x01e8,  9, 0x0040,  8, 0 }, /* csi0_phy_clk */
++    { 0x01e8, 10, 0x0024,  8, 0 }, /* csi1_phy_clk */
++    { 0x01e8, 13, 0x016c,  0, 0 }, /* mdp_lut_clk */
++    { 0x01e8, 15, 0x0140,  0, 0 }, /* camclk0_clk */
++    { 0x01e8, 16, 0x0154,  0, 0 }, /* camclk1_clk */
++    { 0x01e8, 17, 0x0160,  0, 0 }, /* csiphy0_timer_clk */
++    { 0x01e8, 18, 0x0160,  9, 0 }, /* csiphy1_timer_clk */
++    { 0x01e8, 25, 0x0114, 23, 0 }, /* vcodec_axi_b_clk */
++    { 0x01e8, 26, 0x0114, 25, 0 }, /* vcodec_axi_a_clk */
++    { 0x01e8, 29, 0x022c,  8, 0 }, /* csi2_phy_clk */
++    { 0x01e8, 30, 0x0160, 11, 0 }, /* csiphy2_timer_clk */
++    { 0x01e8, 31, 0x0220,  0, 0 }, /* camclk2_clk */
++    { 0x0240, 15, 0x0178,  0, 0 }, /* vcap_clk */
++    { 0x0240, 20, 0x0244, 12, 0 }, /* vcap_axi_clk */
++    { 0x0240, 23, 0x0248,  1, 0 }, /* vcap_ahb_clk */
++    { 0x0240, 25, 0x0178, 13, 0 }, /* vcap_npl_clk */
++    { 0x0240, 26, 0x0124, 16, 0 }, /* npl_tv_clk */
++    { 0x0240, 27, 0x0124, 14, 0 }, /* rgb_tv_clk */
++    { 0x0240, 30, 0x0244, 25, 0 }, /* gfx3d_axi_clk */
++    { 0x024c,  6, 0x0264,  1, 0 }, /* lvds_clk */
++};
++
++static const QcomClkLock mmcc_locks[] = {
++    { 0x0334, 16 }, /* pll2 */
++    { 0x0350, 16 }, /* pll15 */
++};
++
++/* Extracted from Linux lcc-msm8960.c, lcc_msm8960_clks */
++static const QcomClkBranch lcc_branches[] = {
++    { 0x005c,  0, 0x0054, 11, 1 }, /* pcm_clk_out */
++    { 0x00d4,  0, 0x00cc, 10, 1 }, /* audio_slimbus_clk */
++    { 0x00d4,  1, 0x00cc, 12, 1 }, /* sps_slimbus_clk */
++};
++
++static const QcomClkLock lcc_locks[] = {
++    { 0x0018, 16 }, /* pll4 */
++};
++
++#define QCOM_CLKCTL_CLASS(name, sz)                                     \
++static void name##_class_init(ObjectClass *klass, const void *data)     \
++{                                                                       \
++    QcomClkCtlClass *c = QCOM_CLKCTL_CLASS(klass);                      \
++                                                                        \
++    c->size = sz;                                                       \
++    c->branches = name##_branches;                                      \
++    c->num_branches = ARRAY_SIZE(name##_branches);                      \
++    c->locks = name##_locks;                                            \
++    c->num_locks = ARRAY_SIZE(name##_locks);                            \
++    c->resets = name##_resets;                                          \
++    c->num_resets = ARRAY_SIZE(name##_resets);                          \
++}
++
++QCOM_CLKCTL_CLASS(gcc, 0x4000)
++QCOM_CLKCTL_CLASS(mmcc, 0x1000)
++QCOM_CLKCTL_CLASS(lcc, 0x1000)
++
++static const TypeInfo qcom_clkctl_types[] = {
++    {
++        .name = TYPE_QCOM_CLKCTL,
++        .parent = TYPE_SYS_BUS_DEVICE,
++        .instance_size = sizeof(QcomClkCtlState),
++        .instance_init = qcom_clkctl_init,
++        .instance_finalize = qcom_clkctl_finalize,
++        .class_size = sizeof(QcomClkCtlClass),
++        .class_init = qcom_clkctl_class_init,
++        .abstract = true,
++    }, {
++        .name = TYPE_QCOM_APQ8064_GCC,
++        .parent = TYPE_QCOM_CLKCTL,
++        .class_init = gcc_class_init,
++    }, {
++        .name = TYPE_QCOM_APQ8064_MMCC,
++        .parent = TYPE_QCOM_CLKCTL,
++        .class_init = mmcc_class_init,
++    }, {
++        .name = TYPE_QCOM_APQ8064_LCC,
++        .parent = TYPE_QCOM_CLKCTL,
++        .class_init = lcc_class_init,
++    },
++};
++
++DEFINE_TYPES(qcom_clkctl_types)
+diff --git a/include/hw/misc/qcom_apq8064_clk.h b/include/hw/misc/qcom_apq8064_clk.h
+new file mode 100644
+index 0000000..53e88b2
+--- /dev/null
++++ b/include/hw/misc/qcom_apq8064_clk.h
+@@ -0,0 +1,30 @@
++/*
++ * Qualcomm APQ8064 clock controllers (GCC, MMCC, LCC)
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_MISC_QCOM_APQ8064_CLK_H
++#define HW_MISC_QCOM_APQ8064_CLK_H
++
++#include "hw/core/sysbus.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_CLKCTL "qcom-clkctl"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomClkCtlState, QCOM_CLKCTL)
++
++#define TYPE_QCOM_APQ8064_GCC   "qcom-apq8064-gcc"
++#define TYPE_QCOM_APQ8064_MMCC  "qcom-apq8064-mmcc"
++#define TYPE_QCOM_APQ8064_LCC   "qcom-apq8064-lcc"
++
++struct QcomClkCtlState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    uint32_t num_regs;
++    uint32_t *regs;
++};
++
++#endif /* HW_MISC_QCOM_APQ8064_CLK_H */

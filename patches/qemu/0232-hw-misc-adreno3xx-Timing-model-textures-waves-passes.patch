@@ -1,0 +1,309 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 21:22:48 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Timing model: textures, waves, passes,
+ varyings
+
+Refinements from running the GPU workbench's a320 timing probe in the
+emulator (-icount, speed=device) against a Nexus 7's medians:
+
+- Textures minified without mipmaps miss the texture cache: 10 ns a
+  pixel at 4:1, at 16:1 still 10 with nearest and 40 with linear
+  filtering, less for small texels, compressed blocks as if four times
+  smaller; reads of a mip level past the first are as cheap as small
+  texels.  The model charged 1:1 costs for all of them.
+- The SP pays for an instruction per wave (16 threads) that runs it:
+  pixels that diverge pay for both sides of a branch, a band of rows
+  for one (the device: 32.1 against 16.8 ns a pixel).
+- Vertices and binning: each triangle costs its binning time and each
+  vertex its shader's (as compiled) once a pass, each bin of a GMEM
+  pass paying its share; the vertex cache's reuse across identical
+  draws had hidden them (culled triangles cost 0 instead of 11 ns).
+- The first vec4 varying is interpolated for free.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c     | 50 ++++++++++++++++++--------------
+ hw/misc/adreno3xx_internal.h |  4 +++
+ hw/misc/adreno3xx_ir3.c      | 32 ++++++++++++++++++++-
+ hw/misc/adreno3xx_tex.c      | 55 +++++++++++++++++++++++++++++++-----
+ 4 files changed, 112 insertions(+), 29 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 13d3e18..a0220ee 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -87,7 +87,6 @@ typedef struct A3xxJob {
+     A3xxTri *tris;
+     uint32_t ntris, tcap;
+     bool timing;            /* count the work for the timing model */
+-    bool vs_ran;            /* the vertex shader ran (no cached results) */
+     uint32_t tri_in;        /* triangles assembled, before culling */
+ 
+     /* fragment stage */
+@@ -1392,7 +1391,8 @@ static double fs_time(const double *c, int npix)
+     double alu = c[IR3C_ALU] * A3XX_T_ALU + c[IR3C_MAD] * A3XX_T_MAD +
+                  c[IR3C_ALU_HALF] * A3XX_T_ALU_HALF +
+                  c[IR3C_MAD_HALF] * A3XX_T_MAD_HALF +
+-                 c[IR3C_NOP] * A3XX_T_NOP + c[IR3C_VARY] * A3XX_T_VARY +
++                 c[IR3C_NOP] * A3XX_T_NOP +
++                 MAX(c[IR3C_VARY] - 4.0 * npix, 0) * A3XX_T_VARY +
+                  c[IR3C_MEM] * A3XX_T_MEM + c[IR3C_BRANCH] * A3XX_T_BRANCH;
+     double sfu = c[IR3C_SFU] * A3XX_T_SFU;
+     double t = MAX(npix * A3XX_T_FILL, alu);
+@@ -1747,25 +1747,13 @@ static void vs_chunk(A3xxJob *j, A3xxWorker *w, int chunk)
+         .quad = false,
+         .pvt_base = R(g, REG_SP_VS_PVT_MEM_ADDR) & ~31u,
+         .texcache = w->texcache,
+-        .cost = j->timing ? w->cost : NULL,
+     };
+ 
+     for (uint32_t k = 0; k < n; k++) {
+         fetch_vertex(g, &w->mem, &w->vs_th[k], j->uidx[first + k],
+                      j->uinst[first + k], first + k);
+     }
+-    if (j->timing) {
+-        double *c = w->cost;
+-
+-        memset(c, 0, sizeof(w->cost));
+-        ir3_run(&env, j->vs, w->vs_th, n);
+-        w->dev_ns += n * A3XX_T_VERTEX + A3XX_T_VERTEX_ALU *
+-                     (c[IR3C_ALU] + c[IR3C_ALU_HALF] + c[IR3C_MAD] +
+-                      c[IR3C_MAD_HALF] + 4 * c[IR3C_SFU]) +
+-                     A3XX_T_VERTEX_MEM * c[IR3C_MEM];
+-    } else {
+-        ir3_run(&env, j->vs, w->vs_th, n);
+-    }
++    ir3_run(&env, j->vs, w->vs_th, n);
+     for (uint32_t k = 0; k < n; k++) {
+         A3xxVert *v = &j->verts[first + k];
+ 
+@@ -2562,7 +2550,6 @@ static void draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         j->nverts = j->nuniq;
+         key = vs->stores ? 0 : vs_key(g, j, dp, minidx, maxidx);
+         if (!vcache_get(d, j, key)) {
+-            j->vs_ran = true;
+             j->phase = PHASE_VS;
+             j->nchunks = DIV_ROUND_UP(j->nuniq, VS_BATCH);
+             j->next_chunk = 0;
+@@ -2754,9 +2741,10 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+         draw(g, dp);
+         return;
+     }
+-    j->vs_ran = false;
+     j->tri_in = 0;
+     j->ntris = 0;
++    j->nuniq = 0;
++    j->vs = NULL;
+     for (int i = 0; i <= MAX_WORKERS; i++) {
+         d->workers[i].dev_ns = 0;
+     }
+@@ -2764,10 +2752,30 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     if (((R(g, REG_RB_MODE_CONTROL) >> 8) & 7) == RB_TILING_PASS) {
+         return;         /* the binning pass: in the triangles' cost */
+     }
+-    ns = A3XX_T_DRAW + j->ntris * A3XX_T_TRI_VISIBLE;
+-    if (j->vs_ran && j->tri_in > j->ntris) {
+-        /* culled (or outside the bin) once, when the vertices ran */
+-        ns += (j->tri_in - j->ntris) * A3XX_T_TRI_CULLED;
++    /*
++     * Vertices and the binning of triangles happen once a pass: each bin
++     * of a GMEM pass pays its share.  Triangles in a bin then cost the
++     * rest of a visible one's time.
++     */
++    {
++        uint32_t stl = R(g, REG_GRAS_SC_SCREEN_SCISSOR_TL);
++        uint32_t sbr = R(g, REG_GRAS_SC_SCREEN_SCISSOR_BR);
++        double sw = (int)(sbr & 0x7fff) - (int)(stl & 0x7fff) + 1;
++        double sh = (int)((sbr >> 16) & 0x7fff) -
++                    (int)((stl >> 16) & 0x7fff) + 1;
++        double share = 1;
++
++        if (sw > 0 && sh > 0 && j->sx1 > j->sx0 && j->sy1 > j->sy0) {
++            share = MIN((double)(j->sx1 - j->sx0) * (j->sy1 - j->sy0) /
++                        (sw * sh), 1.0);
++        }
++        ns = A3XX_T_DRAW + share * j->tri_in * A3XX_T_TRI_CULLED +
++             j->ntris * (A3XX_T_TRI_VISIBLE - A3XX_T_TRI_CULLED);
++        if (j->vs) {
++            ns += share * j->nuniq * (A3XX_T_VERTEX +
++                                      A3XX_T_VERTEX_ALU * j->vs->t_slots +
++                                      A3XX_T_VERTEX_MEM * j->vs->t_mem);
++        }
+     }
+     for (int i = 0; i <= MAX_WORKERS; i++) {
+         ns += d->workers[i].dev_ns;
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 4b4ebe3..f21a8ed 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -458,6 +458,8 @@ typedef struct Ir3Program {
+     Ir3Op *ops;
+     bool bad;               /* contains undecodable instructions */
+     bool stores;            /* writes memory (stg/stp/stl) */
++    /* timing model: ALU slots (a transcendental 4), memory loads */
++    float t_slots, t_mem;
+ } Ir3Program;
+ 
+ #define IR3_NREGS 256       /* r0.x .. r63.w, also hr0.x .. hr63.w */
+@@ -687,6 +689,8 @@ typedef struct A3xxGpu {
+ #define A3XX_T_TEX_32           0.57
+ #define A3XX_T_TEX_64           1.1
+ #define A3XX_T_TEX_128          2.2
++#define A3XX_T_MIN_4X           9.9     /* minified 4:1, no mipmaps */
++#define A3XX_T_MIN_16X          39.7
+ #define A3XX_T_VERTEX           3.0
+ #define A3XX_T_VERTEX_ALU       0.020
+ #define A3XX_T_VERTEX_MEM       3.5
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 5870076..1e34d9d 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -591,6 +591,7 @@ Ir3Program *ir3_program_get(A3xxGpu *g, int stage)
+     p->ops = g_new0(Ir3Op, len);
+     p->bad = false;
+     p->stores = false;
++    p->t_slots = p->t_mem = 0;
+     for (uint32_t i = 0; i < len; i++) {
+         if (!ir3_decode(src[2 * i], src[2 * i + 1], &p->ops[i])) {
+             qemu_log_mask(LOG_UNIMP, "adreno3xx: %s shader instruction %u "
+@@ -602,6 +603,13 @@ Ir3Program *ir3_program_get(A3xxGpu *g, int stage)
+                                    p->ops[i].opc == 5 || p->ops[i].opc == 11)) {
+             p->stores = true;
+         }
++        if (p->ops[i].cat >= 1 && p->ops[i].cat <= 3) {
++            p->t_slots += p->ops[i].repeat + 1;
++        } else if (p->ops[i].cat == 4) {
++            p->t_slots += 4 * (p->ops[i].repeat + 1);
++        } else if (p->ops[i].cat == 6) {
++            p->t_mem += 1;
++        }
+     }
+     if (g->debug & A3XX_DBG_SHADER) {
+         char buf[160];
+@@ -1903,6 +1911,28 @@ static void exec_cat6(Ir3Env *env, Ir3Thread *t, int tid, const Ir3Op *op)
+ #define IR3_STEP_LIMIT 4000000
+ 
+ /* the timing model's count of what ran: slots of each kind, per thread */
++/*
++ * The SP runs threads in waves (16 here): a wave pays for an instruction
++ * when any of its threads runs it, so diverging pixels pay for both sides
++ * of a branch and coherent ones (a band of rows) for one.
++ */
++static int ir3_wave_threads(const uint8_t *mask, int n)
++{
++    int k = 0;
++
++    for (int w = 0; w < n; w += 16) {
++        int e = MIN(w + 16, n);
++
++        for (int i = w; i < e; i++) {
++            if (mask[i]) {
++                k += e - w;
++                break;
++            }
++        }
++    }
++    return k;
++}
++
+ static void ir3_count(Ir3Env *env, const Ir3Op *op, int nact)
+ {
+     int kind;
+@@ -1983,7 +2013,7 @@ void ir3_run(Ir3Env *env, const Ir3Program *prog, Ir3Thread *th, int n)
+         }
+         op = &prog->ops[pc];
+         if (env->cost) {
+-            ir3_count(env, op, nact);
++            ir3_count(env, op, ir3_wave_threads(mask, n));
+         }
+ 
+         switch (op->cat) {
+diff --git a/hw/misc/adreno3xx_tex.c b/hw/misc/adreno3xx_tex.c
+index 60a9306..2fc1d25 100644
+--- a/hw/misc/adreno3xx_tex.c
++++ b/hw/misc/adreno3xx_tex.c
+@@ -1793,6 +1793,47 @@ static void sample_level_r(Ir3Env *env, const TexView *v,
+     }
+ }
+ 
++/*
++ * The timing model's cost of a read, ns a pixel on a Nexus 7: by texel
++ * size at 1:1; a mip level past the first is cheap (its texels are near
++ * each other); minified without mipmaps it misses the texture cache:
++ * 10 ns a pixel at 4:1, at 16:1 still 10 with nearest and 40 with linear
++ * filtering, less for small texels; compressed blocks behave like a
++ * texture four times smaller.
++ */
++static void tex_cost(Ir3Env *env, const TexView *v, float lambda, bool lin)
++{
++    int bpt = v->tf.bw > 1 ? 4 : v->tf.cpp;
++    float r, f4, ns;
++
++    if (lambda >= 1 && v->levels > 1) {
++        env->cost[IR3C_TEX] += A3XX_T_TEX;
++        return;
++    }
++    env->cost[IR3C_TEX] += v->tf.bw > 1 || bpt <= 2 ? A3XX_T_TEX :
++                           bpt <= 4 ? A3XX_T_TEX_32 :
++                           bpt <= 8 ? A3XX_T_TEX_64 : A3XX_T_TEX_128;
++    if (lambda <= 0 || v->levels > 1) {
++        return;
++    }
++    r = exp2f(MIN(lambda, 8.0f)) / (v->tf.bw > 1 ? 4 : 1);
++    if (r <= 1.2f) {
++        return;
++    }
++    f4 = bpt >= 8 ? (lin ? 2.0f : 1.0f) : bpt >= 4 ? 1.0f :
++         bpt >= 2 ? 0.5f : 0.3f;
++    if (r <= 4) {
++        ns = A3XX_T_MIN_4X * f4 * (r - 1) / 3;
++    } else {
++        float hi = lin ? A3XX_T_MIN_16X * (bpt <= 1 ? 0.5f : 1.0f)
++                       : A3XX_T_MIN_4X;
++
++        ns = A3XX_T_MIN_4X * f4 +
++             (hi - A3XX_T_MIN_4X * f4) * (MIN(r, 16.0f) - 4) / 12;
++    }
++    env->cost[IR3C_TEX] += ns;
++}
++
+ static int cube_face(const float *c, float *s, float *t, float *ma)
+ {
+     float x = c[0], y = c[1], z = c[2];
+@@ -1855,13 +1896,6 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     if (!tex_view(env, tex, &v)) {
+         goto swizzle;
+     }
+-    if (env->cost) {
+-        int bpt = v.tf.bw > 1 ? 0 : v.tf.cpp;   /* compressed: the cheapest */
+-
+-        env->cost[IR3C_TEX] += bpt <= 2 ? A3XX_T_TEX : bpt <= 4 ?
+-                               A3XX_T_TEX_32 : bpt <= 8 ? A3XX_T_TEX_64 :
+-                               A3XX_T_TEX_128;
+-    }
+     {
+         uint32_t si = ((env->tex_offset_reg & 0xff) + samp) % A3XX_MAX_TEX;
+         ss.s0 = env->st->samp[si][0];
+@@ -1901,6 +1935,10 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     if (lod_mode == 4) {
+         /* integer fetch: texel coordinates, level from lod */
+         int l = MIN(MAX((int)lod_val, 0), v.levels - 1);
++
++        if (env->cost) {
++            tex_cost(env, &v, 0, false);
++        }
+         fetch(env, &v, l, (int)coord[0] + offs[0],
+               ncoord > 1 ? (int)coord[1] + offs[1] : 0, z, res, ires);
+         goto swizzle;
+@@ -1925,6 +1963,9 @@ void a3xx_sample(Ir3Env *env, int tex, int samp, const float *coord,
+     }
+     lambda = MIN(MAX(lambda, minl), maxl);
+ 
++    if (env->cost) {
++        tex_cost(env, &v, lambda, min_lin);
++    }
+     if (lambda <= 0 || v.levels <= 1) {
+         bool lin = lambda <= 0 ? mag_lin : min_lin;
+         int l = 0;

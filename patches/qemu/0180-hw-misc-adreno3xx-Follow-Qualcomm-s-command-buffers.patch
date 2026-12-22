@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 07:01:49 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Follow Qualcomm's command buffers
+
+Three things the stock KGSL and GLES driver of Android 4.3 do that the
+CP model did not handle:
+
+ - Packets span indirect buffers.  The driver cuts its command buffers
+   into IBs at any dword, so a packet that does not fit in one IB
+   continues in the next IB of the same level.  The model dropped the
+   tail and lost sync, then took state words for IB addresses and read
+   CPU virtual addresses through the IOMMU (millions of faults).
+ - IB packets in an IB2 chain further IB2s; there are only two levels.
+ - The CP may need the BQL to finish a packet: the driver switches
+   pagetables by writing IOMMU registers through the GPU, an MMIO access.
+   Waiting for the CP with the BQL held (GPU reset, power collapse)
+   deadlocked.  Let the BQL go while waiting.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx.c          | 153 ++++++++++++++++++++++++-----------
+ hw/misc/adreno3xx_internal.h |   9 +++
+ 2 files changed, 114 insertions(+), 48 deletions(-)
+
+diff --git a/hw/misc/adreno3xx.c b/hw/misc/adreno3xx.c
+index 584d334..154e44b 100644
+--- a/hw/misc/adreno3xx.c
++++ b/hw/misc/adreno3xx.c
+@@ -477,14 +477,13 @@ static const MemoryRegionOps a3xx_mmio_ops = {
+ /* ------------------------------------------------------------------ */
+ /* Command processor                                                   */
+ 
+-#define A3XX_IB_DEPTH 4
+-
+ typedef struct A3xxStream {
+     const uint32_t *buf;    /* host copy of an IB, or NULL for the ring */
+     uint32_t len;           /* dwords */
+     uint32_t pos;
+     uint32_t gpuaddr;
+     int level;              /* 0 ring, 1 IB1, 2 IB2 */
++    int depth;              /* IB packets followed to get here */
+ } A3xxStream;
+ 
+ static bool a3xx_cp_running(A3xxGpu *g)
+@@ -516,13 +515,18 @@ static void a3xx_cp_unimpl(A3xxGpu *g, const char *what, uint32_t op)
+ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st);
+ static void a3xx_write_rptr_shadow(A3xxGpu *g);
+ 
++/*
++ * The CP has two IB levels.  An IB packet in an IB2 starts another IB2
++ * (Qualcomm's driver chains its state buffers that way).
++ */
+ static void a3xx_exec_ib(A3xxGpu *g, uint32_t addr, uint32_t dwords,
+-                         int level)
++                         A3xxStream *parent)
+ {
+     A3xxStream st = { 0 };
+     uint32_t *buf;
++    int level = MIN(parent->level + 1, 2);
+ 
+-    if (level >= A3XX_IB_DEPTH) {
++    if (parent->depth >= 64) {
+         qemu_log_mask(LOG_GUEST_ERROR, "adreno3xx: IBs nested too deep\n");
+         return;
+     }
+@@ -553,6 +557,7 @@ static void a3xx_exec_ib(A3xxGpu *g, uint32_t addr, uint32_t dwords,
+     st.len = dwords;
+     st.gpuaddr = addr;
+     st.level = level;
++    st.depth = parent->depth + 1;
+     a3xx_exec_stream(g, &st);
+     g_free(buf);
+ }
+@@ -792,14 +797,14 @@ static void a3xx_exec_type3(A3xxGpu *g, A3xxStream *st, uint32_t op,
+     case CP_INDIRECT_BUFFER_PFE:
+     case CP_INDIRECT_BUFFER_CHAIN:
+         if (count >= 2) {
+-            a3xx_exec_ib(g, p[0], p[1], st->level + 1);
++            a3xx_exec_ib(g, p[0], p[1], st);
+         }
+         break;
+     case CP_COND_INDIRECT_BUFFER_PFD:
+     case CP_COND_INDIRECT_BUFFER_PFE:
+         /* addr, value, ib addr, ib size: run if *addr == value */
+         if (count >= 4 && a3xx_rd32(&g->cp_mem, p[0]) == p[1]) {
+-            a3xx_exec_ib(g, p[2], p[3], st->level + 1);
++            a3xx_exec_ib(g, p[2], p[3], st);
+         }
+         break;
+     case CP_DRAW_INDX:
+@@ -1063,8 +1068,71 @@ static void a3xx_write_rptr_shadow(A3xxGpu *g)
+     }
+ }
+ 
++static void a3xx_exec_packet(A3xxGpu *g, A3xxStream *st, uint32_t hdr,
++                             const uint32_t *p, uint32_t count)
++{
++    switch (hdr >> 30) {
++    case 0: {                                   /* type 0: registers */
++        uint32_t reg = hdr & 0x7fff;
++        bool one = hdr & 0x8000;
++
++        for (uint32_t i = 0; i < count; i++) {
++            a3xx_cp_reg_write(g, one ? reg : reg + i, p[i]);
++        }
++        break;
++    }
++    case 1:                                     /* type 1: two registers */
++        a3xx_cp_reg_write(g, hdr & 0x7ff, p[0]);
++        a3xx_cp_reg_write(g, (hdr >> 11) & 0x7ff, p[1]);
++        break;
++    case 2:                                     /* type 2: no-op */
++        break;
++    default: {
++        uint32_t op = (hdr >> 8) & 0xff;
++
++        trace_adreno3xx_pm4(st->level, op, count);
++        a3xx_exec_type3(g, st, op, p, count);
++        break;
++    }
++    }
++}
++
++static uint32_t a3xx_packet_dwords(uint32_t hdr)
++{
++    switch (hdr >> 30) {
++    case 0:
++    case 3:
++        return ((hdr >> 16) & 0x3fff) + 1;
++    case 1:
++        return 2;
++    default:
++        return 0;
++    }
++}
++
++/*
++ * The CP reads indirect buffers as one stream of dwords per level: a
++ * packet that does not fit in an IB continues in the next IB of the same
++ * level.  Qualcomm's driver relies on that: it cuts its command buffers
++ * into IBs at arbitrary dwords.
++ */
+ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st)
+ {
++    A3xxCarry *c = st->buf ? &g->carry[MIN(st->level, A3XX_IB_LEVELS - 1)]
++                           : NULL;
++
++    if (c && c->need) {
++        uint32_t n = MIN(c->need - c->have, st->len - st->pos);
++
++        memcpy(c->data + c->have, st->buf + st->pos, n * 4);
++        c->have += n;
++        st->pos += n;
++        if (c->have < c->need) {
++            return;
++        }
++        c->need = 0;
++        a3xx_exec_packet(g, st, c->hdr, c->data, c->have);
++    }
+     while (st->pos < st->len) {
+         uint32_t hdr, count;
+         g_autofree uint32_t *tmp = NULL;
+@@ -1075,48 +1143,22 @@ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st)
+         }
+         hdr = st->buf ? st->buf[st->pos] : a3xx_ring_dword(g, st->pos);
+         st->pos++;
+-
+-        switch (hdr >> 30) {
+-        case 0: {                               /* type 0: registers */
+-            uint32_t reg = hdr & 0x7fff;
+-            bool one = hdr & 0x8000;
+-
+-            count = ((hdr >> 16) & 0x3fff) + 1;
+-            p = a3xx_payload(g, st, count, &tmp);
+-            if (!p) {
+-                return;
+-            }
+-            for (uint32_t i = 0; i < count; i++) {
+-                a3xx_cp_reg_write(g, one ? reg : reg + i, p[i]);
+-            }
+-            st->pos += count;
+-            break;
+-        }
+-        case 1:                                 /* type 1: two registers */
+-            p = a3xx_payload(g, st, 2, &tmp);
+-            if (!p) {
+-                return;
+-            }
+-            a3xx_cp_reg_write(g, hdr & 0x7ff, p[0]);
+-            a3xx_cp_reg_write(g, (hdr >> 11) & 0x7ff, p[1]);
+-            st->pos += 2;
+-            break;
+-        case 2:                                 /* type 2: no-op */
+-            break;
+-        case 3: {
+-            uint32_t op = (hdr >> 8) & 0xff;
+-
+-            count = ((hdr >> 16) & 0x3fff) + 1;
+-            p = a3xx_payload(g, st, count, &tmp);
+-            if (!p) {
+-                return;
+-            }
+-            trace_adreno3xx_pm4(st->level, op, count);
+-            st->pos += count;
+-            a3xx_exec_type3(g, st, op, p, count);
+-            break;
++        count = a3xx_packet_dwords(hdr);
++        if (c && st->pos + count > st->len) {
++            /* the rest of this packet comes with the next IB */
++            c->hdr = hdr;
++            c->need = count;
++            c->have = st->len - st->pos;
++            memcpy(c->data, st->buf + st->pos, c->have * 4);
++            st->pos = st->len;
++            return;
+         }
++        p = count ? a3xx_payload(g, st, count, &tmp) : NULL;
++        if (count && !p) {
++            return;
+         }
++        st->pos += count;
++        a3xx_exec_packet(g, st, hdr, p, count);
+         if (!st->buf) {
+             /* the ring: publish progress after each packet */
+             qatomic_set(&g->rptr, st->pos % a3xx_ring_size(g));
+@@ -1125,7 +1167,6 @@ static void a3xx_exec_stream(A3xxGpu *g, A3xxStream *st)
+     }
+ }
+ 
+-
+ static void *a3xx_cp_thread(void *opaque)
+ {
+     A3xxGpu *g = opaque;
+@@ -1200,14 +1241,27 @@ static void a3xx_cp_kick(A3xxGpu *g)
+     qemu_mutex_unlock(&g->lock);
+ }
+ 
+-/* Wait for the CP to go idle (it is stopped by the caller) */
++/*
++ * Wait for the CP to go idle (it is stopped by the caller).  The CP may
++ * need the BQL to finish its packet: a write through the IOMMU to device
++ * registers (Qualcomm's driver switches pagetables that way) is an MMIO
++ * access.  So the BQL is let go while waiting.
++ */
+ static void a3xx_cp_wait_idle(A3xxGpu *g)
+ {
++    bool bql = bql_locked();
++
++    if (bql) {
++        bql_unlock();
++    }
+     qemu_mutex_lock(&g->lock);
+     while (g->cp_busy) {
+         qemu_cond_wait(&g->idle_cond, &g->lock);
+     }
+     qemu_mutex_unlock(&g->lock);
++    if (bql) {
++        bql_lock();
++    }
+ }
+ 
+ static void a3xx_cp_reset(A3xxGpu *g)
+@@ -1227,6 +1281,9 @@ static void a3xx_cp_reset(A3xxGpu *g)
+     g->regs[REG_CP_RB_WPTR] = 0;
+     g->regs[REG_CP_ME_CNTL] = saved_halt;
+     g->protected_mode = false;
++    for (int i = 0; i < A3XX_IB_LEVELS; i++) {
++        g->carry[i].need = 0;
++    }
+     qemu_mutex_unlock(&g->lock);
+     trace_adreno3xx_reset();
+ }
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index efdea11..19c5611 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -567,6 +567,14 @@ void a3xx_event_zpass(struct A3xxGpu *g);
+ /* Whole GPU                                                           */
+ 
+ #define A3XX_PROG_CACHE 64
++#define A3XX_IB_LEVELS 3     /* ring, IB1, IB2 */
++
++/* a packet split between two indirect buffers */
++typedef struct A3xxCarry {
++    uint32_t hdr;
++    uint32_t need, have;        /* payload dwords */
++    uint32_t data[0x4000];
++} A3xxCarry;
+ 
+ typedef struct A3xxGpu {
+     Adreno3xxState *s;
+@@ -589,6 +597,7 @@ typedef struct A3xxGpu {
+     uint32_t rptr;          /* dwords */
+     uint32_t wptr;
+     bool protected_mode;
++    A3xxCarry carry[A3XX_IB_LEVELS];
+     A3xxMem cp_mem;
+     QEMUBH *irq_bh;
+     uint32_t pending_irq;   /* raised by the CP thread */

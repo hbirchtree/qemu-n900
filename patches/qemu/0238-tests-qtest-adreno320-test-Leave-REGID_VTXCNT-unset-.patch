@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?H=C3=A5vard=20Bjerke?= <h0wy36@gmail.com>
+Date: Tue, 22 Dec 2026 22:49:30 +0100
+Subject: [PATCH] tests/qtest/adreno320-test: Leave REGID_VTXCNT unset, as Mesa
+ does
+
+Since the model writes the vertex's number into the register that
+VFD_VS_THREADING_THRESHOLD bits 8-15 name (REGID_VTXCNT), and with
+VFD_CONTROL_1 bit 7 clear fetches the vertex index as data, the draw
+test's register left at its reset value of 0 named r0.x: the index and
+the vertex number replaced the position, and nothing was drawn.  Write
+the register as Mesa does, with "none" (0xfc) there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ tests/qtest/adreno320-test.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/tests/qtest/adreno320-test.c b/tests/qtest/adreno320-test.c
+index f6f4de2..6998704 100644
+--- a/tests/qtest/adreno320-test.c
++++ b/tests/qtest/adreno320-test.c
+@@ -163,6 +163,8 @@ static void test_draw(void)
+     reg(0x2247, VBUF);                          /* VFD_FETCH_INSTR_1(0) */
+     reg(0x2266, 0xf | (3 << 6) | (16 << 24) | (1u << 29));
+     reg(0x2245, 0);                             /* VFD_INDEX_OFFSET */
++    reg(0x227e, 15 | (0xfc << 8));              /* VFD_VS_THREADING_THRESHOLD:
++                                                 * no REGID_VTXCNT, as Mesa */
+     /* window coordinates straight from the shader */
+     reg(0x2040, (1 << 16) | (1 << 20) | (1 << 21));
+     reg(0x2079, 0);                             /* window scissor */

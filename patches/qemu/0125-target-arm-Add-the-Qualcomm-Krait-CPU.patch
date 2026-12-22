@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 23:52:21 +0100
+Subject: [PATCH] target/arm: Add the Qualcomm Krait CPU
+
+Krait is Qualcomm's own ARMv7 core (Krait 300 in the Snapdragon S4 Pro,
+APQ8064).  Model it as a variant of the Cortex-A15: Krait's MIDR
+(0x511f06f0, as a Nexus 7 2013 reports it), no virtualization
+extensions or generic timer (the SoCs have their own timers), 16 KiB L1
+and 2 MiB L2 caches, and the implementation defined registers Linux
+uses:
+
+ - the L2 indirect register window (L2CPSELR/L2CPDR, p15 3 c15 c0 6/7)
+   behind the Krait clock muxes, keeping written values per core;
+ - the PMU event region registers PMRESR0-2 and PMxEVNCTCR (p15 c9 c15),
+   and the VeNum PMU register VPMRESR0, a VFP system register (VMRS/VMSR
+   reg 11) gated by a new ARM_FEATURE_KRAIT_VENUM;
+ - RAZ/WI for the rest of the c15 space.
+
+Krait implements SDIV/UDIV and VFPv4 fused multiply-add without saying
+so in its ID registers; QEMU decodes by the ID registers, so this model
+keeps the Cortex-A15 values there.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ target/arm/cpu.h               |   8 +++
+ target/arm/tcg/cpu32.c         | 107 +++++++++++++++++++++++++++++++++
+ target/arm/tcg/translate-vfp.c |   7 +++
+ 3 files changed, 122 insertions(+)
+
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index c0492c8..a8d9e6b 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -507,6 +507,11 @@ typedef struct CPUArchState {
+         uint32_t c15_diagnostic; /* diagnostic register */
+         uint32_t c15_power_diagnostic;
+         uint32_t c15_power_control; /* power control */
++        /* Qualcomm Krait implementation defined registers */
++        uint32_t krait_pmresr[3];   /* PMU event region selection */
++        uint32_t krait_l2cpselr;    /* L2 indirect register select */
++        uint32_t krait_l2_addr[16]; /* L2 indirect registers written */
++        uint32_t krait_l2_val[16];
+         uint64_t dbgbvr[16]; /* breakpoint value registers */
+         uint64_t dbgbcr[16]; /* breakpoint control registers */
+         uint64_t dbgwvr[16]; /* watchpoint value registers */
+@@ -1950,6 +1955,8 @@ enum arm_cpu_mode {
+ #define ARM_VFP_FPEXC   8
+ #define ARM_VFP_FPINST  9
+ #define ARM_VFP_FPINST2 10
++/* Qualcomm Krait VeNum PMU event selection; with ARM_FEATURE_KRAIT_VENUM */
++#define ARM_VFP_KRAIT_VPMRESR0 11
+ /* These ones are M-profile only */
+ #define ARM_VFP_FPSCR_NZCVQC 2
+ #define ARM_VFP_VPR 12
+@@ -2177,6 +2184,7 @@ enum arm_features {
+      * CPU types added in future.
+      */
+     ARM_FEATURE_BACKCOMPAT_CNTFRQ, /* 62.5MHz timer default */
++    ARM_FEATURE_KRAIT_VENUM, /* Qualcomm Krait VFP system register VPMRESR0 */
+ };
+ 
+ static inline int arm_feature(const CPUARMState *env, int feature)
+diff --git a/target/arm/tcg/cpu32.c b/target/arm/tcg/cpu32.c
+index c49265e..6c65cae 100644
+--- a/target/arm/tcg/cpu32.c
++++ b/target/arm/tcg/cpu32.c
+@@ -479,6 +479,112 @@ static void cortex_a15_initfn(Object *obj)
+     define_arm_cp_regs(cpu, cortexa15_cp_reginfo);
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++/*
++ * Qualcomm Krait: the L2 cache controller and the clock muxes next to it
++ * are reached through an indirect window, L2CPSELR selecting a register
++ * and L2CPDR reading or writing it.  Keep what Linux writes so that its
++ * read-modify-write sequences see their own values; anything never written
++ * reads as zero.
++ */
++static int krait_l2_slot(CPUARMState *env, uint32_t addr, bool alloc)
++{
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(env->cp15.krait_l2_addr); i++) {
++        if (env->cp15.krait_l2_addr[i] == addr + 1) {
++            return i;
++        }
++    }
++    if (!alloc) {
++        return -1;
++    }
++    for (i = 0; i < ARRAY_SIZE(env->cp15.krait_l2_addr); i++) {
++        if (env->cp15.krait_l2_addr[i] == 0) {
++            env->cp15.krait_l2_addr[i] = addr + 1;
++            return i;
++        }
++    }
++    return -1;
++}
++
++static uint64_t krait_l2cpdr_read(CPUARMState *env, const ARMCPRegInfo *ri)
++{
++    int i = krait_l2_slot(env, env->cp15.krait_l2cpselr, false);
++
++    return i < 0 ? 0 : env->cp15.krait_l2_val[i];
++}
++
++static void krait_l2cpdr_write(CPUARMState *env, const ARMCPRegInfo *ri,
++                               uint64_t value)
++{
++    int i = krait_l2_slot(env, env->cp15.krait_l2cpselr, true);
++
++    if (i >= 0) {
++        env->cp15.krait_l2_val[i] = value;
++    }
++}
++#endif
++
++static const ARMCPRegInfo krait_cp_reginfo[] = {
++    /* Everything else in the implementation defined c15 space is RAZ/WI */
++    { .name = "C15_IMPDEF", .cp = 15, .crn = 15,
++      .crm = CP_ANY, .opc1 = CP_ANY, .opc2 = CP_ANY,
++      .access = PL1_RW,
++      .type = ARM_CP_CONST | ARM_CP_NO_RAW | ARM_CP_OVERRIDE,
++      .resetvalue = 0 },
++#ifndef CONFIG_USER_ONLY
++    { .name = "L2CPSELR", .cp = 15, .crn = 15, .crm = 0, .opc1 = 3, .opc2 = 6,
++      .access = PL1_RW, .type = ARM_CP_NO_RAW,
++      .fieldoffset = offsetof(CPUARMState, cp15.krait_l2cpselr) },
++    { .name = "L2CPDR", .cp = 15, .crn = 15, .crm = 0, .opc1 = 3, .opc2 = 7,
++      .access = PL1_RW, .type = ARM_CP_NO_RAW,
++      .readfn = krait_l2cpdr_read, .writefn = krait_l2cpdr_write },
++#endif
++    /* PMU event region selection, and the per-counter event control */
++    { .name = "PMRESR0", .cp = 15, .crn = 9, .crm = 15, .opc1 = 1, .opc2 = 0,
++      .access = PL1_RW, .resetvalue = 0,
++      .fieldoffset = offsetof(CPUARMState, cp15.krait_pmresr[0]) },
++    { .name = "PMRESR1", .cp = 15, .crn = 9, .crm = 15, .opc1 = 1, .opc2 = 1,
++      .access = PL1_RW, .resetvalue = 0,
++      .fieldoffset = offsetof(CPUARMState, cp15.krait_pmresr[1]) },
++    { .name = "PMRESR2", .cp = 15, .crn = 9, .crm = 15, .opc1 = 1, .opc2 = 2,
++      .access = PL1_RW, .resetvalue = 0,
++      .fieldoffset = offsetof(CPUARMState, cp15.krait_pmresr[2]) },
++    { .name = "PMXEVNCTCR", .cp = 15, .crn = 9, .crm = 15, .opc1 = 0, .opc2 = 0,
++      .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
++};
++
++/*
++ * Qualcomm Krait 300, as in the Snapdragon S4 Pro (APQ8064).  Krait is
++ * Qualcomm's own ARMv7 core; for emulation it behaves like a Cortex-A15
++ * without the virtualization extensions and generic timer (the SoC has
++ * its own timers), with Qualcomm's implementation defined registers.
++ * Krait advertises neither SDIV/UDIV nor VFPv4 fused multiply in its ID
++ * registers although it implements both (Linux knows); here the ID
++ * registers say so, because QEMU decodes by them.
++ */
++static void krait_initfn(Object *obj)
++{
++    ARMCPU *cpu = ARM_CPU(obj);
++    ARMISARegisters *isar = &cpu->isar;
++
++    cortex_a15_initfn(obj);
++    cpu->dtb_compatible = "qcom,krait";
++    unset_feature(&cpu->env, ARM_FEATURE_EL2);
++    unset_feature(&cpu->env, ARM_FEATURE_GENERIC_TIMER);
++    unset_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
++    set_feature(&cpu->env, ARM_FEATURE_KRAIT_VENUM);
++    cpu->midr = 0x511f06f0;     /* Krait 300 r1p0, as /proc/cpuinfo says */
++    cpu->reset_fpsid = 0x511f0040;
++    SET_IDREG(isar, ID_PFR1, 0x00000011);  /* no virtualization, timer */
++    cpu->ccsidr[0] = 0x7007e01a; /* 16K L1 dcache */
++    cpu->ccsidr[1] = 0x2007e01a; /* 16K L1 icache */
++    cpu->ccsidr[2] = 0x70ffe03a; /* 2048K L2 unified cache */
++    cpu->isar.reset_pmcr_el0 = 0x51002000;
++    define_arm_cp_regs(cpu, krait_cp_reginfo);
++}
++
+ static const ARMCPRegInfo cortexr5_cp_reginfo[] = {
+     /* Dummy the TCM region regs for the moment */
+     { .name = "BTCM", .cp = 15, .opc1 = 0, .crn = 9, .crm = 1, .opc2 = 0,
+@@ -729,6 +835,7 @@ static const ARMCPUInfo arm_tcg_cpus[] = {
+     { .name = "cortex-a9",   .initfn = cortex_a9_initfn },
+     { .name = "cortex-a15",  .initfn = cortex_a15_initfn },
+     { .name = "cortex-r5",   .initfn = cortex_r5_initfn },
++    { .name = "krait",       .initfn = krait_initfn },
+     { .name = "cortex-r5f",  .initfn = cortex_r5f_initfn },
+     { .name = "cortex-r52",  .initfn = cortex_r52_initfn },
+     { .name = "ti925t",      .initfn = ti925t_initfn },
+diff --git a/target/arm/tcg/translate-vfp.c b/target/arm/tcg/translate-vfp.c
+index 6e944a0..7779ac5 100644
+--- a/target/arm/tcg/translate-vfp.c
++++ b/target/arm/tcg/translate-vfp.c
+@@ -819,6 +819,11 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+             return false;
+         }
+         break;
++    case ARM_VFP_KRAIT_VPMRESR0:
++        if (IS_USER(s) || !arm_dc_feature(s, ARM_FEATURE_KRAIT_VENUM)) {
++            return false;
++        }
++        break;
+     default:
+         return false;
+     }
+@@ -849,6 +854,7 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+         case ARM_VFP_FPEXC:
+         case ARM_VFP_FPINST:
+         case ARM_VFP_FPINST2:
++        case ARM_VFP_KRAIT_VPMRESR0:
+             tmp = load_cpu_field(vfp.xregs[a->reg]);
+             break;
+         case ARM_VFP_FPSCR:
+@@ -896,6 +902,7 @@ static bool trans_VMSR_VMRS(DisasContext *s, arg_VMSR_VMRS *a)
+             break;
+         case ARM_VFP_FPINST:
+         case ARM_VFP_FPINST2:
++        case ARM_VFP_KRAIT_VPMRESR0:
+             tmp = load_reg(s, a->rt);
+             store_cpu_field(tmp, vfp.xregs[a->reg]);
+             break;

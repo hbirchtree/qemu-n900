@@ -1,0 +1,1450 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:54:40 +0100
+Subject: [PATCH] hw/audio: Qualcomm LPASS audio DSP and SLIMbus with a WCD9310
+
+Audio on MSM8960/APQ8064 under Linux 3.4 goes through the LPASS QDSP6:
+Linux loads its firmware, talks to it with APR over an SMD channel in
+shared memory, and sets up the WCD9310 codec over SLIMbus.
+
+qcom-lpass-q6 plays the firmware's role without running it.  When Linux
+releases the core from reset (QDSP6SS), it allocates the apr_audio_svc
+channel in SMEM as the firmware does, follows the SMD handshake and
+packet FIFOs (interrupts both ways: KPSS IPC in, LPASS GP lines out),
+and answers the APR services: core, AFE, ADM (COPP opens) and ASM.  ASM
+playback sessions, normal and low latency, get an output voice each: the
+PCM buffers of ASM_DATA_CMD_WRITE are read from guest memory as QEMU's
+audio backend takes them, and returned with WRITE_DONE, so the stream
+runs at its real rate; EOS is acknowledged once drained.  Recording, and
+streams the backend cannot take, are clocked by a timer (silence in).
+
+qcom-slimbus is the bus manager with its register message queues: the
+devices report present and get logical addresses, value element reads
+and writes reach the codec, and RECONFIGURE_NOW completes.  The codec is
+a register file that identifies as a WCD9310 2.0 with its interface
+device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/audio/Kconfig         |   6 +
+ hw/audio/meson.build     |   2 +
+ hw/audio/qcom_lpass_q6.c | 967 +++++++++++++++++++++++++++++++++++++++
+ hw/audio/qcom_slimbus.c  | 388 ++++++++++++++++
+ hw/audio/trace-events    |  11 +
+ 5 files changed, 1374 insertions(+)
+ create mode 100644 hw/audio/qcom_lpass_q6.c
+ create mode 100644 hw/audio/qcom_slimbus.c
+
+diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
+index d1d613b..556c8cb 100644
+--- a/hw/audio/Kconfig
++++ b/hw/audio/Kconfig
+@@ -62,3 +62,9 @@ config VIRTIO_SND
+     bool
+     default y
+     depends on VIRTIO
++
++config QCOM_LPASS_Q6
++    bool
++
++config QCOM_SLIMBUS
++    bool
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index a3c96ec..e831825 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -16,5 +16,7 @@ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
+ system_ss.add(when: 'CONFIG_WM1811', if_true: files('wm1811.c'))
+ system_ss.add(when: 'CONFIG_EXYNOS4_I2S', if_true: files('exynos4_i2s.c'))
++system_ss.add(when: 'CONFIG_QCOM_LPASS_Q6', if_true: files('qcom_lpass_q6.c'))
++system_ss.add(when: 'CONFIG_QCOM_SLIMBUS', if_true: files('qcom_slimbus.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
+diff --git a/hw/audio/qcom_lpass_q6.c b/hw/audio/qcom_lpass_q6.c
+new file mode 100644
+index 0000000..7f50af0
+--- /dev/null
++++ b/hw/audio/qcom_lpass_q6.c
+@@ -0,0 +1,967 @@
++/*
++ * Qualcomm LPASS QDSP6: the audio DSP of MSM8960/APQ8064, as Linux 3.4
++ * sees it
++ *
++ * Linux loads the DSP's firmware with its peripheral loader and starts
++ * the Hexagon core through the QDSP6SS registers.  The firmware then
++ * opens the "apr_audio_svc" SMD channel in shared memory (SMEM) and
++ * answers the APR services on it: the core, the audio front end (AFE,
++ * the ports to the codec), the audio device manager (ADM, routing) and
++ * the audio stream manager (ASM, one session per stream).
++ *
++ * This model plays the firmware's role instead of running it: once the
++ * core leaves reset it allocates the channel in SMEM like the firmware,
++ * follows the SMD open handshake and packet FIFOs, answers the APR
++ * commands, and plays what ASM sessions write: the PCM buffers named by
++ * ASM_DATA_CMD_WRITE are read from guest memory and handed to QEMU's
++ * audio backend, which takes them at the stream's real rate; each buffer
++ * is returned with ASM_DATA_EVENT_WRITE_DONE once it has been taken.
++ * Recording sessions get silence at their rate.
++ *
++ * Interrupts from Linux arrive as IPC bits of the Krait subsystem (input
++ * GPIO "ipc"); the DSP interrupts Linux on its SMD and SMSM lines.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "qemu/audio.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qemu/timer.h"
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "system/address-spaces.h"
++#include "system/dma.h"
++#include "trace.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_LPASS_Q6 "qcom-lpass-q6"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomLpassQ6State, QCOM_LPASS_Q6)
++
++/* QDSP6SS registers */
++#define QDSP6SS_RESET           0x04
++#define QDSP6SS_SIZE            0x100
++#define Q6SS_CORE_ARES          BIT(1)
++
++/* SMEM: the heap and the items the SMD driver looks up */
++#define SMEM_OFF_HEAP_INFO      0xc0    /* after proc_comm[4], version[32] */
++#define SMEM_OFF_TOC            0xd0
++#define SMEM_ITEM_CH_ALLOC_TBL  13
++#define SMEM_ITEM_SMD_BASE      14
++#define SMEM_ITEM_SMD_FIFO_BASE 338
++#define SMD_CHANNELS            64
++#define SMD_ALLOC_ELM_SIZE      32      /* name[20], cid, type, ref_count */
++#define SMD_HALF_SIZE           20
++#define SMD_FIFO_SIZE           8192    /* each way */
++#define SMD_PKT_HDR             20
++#define SMD_APPS_QDSP           1
++#define SMD_XFER_PACKET         (2 << 8)
++
++/* smd_half_channel */
++#define HC_STATE                0
++#define HC_FDSR                 4
++#define HC_FCTS                 5
++#define HC_FCD                  6
++#define HC_FHEAD                8
++#define HC_FTAIL                9
++#define HC_FSTATE               10
++#define HC_TAIL                 12
++#define HC_HEAD                 16
++
++#define SMD_SS_CLOSED           0
++#define SMD_SS_OPENING          1
++#define SMD_SS_OPENED           2
++#define SMD_SS_CLOSING          4
++
++/* Interrupts from Linux: bits of the APCS IPC register */
++#define IPC_Q6_SMD              15
++#define IPC_Q6_SMSM             14
++
++/* APR */
++#define APR_HDR_SIZE            20
++#define APR_DOMAIN_ADSP         4
++#define APR_DOMAIN_APPS         5
++#define APR_MSG_TYPE_EVENT      0
++#define APR_MSG_TYPE_CMD_RSP    1
++#define APR_SVC_ADSP_CORE       3
++#define APR_SVC_AFE             4
++#define APR_SVC_ASM             7
++#define APR_SVC_ADM             8
++#define APR_BASIC_RSP_RESULT    0x000110e8
++
++#define ADSP_GET_VERSION        0x00011152
++#define ADSP_GET_VERSION_RSP    0x00011153
++
++#define ADM_CMD_COPP_OPEN                       0x00010304
++#define ADM_CMDRSP_COPP_OPEN                    0x0001030a
++#define ADM_CMD_MULTI_CHANNEL_COPP_OPEN         0x00010310
++#define ADM_CMDRSP_MULTI_CHANNEL_COPP_OPEN      0x00010311
++#define ADM_CMD_MULTI_CHANNEL_COPP_OPEN_V3      0x00010333
++#define ADM_CMDRSP_MULTI_CHANNEL_COPP_OPEN_V3   0x00010334
++
++#define ASM_STREAM_CMD_OPEN_READ                0x00010bcb
++#define ASM_STREAM_CMD_OPEN_WRITE               0x00010bca
++#define ASM_STREAM_CMD_OPEN_READWRITE           0x00010bcc
++#define ASM_STREAM_CMD_OPEN_WRITE_V2_1          0x00010db1   /* low latency */
++#define ASM_STREAM_CMD_OPEN_READ_V2_1           0x00010db2
++#define ASM_STREAM_CMD_OPEN_WRITE_COMPRESSED    0x00010d84
++#define ASM_STREAM_CMD_CLOSE                    0x00010bcd
++#define ASM_STREAM_CMD_FLUSH                    0x00010bce
++#define ASM_SESSION_CMD_RUN                     0x00010bd2
++#define ASM_SESSION_CMD_PAUSE                   0x00010bd3
++#define ASM_SESSION_CMD_GET_SESSION_TIME        0x00010bd4
++#define ASM_SESSION_CMDRSP_GET_SESSION_TIME     0x00010bd8
++#define ASM_DATA_CMD_WRITE                      0x00010bd9
++#define ASM_DATA_CMD_READ                       0x00010bda
++#define ASM_DATA_CMD_EOS                        0x00010bdb
++#define ASM_DATA_CMD_MEDIA_FORMAT_UPDATE        0x00010bdc
++#define ASM_DATA_EVENT_EOS                      0x00010bdd
++#define ASM_DATA_EVENT_WRITE_DONE               0x00010bdf
++#define ASM_DATA_EVENT_READ_DONE                0x00010be0
++#define ASM_DATA_CMDRSP_EOS                     0x00010c1c
++#define ASM_FORMAT_LINEAR_PCM                   0x00010be5
++#define ASM_FORMAT_MULTI_CHANNEL_PCM            0x00010c66
++
++#define ASM_SESSIONS            9       /* 1 to 8 */
++#define ASM_MAX_BUFS            64
++
++typedef struct Q6Buf {
++    uint32_t addr;
++    uint32_t size;
++    uint32_t done;          /* bytes taken so far */
++    uint32_t token;
++    uint16_t port;          /* the session's APR port */
++} Q6Buf;
++
++typedef struct Q6Session {
++    bool open;
++    bool reading;           /* a recording session */
++    bool running;
++    bool eos;               /* EOS asked for, answered when drained */
++    bool compressed;        /* not PCM: consumed, not played */
++    uint32_t eos_token;
++    uint16_t port;
++    int freq;
++    int channels;
++    uint64_t bytes;         /* taken since the stream was opened */
++    Q6Buf buf[ASM_MAX_BUFS];
++    unsigned head, count;
++    SWVoiceOut *voice;
++    QEMUTimer *tick_timer;
++    struct QcomLpassQ6State *q6;
++} Q6Session;
++
++struct QcomLpassQ6State {
++    SysBusDevice parent_obj;
++
++    MemoryRegion qdsp6ss;
++    uint32_t regs[QDSP6SS_SIZE / 4];
++    qemu_irq smd_irq;
++    qemu_irq smsm_irq;
++    QEMUTimer *boot_timer;
++    AudioBackend *audio_be;
++
++    uint64_t smem_base;
++    uint32_t smem_size;
++
++    /* the channel, once the firmware is "up" */
++    bool up;
++    hwaddr ch_half;         /* ch0: Linux sends, ch1: we send */
++    hwaddr ch_fifo;         /* Linux's FIFO, then ours */
++    uint32_t sent_state;
++    GQueue *pending;        /* packets for Linux waiting for room */
++
++    Q6Session sess[ASM_SESSIONS];
++};
++
++/* ---------------------------------------------------------------- */
++/* Shared memory                                                    */
++
++static uint32_t smem_rd(QcomLpassQ6State *s, hwaddr off)
++{
++    return address_space_ldl_le(&address_space_memory, s->smem_base + off,
++                                MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static void smem_wr(QcomLpassQ6State *s, hwaddr off, uint32_t v)
++{
++    address_space_stl_le(&address_space_memory, s->smem_base + off, v,
++                         MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static uint8_t smem_rdb(QcomLpassQ6State *s, hwaddr off)
++{
++    return address_space_ldub(&address_space_memory, s->smem_base + off,
++                              MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static void smem_wrb(QcomLpassQ6State *s, hwaddr off, uint8_t v)
++{
++    address_space_stb(&address_space_memory, s->smem_base + off, v,
++                      MEMTXATTRS_UNSPECIFIED, NULL);
++}
++
++static void smem_copy(QcomLpassQ6State *s, hwaddr off, void *buf, int len,
++                      bool write)
++{
++    address_space_rw(&address_space_memory, s->smem_base + off,
++                     MEMTXATTRS_UNSPECIFIED, buf, len, write);
++}
++
++/* The offset of SMEM item @id, allocating it from the heap if needed */
++static int64_t smem_item(QcomLpassQ6State *s, int id, uint32_t size)
++{
++    hwaddr toc = SMEM_OFF_TOC + id * 16;
++    uint32_t free_off, remaining, off;
++
++    size = ROUND_UP(size, 8);
++    if (smem_rd(s, toc)) {
++        return smem_rd(s, toc + 4);
++    }
++    if (!smem_rd(s, SMEM_OFF_HEAP_INFO)) {
++        return -1;
++    }
++    free_off = smem_rd(s, SMEM_OFF_HEAP_INFO + 4);
++    remaining = smem_rd(s, SMEM_OFF_HEAP_INFO + 8);
++    if (remaining < size || free_off + size > s->smem_size) {
++        return -1;
++    }
++    off = free_off;
++    for (uint32_t i = 0; i < size; i += 4) {
++        smem_wr(s, off + i, 0);
++    }
++    smem_wr(s, toc + 4, off);
++    smem_wr(s, toc + 8, size);
++    smem_wr(s, toc + 12, 0);
++    smem_wr(s, toc, 1);
++    smem_wr(s, SMEM_OFF_HEAP_INFO + 8, remaining - size);
++    smem_wr(s, SMEM_OFF_HEAP_INFO + 4, free_off + size);
++    return off;
++}
++
++/* ---------------------------------------------------------------- */
++/* SMD                                                              */
++
++static hwaddr ch_lnx(QcomLpassQ6State *s)
++{
++    return s->ch_half;
++}
++
++static hwaddr ch_q6(QcomLpassQ6State *s)
++{
++    return s->ch_half + SMD_HALF_SIZE;
++}
++
++static void q6_notify(QcomLpassQ6State *s)
++{
++    qemu_irq_pulse(s->smd_irq);
++}
++
++static void q6_set_state(QcomLpassQ6State *s, uint32_t state)
++{
++    hwaddr h = ch_q6(s);
++    uint8_t on = state == SMD_SS_OPENED;
++
++    smem_wrb(s, h + HC_FDSR, on);
++    smem_wrb(s, h + HC_FCTS, on);
++    smem_wrb(s, h + HC_FCD, on);
++    smem_wr(s, h + HC_STATE, state);
++    smem_wrb(s, h + HC_FSTATE, 1);
++    s->sent_state = state;
++}
++
++/* Copy @len bytes into our FIFO at @head; returns the new head */
++static uint32_t fifo_put(QcomLpassQ6State *s, uint32_t head, const void *data,
++                         uint32_t len)
++{
++    hwaddr fifo = s->ch_fifo + SMD_FIFO_SIZE;
++    const uint8_t *p = data;
++
++    while (len) {
++        uint32_t n = MIN(len, SMD_FIFO_SIZE - head);
++
++        smem_copy(s, fifo + head, (void *)p, n, true);
++        p += n;
++        len -= n;
++        head = (head + n) & (SMD_FIFO_SIZE - 1);
++    }
++    return head;
++}
++
++static bool q6_try_send(QcomLpassQ6State *s, GByteArray *pkt)
++{
++    hwaddr h = ch_q6(s);
++    uint32_t head = smem_rd(s, h + HC_HEAD) & (SMD_FIFO_SIZE - 1);
++    uint32_t tail = smem_rd(s, h + HC_TAIL) & (SMD_FIFO_SIZE - 1);
++    uint32_t room = SMD_FIFO_SIZE - 1 - ((head - tail) & (SMD_FIFO_SIZE - 1));
++    uint32_t hdr[5] = { cpu_to_le32(pkt->len) };
++
++    if (room < SMD_PKT_HDR + pkt->len) {
++        return false;
++    }
++    head = fifo_put(s, head, hdr, sizeof(hdr));
++    head = fifo_put(s, head, pkt->data, pkt->len);
++    smem_wr(s, h + HC_HEAD, head);
++    smem_wrb(s, h + HC_FHEAD, 1);
++    return true;
++}
++
++static void q6_flush_pending(QcomLpassQ6State *s)
++{
++    bool sent = false;
++
++    while (!g_queue_is_empty(s->pending) &&
++           s->sent_state == SMD_SS_OPENED &&
++           q6_try_send(s, g_queue_peek_head(s->pending))) {
++        g_byte_array_unref(g_queue_pop_head(s->pending));
++        sent = true;
++    }
++    if (sent) {
++        q6_notify(s);
++    }
++}
++
++/* ---------------------------------------------------------------- */
++/* APR                                                              */
++
++typedef struct AprHdr {
++    uint16_t hdr_field;
++    uint16_t pkt_size;
++    uint8_t src_svc;
++    uint8_t src_domain;
++    uint16_t src_port;
++    uint8_t dest_svc;
++    uint8_t dest_domain;
++    uint16_t dest_port;
++    uint32_t token;
++    uint32_t opcode;
++} QEMU_PACKED AprHdr;
++
++static void apr_send(QcomLpassQ6State *s, const AprHdr *cmd, int msg_type,
++                     uint32_t opcode, uint32_t token, const void *payload,
++                     int len)
++{
++    GByteArray *pkt = g_byte_array_sized_new(APR_HDR_SIZE + len);
++    AprHdr h = {
++        .hdr_field = cpu_to_le16((msg_type << 8) | ((APR_HDR_SIZE / 4) << 4)),
++        .pkt_size = cpu_to_le16(APR_HDR_SIZE + len),
++        .src_svc = cmd->dest_svc,
++        .src_domain = APR_DOMAIN_ADSP,
++        .src_port = cmd->dest_port,
++        .dest_svc = cmd->src_svc,
++        .dest_domain = APR_DOMAIN_APPS,
++        .dest_port = cmd->src_port,
++        .token = cpu_to_le32(token),
++        .opcode = cpu_to_le32(opcode),
++    };
++
++    trace_qcom_lpass_q6_apr_send(h.src_svc, le16_to_cpu(h.src_port), opcode,
++                                 token);
++    g_byte_array_append(pkt, (uint8_t *)&h, sizeof(h));
++    g_byte_array_append(pkt, payload, len);
++    g_queue_push_tail(s->pending, pkt);
++    q6_flush_pending(s);
++}
++
++static void apr_basic(QcomLpassQ6State *s, const AprHdr *cmd, uint32_t status)
++{
++    uint32_t p[2] = { cpu_to_le32(cmd->opcode), cpu_to_le32(status) };
++
++    apr_send(s, cmd, APR_MSG_TYPE_CMD_RSP, APR_BASIC_RSP_RESULT, cmd->token,
++             p, sizeof(p));
++}
++
++/* A reply header for events of an ASM session (from its port) */
++static AprHdr asm_hdr(Q6Session *ss)
++{
++    return (AprHdr) {
++        .src_svc = APR_SVC_ASM, .dest_svc = APR_SVC_ASM,
++        .src_port = ss->port, .dest_port = ss->port,
++    };
++}
++
++/* ---------------------------------------------------------------- */
++/* ASM sessions: playback through QEMU's audio backend              */
++
++static void asm_write_done(Q6Session *ss, Q6Buf *b)
++{
++    AprHdr h = asm_hdr(ss);
++    uint32_t p[2] = { cpu_to_le32(b->addr), 0 };
++
++    h.src_port = h.dest_port = b->port;
++    apr_send(ss->q6, &h, APR_MSG_TYPE_EVENT, ASM_DATA_EVENT_WRITE_DONE,
++             b->token, p, sizeof(p));
++}
++
++static void asm_check_eos(Q6Session *ss)
++{
++    if (ss->eos && !ss->count) {
++        AprHdr h = asm_hdr(ss);
++
++        ss->eos = false;
++        apr_send(ss->q6, &h, APR_MSG_TYPE_EVENT, ASM_DATA_CMDRSP_EOS,
++                 ss->eos_token, NULL, 0);
++    }
++}
++
++static void asm_out_cb(void *opaque, int avail)
++{
++    Q6Session *ss = opaque;
++    QcomLpassQ6State *s = ss->q6;
++    uint8_t tmp[4096];
++
++    while (avail > 0 && ss->count && ss->running) {
++        Q6Buf *b = &ss->buf[ss->head];
++        uint32_t n = MIN(MIN((uint32_t)avail, sizeof(tmp)), b->size - b->done);
++        size_t w;
++
++        dma_memory_read(&address_space_memory, b->addr + b->done, tmp, n,
++                        MEMTXATTRS_UNSPECIFIED);
++        w = audio_be_write(s->audio_be, ss->voice, tmp, n);
++        b->done += w;
++        ss->bytes += w;
++        avail -= w;
++        if (b->done >= b->size) {
++            asm_write_done(ss, b);
++            ss->head = (ss->head + 1) % ASM_MAX_BUFS;
++            ss->count--;
++        }
++        if (w < n) {
++            break;
++        }
++    }
++    asm_check_eos(ss);
++}
++
++static void asm_update_voice(Q6Session *ss)
++{
++    QcomLpassQ6State *s = ss->q6;
++    struct audsettings as = {
++        .freq = ss->freq,
++        .nchannels = ss->channels,
++        .fmt = AUDIO_FORMAT_S16,
++    };
++    g_autofree char *name = g_strdup_printf("q6-asm%d", (int)(ss - s->sess));
++
++    if (ss->reading || !ss->open) {
++        return;
++    }
++    if (ss->compressed) {
++        return;
++    }
++    ss->voice = audio_be_open_out(s->audio_be, ss->voice, name, ss,
++                                  asm_out_cb, &as);
++    if (ss->voice) {
++        audio_be_set_active_out(s->audio_be, ss->voice, ss->running);
++    }
++}
++
++static void asm_tick_soon(Q6Session *ss)
++{
++    if (ss->running && ss->count && (ss->reading || !ss->voice) &&
++        !timer_pending(ss->tick_timer)) {
++        timer_mod(ss->tick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    }
++}
++
++/*
++ * Without an audio voice: recording gets silence, and playback the
++ * backend could not take (compressed, or no voice) is consumed in time
++ */
++static void asm_tick(void *opaque)
++{
++    Q6Session *ss = opaque;
++    Q6Buf *b;
++    AprHdr h;
++    uint32_t p[9];
++    int64_t ns;
++    uint8_t zero[512] = { 0 };
++
++    if (!ss->running || !ss->count || (!ss->reading && ss->voice)) {
++        return;
++    }
++    b = &ss->buf[ss->head];
++    ns = muldiv64(b->size, NANOSECONDS_PER_SECOND,
++                  (uint64_t)ss->freq * ss->channels * 2);
++    timer_mod(ss->tick_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
++    if (!ss->reading) {
++        ss->bytes += b->size;
++        asm_write_done(ss, b);
++        ss->head = (ss->head + 1) % ASM_MAX_BUFS;
++        ss->count--;
++        asm_check_eos(ss);
++        return;
++    }
++    for (uint32_t i = 0; i < b->size; i += sizeof(zero)) {
++        dma_memory_write(&address_space_memory, b->addr + i, zero,
++                         MIN(sizeof(zero), b->size - i),
++                         MEMTXATTRS_UNSPECIFIED);
++    }
++    h = asm_hdr(ss);
++    h.src_port = h.dest_port = b->port;
++    memset(p, 0, sizeof(p));
++    p[0] = 0;                               /* status */
++    p[1] = cpu_to_le32(b->addr);
++    p[2] = cpu_to_le32(b->size);            /* enc_frame_size */
++    p[8] = cpu_to_le32(1);                  /* num_frames */
++    apr_send(ss->q6, &h, APR_MSG_TYPE_EVENT, ASM_DATA_EVENT_READ_DONE,
++             b->token, p, sizeof(p));
++    ss->bytes += b->size;
++    ss->head = (ss->head + 1) % ASM_MAX_BUFS;
++    ss->count--;
++}
++
++static void asm_close(QcomLpassQ6State *s, Q6Session *ss)
++{
++    if (ss->voice) {
++        audio_be_close_out(s->audio_be, ss->voice);
++        ss->voice = NULL;
++    }
++    timer_del(ss->tick_timer);
++    ss->open = ss->running = ss->eos = ss->reading = ss->compressed = false;
++    ss->count = ss->head = 0;
++}
++
++/* Return the queued buffers, as after a flush */
++static void asm_return_bufs(Q6Session *ss)
++{
++    while (ss->count) {
++        Q6Buf *b = &ss->buf[ss->head];
++
++        if (!ss->reading) {
++            asm_write_done(ss, b);
++        }
++        ss->head = (ss->head + 1) % ASM_MAX_BUFS;
++        ss->count--;
++    }
++}
++
++static void asm_cmd(QcomLpassQ6State *s, const AprHdr *cmd,
++                    const uint8_t *pl, int len)
++{
++    int sn = cmd->dest_port >> 8;
++    Q6Session *ss = sn > 0 && sn < ASM_SESSIONS ? &s->sess[sn] : NULL;
++    uint32_t w[8] = { 0 };
++
++    memcpy(w, pl, MIN(len, (int)sizeof(w)));
++    for (int i = 0; i < ARRAY_SIZE(w); i++) {
++        w[i] = le32_to_cpu(w[i]);
++    }
++    if (!ss) {
++        apr_basic(s, cmd, 0);
++        return;
++    }
++    switch (cmd->opcode) {
++    case ASM_STREAM_CMD_OPEN_WRITE:
++    case ASM_STREAM_CMD_OPEN_WRITE_V2_1:
++    case ASM_STREAM_CMD_OPEN_WRITE_COMPRESSED:
++    case ASM_STREAM_CMD_OPEN_READWRITE:
++    case ASM_STREAM_CMD_OPEN_READ:
++    case ASM_STREAM_CMD_OPEN_READ_V2_1:
++        asm_close(s, ss);
++        ss->open = true;
++        ss->reading = cmd->opcode == ASM_STREAM_CMD_OPEN_READ ||
++                      cmd->opcode == ASM_STREAM_CMD_OPEN_READ_V2_1;
++        ss->compressed = cmd->opcode == ASM_STREAM_CMD_OPEN_WRITE_COMPRESSED;
++        ss->port = cmd->dest_port;
++        ss->freq = 48000;
++        ss->channels = 2;
++        ss->bytes = 0;
++        asm_update_voice(ss);
++        apr_basic(s, cmd, 0);
++        break;
++    case ASM_DATA_CMD_MEDIA_FORMAT_UPDATE:
++        /* format, cfg_size, then channels and bits, rate */
++        if (w[0] == ASM_FORMAT_LINEAR_PCM ||
++            w[0] == ASM_FORMAT_MULTI_CHANNEL_PCM) {
++            ss->channels = MAX(1, MIN(w[2] & 0xffff, 8));
++            ss->freq = w[3] ? w[3] : 48000;
++            asm_update_voice(ss);
++        }
++        apr_basic(s, cmd, 0);
++        break;
++    case ASM_SESSION_CMD_RUN:
++        ss->running = true;
++        if (ss->voice) {
++            audio_be_set_active_out(s->audio_be, ss->voice, true);
++        }
++        apr_basic(s, cmd, 0);
++        asm_tick_soon(ss);
++        break;
++    case ASM_SESSION_CMD_PAUSE:
++        ss->running = false;
++        if (ss->voice) {
++            audio_be_set_active_out(s->audio_be, ss->voice, false);
++        }
++        apr_basic(s, cmd, 0);
++        break;
++    case ASM_DATA_CMD_WRITE:
++    case ASM_DATA_CMD_READ:
++        if (ss->count == ASM_MAX_BUFS) {
++            qemu_log_mask(LOG_GUEST_ERROR, "qcom-lpass-q6: session %d: "
++                          "too many buffers\n", sn);
++            break;
++        }
++        ss->buf[(ss->head + ss->count) % ASM_MAX_BUFS] = (Q6Buf) {
++            .addr = w[0], .size = w[1], .token = cmd->token,
++            .port = cmd->dest_port,
++        };
++        ss->count++;
++        asm_tick_soon(ss);
++        break;
++    case ASM_DATA_CMD_EOS:
++        ss->eos = true;
++        ss->eos_token = cmd->token;
++        apr_basic(s, cmd, 0);
++        asm_check_eos(ss);
++        break;
++    case ASM_STREAM_CMD_FLUSH:
++        asm_return_bufs(ss);
++        apr_basic(s, cmd, 0);
++        break;
++    case ASM_STREAM_CMD_CLOSE:
++        asm_return_bufs(ss);
++        asm_close(s, ss);
++        apr_basic(s, cmd, 0);
++        break;
++    case ASM_SESSION_CMD_GET_SESSION_TIME: {
++        uint64_t us = ss->freq && ss->channels ?
++            muldiv64(ss->bytes / (2 * ss->channels), 1000000, ss->freq) : 0;
++        uint32_t p[3] = { 0, cpu_to_le32(us >> 32), cpu_to_le32(us) };
++
++        apr_send(s, cmd, APR_MSG_TYPE_CMD_RSP,
++                 ASM_SESSION_CMDRSP_GET_SESSION_TIME, cmd->token, p,
++                 sizeof(p));
++        break;
++    }
++    default:
++        apr_basic(s, cmd, 0);
++        break;
++    }
++}
++
++static void apr_recv(QcomLpassQ6State *s, const uint8_t *data, int len)
++{
++    AprHdr cmd;
++    int hlen;
++
++    if (len < APR_HDR_SIZE) {
++        return;
++    }
++    memcpy(&cmd, data, sizeof(cmd));
++    cmd.hdr_field = le16_to_cpu(cmd.hdr_field);
++    cmd.pkt_size = le16_to_cpu(cmd.pkt_size);
++    cmd.src_port = le16_to_cpu(cmd.src_port);
++    cmd.dest_port = le16_to_cpu(cmd.dest_port);
++    cmd.token = le32_to_cpu(cmd.token);
++    cmd.opcode = le32_to_cpu(cmd.opcode);
++    hlen = ((cmd.hdr_field >> 4) & 0xf) * 4;
++    if (hlen < APR_HDR_SIZE || hlen > len) {
++        return;
++    }
++    data += hlen;
++    len = MIN(len, cmd.pkt_size) - hlen;
++    trace_qcom_lpass_q6_apr_recv(cmd.dest_svc, cmd.dest_port, cmd.opcode,
++                                 cmd.token, len);
++
++    switch (cmd.dest_svc) {
++    case APR_SVC_ADSP_CORE:
++        if (cmd.opcode == ADSP_GET_VERSION) {
++            uint32_t p[2] = { cpu_to_le32(0x51), 0 };   /* build id, 0 svcs */
++
++            apr_send(s, &cmd, APR_MSG_TYPE_CMD_RSP, ADSP_GET_VERSION_RSP,
++                     cmd.token, p, sizeof(p));
++            return;
++        }
++        break;
++    case APR_SVC_ADM:
++        if (cmd.opcode == ADM_CMD_COPP_OPEN ||
++            cmd.opcode == ADM_CMD_MULTI_CHANNEL_COPP_OPEN ||
++            cmd.opcode == ADM_CMD_MULTI_CHANNEL_COPP_OPEN_V3) {
++            /* status, then the COPP id: one per AFE port is fine */
++            uint32_t p[2] = { 0, cpu_to_le32(0x100 + (cmd.token & 0xff)) };
++            uint32_t rsp = cmd.opcode == ADM_CMD_COPP_OPEN ?
++                ADM_CMDRSP_COPP_OPEN :
++                cmd.opcode == ADM_CMD_MULTI_CHANNEL_COPP_OPEN ?
++                ADM_CMDRSP_MULTI_CHANNEL_COPP_OPEN :
++                ADM_CMDRSP_MULTI_CHANNEL_COPP_OPEN_V3;
++
++            apr_send(s, &cmd, APR_MSG_TYPE_CMD_RSP, rsp, cmd.token, p,
++                     sizeof(p));
++            return;
++        }
++        break;
++    case APR_SVC_ASM:
++        asm_cmd(s, &cmd, data, len);
++        return;
++    }
++    apr_basic(s, &cmd, 0);
++}
++
++/* Take Linux's packets from its FIFO */
++static void q6_receive(QcomLpassQ6State *s)
++{
++    hwaddr h = ch_lnx(s);
++    bool took = false;
++
++    for (;;) {
++        uint32_t head = smem_rd(s, h + HC_HEAD) & (SMD_FIFO_SIZE - 1);
++        uint32_t tail = smem_rd(s, h + HC_TAIL) & (SMD_FIFO_SIZE - 1);
++        uint32_t avail = (head - tail) & (SMD_FIFO_SIZE - 1);
++        uint32_t hdr[5], len, i;
++        g_autofree uint8_t *pkt = NULL;
++
++        if (avail < SMD_PKT_HDR) {
++            break;
++        }
++        for (i = 0; i < 5; i++) {
++            hdr[i] = smem_rd(s, s->ch_fifo + ((tail + i * 4) &
++                                              (SMD_FIFO_SIZE - 1)));
++        }
++        len = hdr[0];
++        if (len > SMD_FIFO_SIZE - SMD_PKT_HDR) {
++            qemu_log_mask(LOG_GUEST_ERROR, "qcom-lpass-q6: bad SMD packet "
++                          "length %u\n", len);
++            smem_wr(s, h + HC_TAIL, head);
++            took = true;
++            break;
++        }
++        if (avail < SMD_PKT_HDR + len) {
++            break;      /* the rest of the packet is still coming */
++        }
++        pkt = g_malloc(len);
++        for (i = 0; i < len; i++) {
++            pkt[i] = smem_rdb(s, s->ch_fifo + ((tail + SMD_PKT_HDR + i) &
++                                               (SMD_FIFO_SIZE - 1)));
++        }
++        tail = (tail + SMD_PKT_HDR + len) & (SMD_FIFO_SIZE - 1);
++        smem_wr(s, h + HC_TAIL, tail);
++        took = true;
++        apr_recv(s, pkt, len);
++    }
++    if (took) {
++        smem_wrb(s, ch_q6(s) + HC_FTAIL, 1);
++        q6_notify(s);
++    }
++}
++
++/* Linux interrupted us: follow its state, take its packets */
++static void q6_smd_kick(QcomLpassQ6State *s)
++{
++    hwaddr h = ch_lnx(s);
++    uint32_t state;
++
++    if (!s->up) {
++        return;
++    }
++    smem_wrb(s, h + HC_FSTATE, 0);
++    smem_wrb(s, h + HC_FHEAD, 0);
++    smem_wrb(s, h + HC_FTAIL, 0);
++    state = smem_rd(s, h + HC_STATE);
++    trace_qcom_lpass_q6_smd(state, s->sent_state);
++    if ((state == SMD_SS_OPENING || state == SMD_SS_OPENED) &&
++        s->sent_state != SMD_SS_OPENED) {
++        /* open: our FIFO starts empty */
++        smem_wr(s, ch_q6(s) + HC_HEAD, 0);
++        smem_wr(s, h + HC_TAIL, 0);
++        q6_set_state(s, SMD_SS_OPENED);
++        q6_notify(s);
++        return;
++    }
++    if ((state == SMD_SS_CLOSED || state == SMD_SS_CLOSING) &&
++        s->sent_state == SMD_SS_OPENED) {
++        g_queue_clear_full(s->pending, (GDestroyNotify)g_byte_array_unref);
++        for (int i = 1; i < ASM_SESSIONS; i++) {
++            asm_close(s, &s->sess[i]);
++        }
++        q6_set_state(s, SMD_SS_CLOSED);
++        q6_notify(s);
++        return;
++    }
++    if (state == SMD_SS_OPENED && s->sent_state == SMD_SS_OPENED) {
++        q6_receive(s);
++        q6_flush_pending(s);
++    }
++}
++
++static void q6_ipc_in(void *opaque, int n, int level)
++{
++    QcomLpassQ6State *s = opaque;
++
++    if (level && n == IPC_Q6_SMD) {
++        q6_smd_kick(s);
++    }
++}
++
++/* The firmware has started: create the APR channel like it does */
++static void q6_boot(void *opaque)
++{
++    QcomLpassQ6State *s = opaque;
++    int64_t tbl, half, fifo;
++    int cid;
++    char name[20] = "apr_audio_svc";
++
++    if (s->up) {
++        return;
++    }
++    tbl = smem_item(s, SMEM_ITEM_CH_ALLOC_TBL,
++                    SMD_CHANNELS * SMD_ALLOC_ELM_SIZE);
++    if (tbl < 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "qcom-lpass-q6: no SMEM heap\n");
++        return;
++    }
++    for (cid = 0; cid < SMD_CHANNELS; cid++) {
++        char cur[20];
++
++        smem_copy(s, tbl + cid * SMD_ALLOC_ELM_SIZE, cur, sizeof(cur), false);
++        if (!cur[0] || !memcmp(cur, name, sizeof(name))) {
++            break;
++        }
++    }
++    if (cid == SMD_CHANNELS) {
++        return;
++    }
++    half = smem_item(s, SMEM_ITEM_SMD_BASE + cid, 2 * SMD_HALF_SIZE);
++    fifo = smem_item(s, SMEM_ITEM_SMD_FIFO_BASE + cid, 2 * SMD_FIFO_SIZE);
++    if (half < 0 || fifo < 0) {
++        qemu_log_mask(LOG_GUEST_ERROR, "qcom-lpass-q6: SMEM full\n");
++        return;
++    }
++    s->ch_half = half;
++    s->ch_fifo = fifo;
++    s->sent_state = SMD_SS_CLOSED;
++    s->up = true;
++
++    /* the table entry last: Linux probes channels from it */
++    smem_copy(s, tbl + cid * SMD_ALLOC_ELM_SIZE, name, sizeof(name), true);
++    smem_wr(s, tbl + cid * SMD_ALLOC_ELM_SIZE + 20, cid);
++    smem_wr(s, tbl + cid * SMD_ALLOC_ELM_SIZE + 24,
++            SMD_APPS_QDSP | SMD_XFER_PACKET);
++    smem_wr(s, tbl + cid * SMD_ALLOC_ELM_SIZE + 28, 1);
++    trace_qcom_lpass_q6_boot(cid);
++    q6_notify(s);
++}
++
++static void q6_stop(QcomLpassQ6State *s)
++{
++    for (int i = 1; i < ASM_SESSIONS; i++) {
++        asm_close(s, &s->sess[i]);
++    }
++    g_queue_clear_full(s->pending, (GDestroyNotify)g_byte_array_unref);
++    timer_del(s->boot_timer);
++}
++
++/* ---------------------------------------------------------------- */
++/* QDSP6SS                                                          */
++
++static uint64_t q6_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomLpassQ6State *s = opaque;
++
++    return s->regs[offset / 4];
++}
++
++static void q6_write(void *opaque, hwaddr offset, uint64_t value,
++                     unsigned size)
++{
++    QcomLpassQ6State *s = opaque;
++    uint32_t old = s->regs[offset / 4];
++
++    s->regs[offset / 4] = value;
++    if (offset == QDSP6SS_RESET) {
++        if (!(value & Q6SS_CORE_ARES) && (old & Q6SS_CORE_ARES)) {
++            /* the core runs: the firmware needs a moment to come up */
++            timer_mod(s->boot_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                      20 * SCALE_MS);
++        } else if (value & Q6SS_CORE_ARES) {
++            timer_del(s->boot_timer);
++        }
++    }
++}
++
++static const MemoryRegionOps q6_ops = {
++    .read = q6_read,
++    .write = q6_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void q6_reset(DeviceState *dev)
++{
++    QcomLpassQ6State *s = QCOM_LPASS_Q6(dev);
++
++    q6_stop(s);
++    memset(s->regs, 0, sizeof(s->regs));
++    s->regs[QDSP6SS_RESET / 4] = 0x3f;      /* everything in reset */
++    s->up = false;
++    s->sent_state = SMD_SS_CLOSED;
++}
++
++static void q6_realize(DeviceState *dev, Error **errp)
++{
++    QcomLpassQ6State *s = QCOM_LPASS_Q6(dev);
++
++    if (!audio_be_check(&s->audio_be, errp)) {
++        return;
++    }
++    for (int i = 0; i < ASM_SESSIONS; i++) {
++        s->sess[i].q6 = s;
++        s->sess[i].tick_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
++                                             asm_tick, &s->sess[i]);
++    }
++}
++
++static void q6_init(Object *obj)
++{
++    QcomLpassQ6State *s = QCOM_LPASS_Q6(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++
++    memory_region_init_io(&s->qdsp6ss, obj, &q6_ops, s, "qcom-lpass-qdsp6ss",
++                          QDSP6SS_SIZE);
++    sysbus_init_mmio(sbd, &s->qdsp6ss);
++    sysbus_init_irq(sbd, &s->smd_irq);
++    sysbus_init_irq(sbd, &s->smsm_irq);
++    qdev_init_gpio_in_named(DEVICE(obj), q6_ipc_in, "ipc", 32);
++    s->boot_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, q6_boot, s);
++    s->pending = g_queue_new();
++}
++
++static const Property q6_properties[] = {
++    DEFINE_AUDIO_PROPERTIES(QcomLpassQ6State, audio_be),
++    DEFINE_PROP_UINT64("smem-base", QcomLpassQ6State, smem_base, 0x80000000),
++    DEFINE_PROP_UINT32("smem-size", QcomLpassQ6State, smem_size, 2 * MiB),
++};
++
++static void q6_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = q6_realize;
++    device_class_set_legacy_reset(dc, q6_reset);
++    device_class_set_props(dc, q6_properties);
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++    /* the audio and shared memory state is not migrated */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo q6_info = {
++    .name = TYPE_QCOM_LPASS_Q6,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomLpassQ6State),
++    .instance_init = q6_init,
++    .class_init = q6_class_init,
++};
++
++static void q6_register_types(void)
++{
++    type_register_static(&q6_info);
++}
++
++type_init(q6_register_types)
+diff --git a/hw/audio/qcom_slimbus.c b/hw/audio/qcom_slimbus.c
+new file mode 100644
+index 0000000..7d4a0f7
+--- /dev/null
++++ b/hw/audio/qcom_slimbus.c
+@@ -0,0 +1,388 @@
++/*
++ * Qualcomm SLIMbus manager (MSM8960/APQ8064 LPASS) with a WCD9310 codec
++ *
++ * SLIMbus connects the LPASS to the WCD9310 "Tabla" audio codec.  Linux
++ * 3.4 drives the bus manager's message queues through registers: it
++ * writes a message into the TX buffer and waits for "sent", and reads the
++ * devices' messages from the RX buffer on "received".  The devices on
++ * the bus first report their presence and get logical addresses; Linux
++ * then reads and writes the codec's registers as SLIMbus value elements
++ * (REQUEST_VALUE answered by REPLY_VALUE, CHANGE_VALUE) and reconfigures
++ * the bus for data channels.
++ *
++ * The codec here is a register file: enough for Linux to identify a
++ * WCD9310 2.0 and set it up, with its two SLIMbus devices (the codec and
++ * its interface device).  Audio does not travel over this model's bus:
++ * the LPASS DSP model hands it to QEMU's audio backend.
++ *
++ * Copyright (c) 2026 The QEMU Project Developers
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/core/irq.h"
++#include "migration/vmstate.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "trace.h"
++#include "qom/object.h"
++
++#define TYPE_QCOM_SLIMBUS "qcom-slimbus"
++OBJECT_DECLARE_SIMPLE_TYPE(QcomSlimbusState, QCOM_SLIMBUS)
++
++#define SLIM_SIZE           0x2000
++#define COMP_CFG            0x000       /* the version is in bits 31:16 */
++#define MGR_CFG             0x200
++#define MGR_STATUS          0x204
++#define MGR_INT_EN          0x210
++#define MGR_INT_STAT        0x214
++#define MGR_INT_CLR         0x218
++#define MGR_TX_MSG          0x230
++#define MGR_RX_MSG          0x270
++#define MGR_MSG_WORDS       16
++
++#define MGR_INT_RECFG_DONE  BIT(24)
++#define MGR_INT_RX_MSG_RCVD BIT(30)
++#define MGR_INT_TX_MSG_SENT BIT(31)
++
++#define MT_CORE             0
++#define MC_REPORT_PRESENT   0x01
++#define MC_ASSIGN_LADDR     0x02
++#define MC_REQUEST_INFO     0x20
++#define MC_REQUEST_CLR_INFO 0x21
++#define MC_REPLY_INFO       0x24
++#define MC_RECONFIGURE_NOW  0x5f
++#define MC_REQUEST_VALUE    0x60
++#define MC_REQUEST_CHG_VAL  0x61
++#define MC_REPLY_VALUE      0x64
++#define MC_CHANGE_VALUE     0x68
++
++#define RX_QUEUE            16
++#define CODEC_REGS          0x400
++#define CODEC_REG_BASE      0x800       /* value element of register 0 */
++
++enum { DEV_PGD, DEV_CODEC, DEV_INTF, NUM_DEVS };
++
++/* Enumeration addresses, most significant byte first as Linux has them */
++static const uint8_t slim_eaddr[NUM_DEVS][6] = {
++    [DEV_PGD]   = { 0, 5, 0x40, 0, 0x17, 2 },   /* the MSM's own port device */
++    [DEV_CODEC] = { 0, 1, 0x60, 0, 0x17, 2 },   /* WCD9310 2.x */
++    [DEV_INTF]  = { 0, 0, 0x60, 0, 0x17, 2 },   /* its interface device */
++};
++
++struct QcomSlimbusState {
++    SysBusDevice parent_obj;
++
++    MemoryRegion iomem;
++    qemu_irq irq;
++
++    uint32_t regs[SLIM_SIZE / 4];
++    uint32_t int_stat;
++    uint32_t tx[MGR_MSG_WORDS];
++    uint32_t tx_len;            /* bytes written into the TX buffer */
++    uint32_t rx[RX_QUEUE][MGR_MSG_WORDS];
++    uint32_t rx_head, rx_count;
++    bool enumerated;
++    uint8_t laddr[NUM_DEVS];
++    uint8_t codec[CODEC_REGS];
++    uint8_t intf[CODEC_REGS];
++};
++
++static const uint8_t slice_size[8] = { 1, 2, 3, 4, 6, 8, 12, 16 };
++
++static void slim_update_irq(QcomSlimbusState *s)
++{
++    qemu_set_irq(s->irq, !!(s->int_stat & s->regs[MGR_INT_EN / 4]));
++}
++
++static void slim_rx_push(QcomSlimbusState *s, const uint8_t *msg, int len)
++{
++    uint32_t *w;
++
++    if (s->rx_count == RX_QUEUE) {
++        qemu_log_mask(LOG_GUEST_ERROR, "qcom-slimbus: RX queue full\n");
++        return;
++    }
++    w = s->rx[(s->rx_head + s->rx_count) % RX_QUEUE];
++    memset(w, 0, MGR_MSG_WORDS * 4);
++    for (int i = 0; i < len && i < MGR_MSG_WORDS * 4; i++) {
++        w[i / 4] |= (uint32_t)msg[i] << (8 * (i % 4));
++    }
++    s->rx_count++;
++    s->int_stat |= MGR_INT_RX_MSG_RCVD;
++    slim_update_irq(s);
++}
++
++static void slim_report_present(QcomSlimbusState *s)
++{
++    for (int d = 0; d < NUM_DEVS; d++) {
++        uint8_t msg[10] = { 10 | MT_CORE << 5, MC_REPORT_PRESENT };
++
++        for (int i = 0; i < 6; i++) {
++            msg[2 + i] = slim_eaddr[d][5 - i];
++        }
++        slim_rx_push(s, msg, sizeof(msg));
++    }
++}
++
++static int slim_dev_at(QcomSlimbusState *s, uint8_t la)
++{
++    for (int d = 0; d < NUM_DEVS; d++) {
++        if (s->laddr[d] == la) {
++            return d;
++        }
++    }
++    return -1;
++}
++
++static uint8_t *slim_regs(QcomSlimbusState *s, int dev)
++{
++    return dev == DEV_CODEC ? s->codec : dev == DEV_INTF ? s->intf : NULL;
++}
++
++/* A value element access: register file offset and length from @ec */
++static bool slim_element(uint16_t ec, unsigned *reg, unsigned *len)
++{
++    unsigned addr = ec >> 4;
++
++    *len = slice_size[ec & 7];
++    if (addr < CODEC_REG_BASE || addr + *len > CODEC_REG_BASE + CODEC_REGS) {
++        return false;
++    }
++    *reg = addr - CODEC_REG_BASE;
++    return true;
++}
++
++static void slim_handle_tx(QcomSlimbusState *s)
++{
++    uint8_t m[MGR_MSG_WORDS * 4];
++    uint8_t len, mt, mc, la;
++    bool logical;
++    int dev;
++
++    for (int i = 0; i < sizeof(m); i++) {
++        m[i] = s->tx[i / 4] >> (8 * (i % 4));
++    }
++    len = m[0] & 0x1f;
++    mt = (m[0] >> 5) & 7;
++    mc = m[1] & 0x7f;                       /* bit 7: destination type */
++    logical = !(s->tx[0] & BIT(15));
++    la = m[2];
++    trace_qcom_slimbus_tx(mt, mc, la, len);
++    s->int_stat |= MGR_INT_TX_MSG_SENT;
++
++    if (mt != MT_CORE) {
++        goto done;
++    }
++    switch (mc) {
++    case MC_ASSIGN_LADDR: {
++        /* destination: the enumeration address in bytes 2..7 */
++        uint8_t ea[6];
++
++        for (int i = 0; i < 6; i++) {
++            ea[i] = m[7 - i];
++        }
++        for (int d = 0; d < NUM_DEVS; d++) {
++            if (!memcmp(ea, slim_eaddr[d], 6)) {
++                s->laddr[d] = m[8];
++            }
++        }
++        break;
++    }
++    case MC_REQUEST_VALUE:
++    case MC_REQUEST_INFO:
++    case MC_REQUEST_CLR_INFO:
++    case MC_REQUEST_CHG_VAL: {
++        uint8_t tid = m[3];
++        uint16_t ec = m[4] | m[5] << 8;
++        uint8_t reply[4 + 16] = { 0 };
++        unsigned reg, n = 1;
++        uint8_t *regs;
++
++        dev = logical ? slim_dev_at(s, la) : -1;
++        regs = dev >= 0 ? slim_regs(s, dev) : NULL;
++        if (regs && slim_element(ec, &reg, &n)) {
++            memcpy(&reply[4], &regs[reg], n);
++            trace_qcom_slimbus_read(dev, reg, n, reply[4]);
++        } else if (!slim_element(ec, &reg, &n)) {
++            n = slice_size[ec & 7];
++        }
++        if (mc == MC_REQUEST_CHG_VAL && regs) {
++            memcpy(&regs[reg], &m[6], n);
++        }
++        reply[0] = (4 + n) | MT_CORE << 5;
++        reply[1] = mc == MC_REQUEST_VALUE || mc == MC_REQUEST_CHG_VAL ?
++                   MC_REPLY_VALUE : MC_REPLY_INFO;
++        reply[2] = la;
++        reply[3] = tid;
++        slim_rx_push(s, reply, 4 + n);
++        break;
++    }
++    case MC_CHANGE_VALUE: {
++        uint16_t ec = m[3] | m[4] << 8;
++        unsigned reg, n;
++        uint8_t *regs;
++
++        dev = logical ? slim_dev_at(s, la) : -1;
++        regs = dev >= 0 ? slim_regs(s, dev) : NULL;
++        if (regs && slim_element(ec, &reg, &n) && 5 + n <= len) {
++            memcpy(&regs[reg], &m[5], n);
++            trace_qcom_slimbus_write(dev, reg, n, m[5]);
++        }
++        break;
++    }
++    case MC_RECONFIGURE_NOW:
++        s->int_stat |= MGR_INT_RECFG_DONE;
++        break;
++    }
++done:
++    slim_update_irq(s);
++}
++
++static uint64_t slim_read(void *opaque, hwaddr offset, unsigned size)
++{
++    QcomSlimbusState *s = opaque;
++
++    switch (offset) {
++    case COMP_CFG:
++        return s->regs[0] & 0xffff;             /* version 0: the v1 map */
++    case MGR_INT_STAT:
++        return s->int_stat;
++    case MGR_STATUS:
++        return 0;
++    }
++    if (offset >= MGR_RX_MSG && offset < MGR_RX_MSG + MGR_MSG_WORDS * 4) {
++        return s->rx_count ? s->rx[s->rx_head][(offset - MGR_RX_MSG) / 4] : 0;
++    }
++    return s->regs[offset / 4];
++}
++
++static void slim_write(void *opaque, hwaddr offset, uint64_t value,
++                       unsigned size)
++{
++    QcomSlimbusState *s = opaque;
++
++    if (offset >= MGR_TX_MSG && offset < MGR_TX_MSG + MGR_MSG_WORDS * 4) {
++        int i = (offset - MGR_TX_MSG) / 4;
++
++        if (i == 0) {
++            memset(s->tx, 0, sizeof(s->tx));
++            s->tx_len = 0;
++        }
++        s->tx[i] = value;
++        s->tx_len = MAX(s->tx_len, (i + 1) * 4);
++        if (s->tx_len >= (s->tx[0] & 0x1f)) {
++            slim_handle_tx(s);
++            s->tx_len = 0;
++        }
++        return;
++    }
++    switch (offset) {
++    case MGR_INT_CLR:
++        if ((value & MGR_INT_RX_MSG_RCVD) && s->rx_count) {
++            s->rx_head = (s->rx_head + 1) % RX_QUEUE;
++            s->rx_count--;
++        }
++        s->int_stat &= ~value;
++        if (s->rx_count) {
++            s->int_stat |= MGR_INT_RX_MSG_RCVD;
++        }
++        slim_update_irq(s);
++        return;
++    case MGR_INT_EN:
++        s->regs[offset / 4] = value;
++        slim_update_irq(s);
++        return;
++    case COMP_CFG:
++        s->regs[0] = value;
++        /* with the manager and framer running, the devices show up */
++        if ((value & 1) && (s->regs[MGR_CFG / 4] & 1) && !s->enumerated) {
++            s->enumerated = true;
++            slim_report_present(s);
++        }
++        return;
++    }
++    s->regs[offset / 4] = value;
++}
++
++static const MemoryRegionOps slim_ops = {
++    .read = slim_read,
++    .write = slim_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void slim_reset(DeviceState *dev)
++{
++    QcomSlimbusState *s = QCOM_SLIMBUS(dev);
++
++    memset(s->regs, 0, sizeof(s->regs));
++    s->int_stat = 0;
++    s->tx_len = 0;
++    s->rx_head = s->rx_count = 0;
++    s->enumerated = false;
++    memset(s->laddr, 0xff, sizeof(s->laddr));
++    memset(s->codec, 0, sizeof(s->codec));
++    memset(s->intf, 0, sizeof(s->intf));
++    /* WCD9310: chip id 2.0.0.1 ("tabla_codec"), version 2.0 */
++    s->codec[0x04] = 2;
++    s->codec[0x07] = 1;
++    s->codec[0x08] = 0x22;
++    qemu_set_irq(s->irq, 0);
++}
++
++static void slim_init(Object *obj)
++{
++    QcomSlimbusState *s = QCOM_SLIMBUS(obj);
++
++    memory_region_init_io(&s->iomem, obj, &slim_ops, s, TYPE_QCOM_SLIMBUS,
++                          SLIM_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++}
++
++static const VMStateDescription vmstate_slim = {
++    .name = TYPE_QCOM_SLIMBUS,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32_ARRAY(regs, QcomSlimbusState, SLIM_SIZE / 4),
++        VMSTATE_UINT32(int_stat, QcomSlimbusState),
++        VMSTATE_UINT32_ARRAY(tx, QcomSlimbusState, MGR_MSG_WORDS),
++        VMSTATE_UINT32(tx_len, QcomSlimbusState),
++        VMSTATE_UINT32_2DARRAY(rx, QcomSlimbusState, RX_QUEUE, MGR_MSG_WORDS),
++        VMSTATE_UINT32(rx_head, QcomSlimbusState),
++        VMSTATE_UINT32(rx_count, QcomSlimbusState),
++        VMSTATE_BOOL(enumerated, QcomSlimbusState),
++        VMSTATE_UINT8_ARRAY(laddr, QcomSlimbusState, NUM_DEVS),
++        VMSTATE_UINT8_ARRAY(codec, QcomSlimbusState, CODEC_REGS),
++        VMSTATE_UINT8_ARRAY(intf, QcomSlimbusState, CODEC_REGS),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static void slim_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, slim_reset);
++    dc->vmsd = &vmstate_slim;
++}
++
++static const TypeInfo slim_info = {
++    .name = TYPE_QCOM_SLIMBUS,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(QcomSlimbusState),
++    .instance_init = slim_init,
++    .class_init = slim_class_init,
++};
++
++static void slim_register_types(void)
++{
++    type_register_static(&slim_info);
++}
++
++type_init(slim_register_types)
+diff --git a/hw/audio/trace-events b/hw/audio/trace-events
+index ea501f4..0d13ebf 100644
+--- a/hw/audio/trace-events
++++ b/hw/audio/trace-events
+@@ -71,3 +71,14 @@ virtio_snd_handle_event(void) "event queue callback called"
+ virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
+ virtio_snd_handle_tx_xfer(void) "tx queue callback called"
+ virtio_snd_handle_rx_xfer(void) "rx queue callback called"
++
++# qcom_lpass_q6.c
++qcom_lpass_q6_boot(int cid) "firmware up: apr_audio_svc on SMD channel %d"
++qcom_lpass_q6_smd(uint32_t state, uint32_t ours) "Linux side state %u, ours %u"
++qcom_lpass_q6_apr_recv(uint8_t svc, uint16_t port, uint32_t opcode, uint32_t token, int len) "svc %u port 0x%04x opcode 0x%08x token 0x%x len %d"
++qcom_lpass_q6_apr_send(uint8_t svc, uint16_t port, uint32_t opcode, uint32_t token) "svc %u port 0x%04x opcode 0x%08x token 0x%x"
++
++# qcom_slimbus.c
++qcom_slimbus_tx(uint8_t mt, uint8_t mc, uint8_t la, uint8_t len) "message type %u code 0x%02x to 0x%02x, %u bytes"
++qcom_slimbus_read(int dev, unsigned reg, unsigned len, uint8_t first) "device %d register 0x%03x, %u bytes: 0x%02x..."
++qcom_slimbus_write(int dev, unsigned reg, unsigned len, uint8_t first) "device %d register 0x%03x, %u bytes: 0x%02x..."

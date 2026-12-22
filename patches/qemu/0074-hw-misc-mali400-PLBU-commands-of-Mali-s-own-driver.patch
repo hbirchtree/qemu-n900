@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:12:35 +0100
+Subject: [PATCH] hw/misc/mali400: PLBU commands of Mali's own driver
+
+Mali's r3p2 driver uses PLBU list commands Lima does not:
+
+- register writes 0x103 and 0x104 set the tile heap start and end;
+- 0xa0000000 | reg stores a PLBU register to memory at the address in
+  the low word: its lists end by storing the heap pointer and end and
+  the viewport, which the driver reads back (the values are written,
+  not read: the memory holds zeros before the job);
+- 0xd0000000 ends the list.
+
+Move the register writes into a helper, add the heap registers, the
+stores and the end command, and trace draws and stores.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_gp.c | 173 ++++++++++++++++++++++++++++++-------------
+ hw/misc/trace-events |   2 +
+ 2 files changed, 125 insertions(+), 50 deletions(-)
+
+diff --git a/hw/misc/mali400_gp.c b/hw/misc/mali400_gp.c
+index f3a0a94..30d7de8 100644
+--- a/hw/misc/mali400_gp.c
++++ b/hw/misc/mali400_gp.c
+@@ -1000,6 +1000,9 @@ static bool plb_draw(PLBU *pl, uint32_t mode, uint32_t start, uint32_t count,
+     /* rectangles are blits set up by the driver without a vertex shader */
+     uint32_t draw = mode == 0xf ? UINT32_MAX : pl->draw++;
+ 
++    trace_mali400_plbu_draw(mode, start, count, indexed, pl->tiled_w,
++                            pl->tiled_h);
++
+     if (indexed) {
+         pl->vbase = pl->indexed_dest;
+     } else if (!pl->force_point_size && draw < pl->ndraws) {
+@@ -1101,6 +1104,106 @@ static float f32(uint32_t v)
+     return f;
+ }
+ 
++/* A PLBU register write, from the command list or loaded from memory */
++static bool plb_write_reg(PLBU *pl, uint32_t reg, uint32_t lo)
++{
++    switch (reg) {
++    case 0x100:
++        pl->indexed_dest = lo;
++        break;
++    case 0x101:
++        pl->indices = lo;
++        break;
++    case 0x102:
++        pl->pt_size_addr = lo;
++        break;
++    case 0x103:
++        /* tile heap start and end, as Mali's own driver sets them */
++        pl->heap_ptr = ROUND_UP(lo, 8);
++        break;
++    case 0x104:
++        pl->heap_end = lo;
++        break;
++    case 0x105:
++        pl->vp_bottom = f32(lo);
++        break;
++    case 0x106:
++        pl->vp_top = f32(lo);
++        break;
++    case 0x107:
++        pl->vp_left = f32(lo);
++        break;
++    case 0x108:
++        pl->vp_right = f32(lo);
++        break;
++    case 0x109:
++        pl->tiled_w = (lo >> 24) + 1;
++        pl->tiled_h = ((lo >> 8) & 0xffff) + 1;
++        break;
++    case 0x10a:
++        break;
++    case 0x10b:
++        pl->cull = lo & 0xf0000;
++        pl->index_size = (lo >> 9) & 7;
++        pl->force_point_size = lo & 0x1000;
++        pl->pt_size_addr = 0;
++        break;
++    case 0x10c:
++        pl->shift_min = lo >> 28;
++        pl->shift_h = (lo >> 16) & 0xfff;
++        pl->shift_w = lo & 0xffff;
++        break;
++    case 0x10d:
++        pl->prim_size = f32(lo);
++        break;
++    case 0x10e:
++        pl->depth_near = f32(lo);
++        break;
++    case 0x10f:
++        pl->depth_far = f32(lo);
++        break;
++    default:
++        return false;
++    }
++    return true;
++}
++
++static uint32_t f32_bits(float f)
++{
++    uint32_t v;
++
++    memcpy(&v, &f, 4);
++    return v;
++}
++
++/* The registers a list can store back to memory */
++static bool plb_read_reg(PLBU *pl, uint32_t reg, uint32_t *val)
++{
++    switch (reg) {
++    case 0x103:
++        *val = pl->heap_ptr;
++        break;
++    case 0x104:
++        *val = pl->heap_end;
++        break;
++    case 0x105:
++        *val = f32_bits(pl->vp_bottom);
++        break;
++    case 0x106:
++        *val = f32_bits(pl->vp_top);
++        break;
++    case 0x107:
++        *val = f32_bits(pl->vp_left);
++        break;
++    case 0x108:
++        *val = f32_bits(pl->vp_right);
++        break;
++    default:
++        return false;
++    }
++    return true;
++}
++
+ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+                         const VSState *vst)
+ {
+@@ -1139,60 +1242,30 @@ static bool gp_run_plbu(MaliCore *c, uint32_t start, uint32_t end,
+ 
+             ok = plb_draw(&pl, (hi >> 16) & 0x1f, lo & 0xffffff, count, true);
+         } else if ((hi & 0xff000000) == 0x10000000) {
+-            switch (hi & 0xfff) {
+-            case 0x100:
+-                pl.indexed_dest = lo;
+-                break;
+-            case 0x101:
+-                pl.indices = lo;
+-                break;
+-            case 0x102:
+-                pl.pt_size_addr = lo;
+-                break;
+-            case 0x105:
+-                pl.vp_bottom = f32(lo);
+-                break;
+-            case 0x106:
+-                pl.vp_top = f32(lo);
+-                break;
+-            case 0x107:
+-                pl.vp_left = f32(lo);
+-                break;
+-            case 0x108:
+-                pl.vp_right = f32(lo);
+-                break;
+-            case 0x109:
+-                pl.tiled_w = (lo >> 24) + 1;
+-                pl.tiled_h = ((lo >> 8) & 0xffff) + 1;
+-                break;
+-            case 0x10a:
+-                break;
+-            case 0x10b:
+-                pl.cull = lo & 0xf0000;
+-                pl.index_size = (lo >> 9) & 7;
+-                pl.force_point_size = lo & 0x1000;
+-                pl.pt_size_addr = 0;
+-                break;
+-            case 0x10c:
+-                pl.shift_min = lo >> 28;
+-                pl.shift_h = (lo >> 16) & 0xfff;
+-                pl.shift_w = lo & 0xffff;
+-                break;
+-            case 0x10d:
+-                pl.prim_size = f32(lo);
+-                break;
+-            case 0x10e:
+-                pl.depth_near = f32(lo);
+-                break;
+-            case 0x10f:
+-                pl.depth_far = f32(lo);
+-                break;
+-            default:
++            if (!plb_write_reg(&pl, hi & 0xfff, lo)) {
+                 qemu_log_mask(LOG_UNIMP,
+                               "mali400: unknown PLBU command %08x %08x\n",
+                               lo, hi);
+-                break;
+             }
++        } else if ((hi & 0xff000000) == 0xa0000000) {
++            /*
++             * Store a register to memory at lo: Mali's own driver ends its
++             * lists with these to read back the tile heap pointer and the
++             * viewport.
++             */
++            uint32_t val;
++
++            if (plb_read_reg(&pl, hi & 0xfff, &val)) {
++                trace_mali400_plbu_store(hi & 0xfff, lo, val);
++                mali_st32(m, lo, val);
++            } else {
++                qemu_log_mask(LOG_UNIMP,
++                              "mali400: unknown PLBU command %08x %08x\n",
++                              lo, hi);
++            }
++        } else if (hi == 0xd0000000) {
++            /* end of the command list */
++            break;
+         } else if ((hi & 0xff000000) == 0x28000000) {
+             plb_finish(&pl);
+             pl.array_addr = lo;
+diff --git a/hw/misc/trace-events b/hw/misc/trace-events
+index 97f6d05..2853423 100644
+--- a/hw/misc/trace-events
++++ b/hw/misc/trace-events
+@@ -477,6 +477,8 @@ mali400_pp_job(int pp, uint32_t stream, int width, int height) "pp%d stream 0x%0
+ mali400_pp_wb(int pp, int unit, uint32_t type, uint32_t addr, uint32_t fmt, uint32_t layout, uint32_t pitch, uint32_t flags) "pp%d wb%d type %u addr 0x%08x format 0x%x layout %u pitch %u flags 0x%x"
+ mali400_pp_rsw(uint32_t addr, uint32_t shader, uint32_t w2, uint32_t w3, uint32_t w8, uint32_t w13) "rsw 0x%08x shader 0x%08x blend 0x%08x depth 0x%08x w8 0x%08x w13 0x%08x"
+ mali400_pp_tex(uint32_t addr, uint32_t fmt, uint32_t w, uint32_t h, int tiled, uint32_t mip0, uint32_t mip1, int min_lod16, int max_lod16, int bias16) "tex 0x%08x format 0x%x %ux%u tiled %d mip0 0x%08x mip1 0x%08x lod*16 %d..%d bias*16 %d"
++mali400_plbu_store(uint32_t reg, uint32_t addr, uint32_t val) "register 0x%03x to 0x%08x: 0x%08x"
++mali400_plbu_draw(uint32_t mode, uint32_t start, uint32_t count, bool indexed, uint32_t tw, uint32_t th) "mode %u start %u count %u indexed %d tiles %ux%u"
+ mali400_job_done(const char *core, int result, uint32_t irq) "%s result %d irq 0x%x"
+ 
+ # exynos4412_adc.c

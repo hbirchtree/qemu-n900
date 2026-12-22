@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:31:52 +0100
+Subject: [PATCH] target/arm: Give the Krait a valid FPSID
+
+The made-up Krait FPSID had bit 20 set, which Linux reads as "no double
+precision": Linux 3.4 then leaves the VFP disabled and kills the first
+program using it (Android's init, with SIGILL).  Report what Qualcomm's
+VFP reports on MSM8960: implementer 0x51, subarchitecture 0x40, part 0x6f,
+variant 2:
+
+  VFP support v0.3: implementor 51 architecture 64 part 6f variant 2 rev 0
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ target/arm/tcg/cpu32.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/target/arm/tcg/cpu32.c b/target/arm/tcg/cpu32.c
+index 6c65cae..f7b5108 100644
+--- a/target/arm/tcg/cpu32.c
++++ b/target/arm/tcg/cpu32.c
+@@ -576,7 +576,8 @@ static void krait_initfn(Object *obj)
+     unset_feature(&cpu->env, ARM_FEATURE_DUMMY_C15_REGS);
+     set_feature(&cpu->env, ARM_FEATURE_KRAIT_VENUM);
+     cpu->midr = 0x511f06f0;     /* Krait 300 r1p0, as /proc/cpuinfo says */
+-    cpu->reset_fpsid = 0x511f0040;
++    /* Qualcomm VFP, subarchitecture 0x40, part 0x6f (as MSM8960 reports) */
++    cpu->reset_fpsid = 0x51406f20;
+     SET_IDREG(isar, ID_PFR1, 0x00000011);  /* no virtualization, timer */
+     cpu->ccsidr[0] = 0x7007e01a; /* 16K L1 dcache */
+     cpu->ccsidr[1] = 0x2007e01a; /* 16K L1 icache */

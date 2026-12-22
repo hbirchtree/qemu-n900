@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:39:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Run vertex shaders that store, even
+ without drawing
+
+A vertex shader with stg/stp/stl has side effects: run it when the
+scissor is empty too, and never take its results from the vertex cache.
+Qualcomm's driver implements transform feedback with such shaders and an
+empty scissor.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c     | 15 +++++++++++++--
+ hw/misc/adreno3xx_internal.h |  1 +
+ hw/misc/adreno3xx_ir3.c      |  5 +++++
+ 3 files changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 47b2830..dab1e31 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -2346,6 +2346,7 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     const Ir3Program *vs;
+     uint32_t count = dp->count;
+     uint32_t *vidx;         /* per draw vertex: index into verts or ~0 */
++    bool no_raster;
+ 
+     int64_t t0 = get_clock_realtime(), t1;
+ 
+@@ -2376,7 +2377,13 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     setup_scissor(g, j);
+     setup_rb_state(g, j);
+     j->resolve = rb_mode == RB_RESOLVE_PASS;
+-    if (j->sx0 >= j->sx1 || j->sy0 >= j->sy1) {
++    /*
++     * Nothing to draw, but a vertex shader that stores to memory still
++     * runs: Qualcomm's driver does transform feedback that way, with an
++     * empty scissor.
++     */
++    no_raster = j->sx0 >= j->sx1 || j->sy0 >= j->sy1;
++    if (no_raster && !vs->stores) {
+         return;
+     }
+ 
+@@ -2439,7 +2446,7 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+             j->verts = g_renew(A3xxVert, j->verts, j->vcap);
+         }
+         j->nverts = j->nuniq;
+-        key = vs_key(g, j, dp, minidx, maxidx);
++        key = vs->stores ? 0 : vs_key(g, j, dp, minidx, maxidx);
+         if (!vcache_get(d, j, key)) {
+             j->phase = PHASE_VS;
+             j->nchunks = DIV_ROUND_UP(j->nuniq, VS_BATCH);
+@@ -2464,6 +2471,10 @@ void a3xx_draw(A3xxGpu *g, const A3xxDrawParams *dp)
+     t1 = get_clock_realtime();
+     g->ns_vs += t1 - t0;
+     t0 = t1;
++    if (no_raster) {
++        g_free(vidx);
++        return;
++    }
+     if (j->resolve) {
+         do_resolve(g, j, mem);
+         g_free(vidx);
+diff --git a/hw/misc/adreno3xx_internal.h b/hw/misc/adreno3xx_internal.h
+index 096b2e4..e85a844 100644
+--- a/hw/misc/adreno3xx_internal.h
++++ b/hw/misc/adreno3xx_internal.h
+@@ -457,6 +457,7 @@ typedef struct Ir3Program {
+     uint32_t *words;
+     Ir3Op *ops;
+     bool bad;               /* contains undecodable instructions */
++    bool stores;            /* writes memory (stg/stp/stl) */
+ } Ir3Program;
+ 
+ #define IR3_NREGS 256       /* r0.x .. r63.w, also hr0.x .. hr63.w */
+diff --git a/hw/misc/adreno3xx_ir3.c b/hw/misc/adreno3xx_ir3.c
+index 803315b..5be8e22 100644
+--- a/hw/misc/adreno3xx_ir3.c
++++ b/hw/misc/adreno3xx_ir3.c
+@@ -582,6 +582,7 @@ Ir3Program *ir3_program_get(A3xxGpu *g, int stage)
+     p->words = g_memdup2(src, len * 8);
+     p->ops = g_new0(Ir3Op, len);
+     p->bad = false;
++    p->stores = false;
+     for (uint32_t i = 0; i < len; i++) {
+         if (!ir3_decode(src[2 * i], src[2 * i + 1], &p->ops[i])) {
+             qemu_log_mask(LOG_UNIMP, "adreno3xx: %s shader instruction %u "
+@@ -589,6 +590,10 @@ Ir3Program *ir3_program_get(A3xxGpu *g, int stage)
+                           stage ? "FS" : "VS", i, src[2 * i + 1], src[2 * i]);
+             p->ops[i].cat = 7;  /* treated as nop */
+         }
++        if (p->ops[i].cat == 6 && (p->ops[i].opc == 3 || p->ops[i].opc == 4 ||
++                                   p->ops[i].opc == 5 || p->ops[i].opc == 11)) {
++            p->stores = true;
++        }
+     }
+     if (g->debug & A3XX_DBG_SHADER) {
+         char buf[160];

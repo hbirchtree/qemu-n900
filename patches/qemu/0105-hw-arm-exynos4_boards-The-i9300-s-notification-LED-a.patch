@@ -1,0 +1,163 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 09:33:02 +0100
+Subject: [PATCH] hw/arm/exynos4_boards: The i9300's notification LED and board
+ revision
+
+The S III's AN30259A sits at 0x30 on a bit-banged I2C bus on gpf2-7
+(SDA) and gpf2-6 (SCL), Samsung's i2c-gpio.21.  Its colour, blinking
+included, is the machine's "light" property as "#rrggbb", the same as
+the N900's, so that front ends can poll it with qom-get /machine light.
+
+The board revision passed in ATAG_REVISION becomes the machine property
+"board-revision", 12 by default.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig          |  1 +
+ hw/arm/exynos4_boards.c | 63 +++++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 62 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index d9c3511..d28cfda 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -64,6 +64,7 @@ config EXYNOS4
+     select MAX77686
+     select MAX77693
+     select MAX17047
++    select AN30259A
+     select MALI400
+     select MMS114
+     select PL310 # cache controller
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index d37bfc3..f6654ff 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -39,6 +39,8 @@
+ #include "system/blockdev.h"
+ #include "hw/net/lan9118.h"
+ #include "ui/input.h"
++#include "qapi/visitor.h"
++#include "hw/misc/an30259a.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/boards.h"
+ #include "hw/core/irq.h"
+@@ -227,6 +229,8 @@ typedef struct I9300GpioI2C {
+ static const I9300GpioI2C i9300_i2c_if_pmic = { 1, "gpm2", 0, 1 };
+ /* i2c-10: MAX17047 fuel gauge */
+ static const I9300GpioI2C i9300_i2c_fuel = { 0, "gpf1", 5, 4 };
++/* i2c-21: AN30259A notification LED */
++static const I9300GpioI2C i9300_i2c_led = { 0, "gpf2", 7, 6 };
+ 
+ /*
+  * The phone's keys are gpio-keys, active low: power on gpx2-7, volume up
+@@ -251,6 +255,8 @@ typedef struct I9300MachineState {
+     Exynos4412State soc;
+     qemu_irq key[ARRAY_SIZE(i9300_keys)];
+     QemuInputHandlerState *key_handler;
++    DeviceState *led;
++    uint32_t board_rev;
+     MemoryRegion dram;
+     struct arm_boot_info binfo;
+ } I9300MachineState;
+@@ -308,6 +314,27 @@ static const QemuInputHandler i9300_key_handler = {
+     .event = i9300_key_event,
+ };
+ 
++/*
++ * The notification LED's colour now, as "#rrggbb" (what the N900 offers).
++ * Samsung's drivers keep the LED currents low (CM11 blinks red at 0x14 for a
++ * low battery); 0x28 counts as full brightness.
++ */
++#define I9300_LED_FULL_CURRENT 0x28
++
++static int i9300_light_level(I9300MachineState *s, int ch)
++{
++    return MIN(an30259a_brightness(s->led, ch) * 255 / I9300_LED_FULL_CURRENT,
++               255);
++}
++
++static char *i9300_get_light(Object *obj, Error **errp)
++{
++    I9300MachineState *s = I9300_MACHINE(obj);
++
++    return g_strdup_printf("#%02x%02x%02x", i9300_light_level(s, 0),
++                           i9300_light_level(s, 1), i9300_light_level(s, 2));
++}
++
+ static void i9300_init(MachineState *machine)
+ {
+     I9300MachineState *s = I9300_MACHINE(machine);
+@@ -355,6 +382,14 @@ static void i9300_init(MachineState *machine)
+     qdev_connect_gpio_out_named(dev, "alert", 0,
+                                 exynos4412_gpio_in(soc, 1, "gpx2", 3));
+ 
++    /* Notification LED: red, green and blue on channels 1 to 3 */
++    bus = i9300_gpio_i2c(soc, &i9300_i2c_led);
++    s->led = DEVICE(i2c_slave_new(TYPE_AN30259A, 0x30));
++    object_property_add_child(OBJECT(machine), TYPE_AN30259A,
++                              OBJECT(s->led));
++    i2c_slave_realize_and_unref(I2C_SLAVE(s->led), bus, &error_fatal);
++    object_property_add_str(OBJECT(machine), "light", i9300_get_light, NULL);
++
+     /* Keys, released */
+     for (int i = 0; i < ARRAY_SIZE(i9300_keys); i++) {
+         s->key[i] = exynos4412_gpio_in(soc, 1, i9300_keys[i].bank,
+@@ -395,8 +430,8 @@ static void i9300_init(MachineState *machine)
+      * Device tree kernels ignore it.
+      */
+     s->binfo.board_id = 3765;
+-    /* and the board revision of a production GT-I9300 */
+-    s->binfo.board_rev = 12;
++    /* and the board revision, 12 on production GT-I9300s */
++    s->binfo.board_rev = s->board_rev;
+     /* Linux runs in the non-secure world under the boot ROM's monitor */
+     s->binfo.board_setup_addr = EXYNOS4412_BOARD_SETUP_ADDR;
+     s->binfo.write_board_setup = i9300_write_board_setup;
+@@ -406,6 +441,23 @@ static void i9300_init(MachineState *machine)
+     arm_load_kernel(soc->cpu[0], machine, &s->binfo);
+ }
+ 
++static void i9300_get_board_rev(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &I9300_MACHINE(obj)->board_rev, errp);
++}
++
++static void i9300_set_board_rev(Object *obj, Visitor *v, const char *name,
++                                void *opaque, Error **errp)
++{
++    visit_type_uint32(v, name, &I9300_MACHINE(obj)->board_rev, errp);
++}
++
++static void i9300_instance_init(Object *obj)
++{
++    I9300_MACHINE(obj)->board_rev = 12;
++}
++
+ static void i9300_class_init(ObjectClass *oc, const void *data)
+ {
+     MachineClass *mc = MACHINE_CLASS(oc);
+@@ -421,6 +473,12 @@ static void i9300_class_init(ObjectClass *oc, const void *data)
+     mc->min_cpus = EXYNOS4412_NCPUS;
+     mc->default_cpus = EXYNOS4412_NCPUS;
+     mc->default_ram_size = 1 * GiB;
++    object_class_property_add(oc, "board-revision", "uint32",
++                              i9300_get_board_rev, i9300_set_board_rev,
++                              NULL, NULL);
++    object_class_property_set_description(oc, "board-revision",
++        "Board revision passed in ATAG_REVISION (default 12, a production "
++        "GT-I9300)");
+     mc->default_ram_id = "exynos4412.dram";
+     mc->auto_create_sdcard = true;
+ }
+@@ -429,6 +487,7 @@ static const TypeInfo i9300_type = {
+     .name = TYPE_I9300_MACHINE,
+     .parent = TYPE_MACHINE,
+     .instance_size = sizeof(I9300MachineState),
++    .instance_init = i9300_instance_init,
+     .class_init = i9300_class_init,
+     .interfaces = arm_machine_interfaces,
+ };

@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:49:45 +0100
+Subject: [PATCH] hw/misc/mali400: Rasterise 4x multisampled pixels at the cost
+ of one
+
+The S III's GPU rasterises a 4x multisampled pixel as fast as a single
+sampled one (fragments hidden by depth: 1.35-1.8 cycles with 4x, 1.3-1.6
+without).  Count a multisampled pixel once, not each covered sample.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 9e2b849..75240b8 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -2417,6 +2417,7 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+                      * the shader still runs once, at the centre.
+                      */
+                     bool in = px >= x0 && px < x1 && py >= y0 && py < y1;
++                    bool raster = false;
+                     int i = (py - ty0) * 16 + (px - tx0);
+ 
+                     for (int sm = 0; sm < 4 && in; sm++) {
+@@ -2437,7 +2438,7 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+                         }
+                         zs = MIN(MAX(zs, 0.0f), 1.0f);
+                         zs24[l][sm] = (uint32_t)(zs * 16777215.0f + 0.5f);
+-                        rast++;
++                        raster = true;
+                         if (early_z && !pp_compare(rsw_bits(r, 3, 1, 3),
+                                                    zs24[l][sm],
+                                                    st->depth_s[sm][i])) {
+@@ -2445,6 +2446,7 @@ static void pp_shade_prim(PPState *st, int x0, int x1, int y0, int y1,
+                         }
+                         smask[l] |= 1 << sm;
+                     }
++                    rast += raster;     /* 4x costs by the pixel */
+                     setup(opaque, q, l, fx, fy, &z);    /* back to centre */
+                     q->fragcoord[l][2] = z + zoff;
+                     q->covered[l] = smask[l] != 0;

@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:06:00 +0100
+Subject: [PATCH] hw/arm: Add eMMC to the Exynos4412 and i9300
+
+Put a DesignWare MMC host at 0x12550000 (SPI 77) in the Exynos4412, and
+an eMMC card on it in the i9300 machine from -drive if=sd,index=1 (the
+microSD slot stays index 0).  Linux's dwmmc_exynos driver finds an 8-bit
+high speed MMC card and its partitions, and reads and writes them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/Kconfig              |  1 +
+ hw/arm/exynos4412.c         | 11 +++++++++++
+ hw/arm/exynos4_boards.c     | 13 ++++++++++++-
+ include/hw/arm/exynos4412.h |  1 +
+ 4 files changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/Kconfig b/hw/arm/Kconfig
+index 1f2e127..6287023 100644
+--- a/hw/arm/Kconfig
++++ b/hw/arm/Kconfig
+@@ -67,6 +67,7 @@ config EXYNOS4
+     select UNIMP
+     select PTIMER
+     select SDHCI
++    select DW_MMC
+     select USB_EHCI_SYSBUS
+     select OR_IRQ
+ 
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index a3f0da2..549cdd7 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -33,6 +33,7 @@
+ #include "hw/i2c/i2c.h"
+ #include "hw/misc/exynos_sysmmu.h"
+ #include "hw/misc/unimp.h"
++#include "hw/sd/dw_mmc.h"
+ #include "hw/sd/sdhci.h"
+ #include "hw/usb/hcd-ehci.h"
+ #include "system/address-spaces.h"
+@@ -56,6 +57,7 @@
+ #define EXYNOS4412_DSIM0_ADDR           0x11c80000
+ #define EXYNOS4412_SYSMMU_FIMD0_ADDR    0x11e20000
+ #define EXYNOS4412_SDHCI_ADDR(n)        (0x12510000 + 0x10000 * (n))
++#define EXYNOS4412_MSHC_ADDR            0x12550000
+ #define EXYNOS4412_EHCI_ADDR            0x12580000
+ #define EXYNOS4412_PDMA0_ADDR           0x12680000
+ #define EXYNOS4412_PDMA1_ADDR           0x12690000
+@@ -75,6 +77,7 @@ static const hwaddr exynos4412_pinctrl_addr[EXYNOS4412_NUM_PINCTRL] = {
+ #define SPI_UART(n)         (52 + (n))
+ #define SPI_I2C(n)          ((n) < 8 ? 58 + (n) : 93)
+ #define SPI_SDHCI(n)        (73 + (n))
++#define SPI_MSHC            77
+ #define SPI_PWM(n)          (37 + (n))
+ #define SPI_RTC_ALARM       44
+ #define SPI_RTC_TIC         45
+@@ -613,6 +616,14 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+         s->sdhci[n] = dev;
+     }
+ 
++    /* Mobile storage host controller, for eMMC; the board adds the card */
++    dev = qdev_new(TYPE_DWMMC);
++    sbd = SYS_BUS_DEVICE(dev);
++    sysbus_realize_and_unref(sbd, &error_fatal);
++    sysbus_mmio_map(sbd, 0, EXYNOS4412_MSHC_ADDR);
++    sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_MSHC));
++    s->mshc = dev;
++
+     /* Display controller, behind its System MMU */
+     dev = qdev_new(TYPE_EXYNOS_SYSMMU);
+     sbd = SYS_BUS_DEVICE(dev);
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index 4cc8924..bbf92d8 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -205,7 +205,8 @@ static const TypeInfo smdkc210_type = {
+ 
+ /*
+  * Samsung Galaxy S III (GT-I9300), on the "midas" platform: Exynos4412,
+- * 1 GiB of RAM, MAX77686 PMIC on I2C 7, microSD slot on SDHCI 2.
++ * 1 GiB of RAM, MAX77686 PMIC on I2C 7, microSD slot on SDHCI 2, eMMC on
++ * the DesignWare MMC host.
+  */
+ #define I9300_PMIC_I2C_BUS      7
+ #define I9300_PMIC_I2C_ADDR     0x09
+@@ -322,6 +323,16 @@ static void i9300_init(MachineState *machine)
+     }
+     qemu_set_irq(exynos4412_gpio_in(soc, 1, "gpx3", 4), di ? 0 : 1);
+ 
++    /* eMMC on the mobile storage host controller: -drive if=sd,index=1 */
++    di = drive_get(IF_SD, 0, 1);
++    if (di) {
++        dev = qdev_new(TYPE_EMMC);
++        qdev_prop_set_drive_err(dev, "drive", blk_by_legacy_dinfo(di),
++                                &error_fatal);
++        qdev_realize_and_unref(dev, qdev_get_child_bus(soc->mshc, "sd-bus"),
++                               &error_fatal);
++    }
++
+     s->binfo.ram_size = machine->ram_size;
+     s->binfo.loader_start = EXYNOS4412_DRAM_BASE_ADDR;
+     s->binfo.board_id = -1;
+diff --git a/include/hw/arm/exynos4412.h b/include/hw/arm/exynos4412.h
+index 510a7ce..1131e92 100644
+--- a/include/hw/arm/exynos4412.h
++++ b/include/hw/arm/exynos4412.h
+@@ -61,6 +61,7 @@ struct Exynos4412State {
+ 
+     I2CBus *i2c[EXYNOS4412_NUM_I2C];
+     DeviceState *sdhci[EXYNOS4412_NUM_SDHCI];
++    DeviceState *mshc;      /* DesignWare MMC host, eMMC on phones */
+     DeviceState *fimd;
+     ExynosSysmmuState *sysmmu_fimd;
+     DeviceState *gpu;       /* Mali-400 MP4, if the model is built in */

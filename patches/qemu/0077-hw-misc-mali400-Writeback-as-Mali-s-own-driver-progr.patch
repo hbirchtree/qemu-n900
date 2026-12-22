@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 00:13:09 +0100
+Subject: [PATCH] hw/misc/mali400: Writeback as Mali's own driver programs it
+
+Two things Lima does one way and Mali's r3p2 driver another:
+
+- Linear writeback was clipped to frame registers 10 and 11, which Lima
+  sets to the render target size (its "bounding box").  Mali's driver
+  leaves them at 0 for most jobs, which clipped every frame to its first
+  pixel, or at an earlier job's values.  Clip linear writes to the frame
+  height in register 17 (origin_y; in half pixels when fragment
+  coordinates are scaled, as both drivers do) and to the width the pitch
+  gives.
+
+- Layout 2 is 16x16 u-interleaved tiles with the pitch in tiles, as Lima
+  uses it and as Mali's driver uses it for its own tiled textures
+  (pitch 4, 36, 120 tiles).  But Mali's driver also sets layout 2 for
+  linear window surfaces, with the pitch in 8-byte units (360 for 720
+  pixels, 960 for 1920): SurfaceFlinger then samples them as linear
+  textures, and as tiles the writes ran far past the buffers.  No other
+  register differs between the two.  A tiled pitch is at most 256 tiles
+  (4096 pixels), so treat larger layout 2 pitches as linear.  This rule
+  is inferred, not documented.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 25 +++++++++++++++++++++----
+ 1 file changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 0f9a412..9769406 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -2630,7 +2630,17 @@ static void pp_pack_pixel(PPState *st, const uint32_t *wb, int i, uint8_t *out)
+ static void pp_tile_writeback(PPState *st)
+ {
+     uint32_t *f = st->job->frame;
+-    int fb_w = (f[10] & 0x3fff) + 1, fb_h = (f[11] & 0x3fff) + 1;
++    /*
++     * Linear writes stop at the frame height (register 17 holds it, in half
++     * pixels when fragment coordinates are scaled) and at the pitch.  The
++     * width and height registers 10 and 11 are no guide: Mali's own driver
++     * leaves them at 0 or at a previous job's values.
++     */
++    int fb_h = (f[17] & 0xffff) + 1;
++
++    if (f[21] & (1 << 2)) {
++        fb_h = (fb_h + 1) / 2;
++    }
+ 
+     for (int u = 0; u < 3; u++) {
+         const uint32_t *wb = st->job->wb[u];
+@@ -2648,8 +2658,15 @@ static void pp_tile_writeback(PPState *st)
+                 continue;
+             }
+             base = wb[1] + sample * wb[8];
+-            if (layout == 2) {
+-                /* 16x16 u-interleaved tiles, pitch in tiles */
++            /*
++             * Layout 2 is 16x16 u-interleaved tiles with the pitch in tiles,
++             * as Lima uses it.  Mali's own driver also sets layout 2 for
++             * linear targets such as window surfaces, with the pitch in
++             * 8-byte units as for layout 0 (inferred from what reads the
++             * results back).  A tiled pitch is at most 256 tiles, the
++             * 4096-pixel limit, so a larger one can only be linear.
++             */
++            if (layout == 2 && pitch <= 256) {
+                 uint32_t addr = base + (st->tile_y * pitch + st->tile_x) *
+                                 256 * bpp;
+                 uint8_t buf[256 * 8];
+@@ -2668,7 +2685,7 @@ static void pp_tile_writeback(PPState *st)
+                 for (int y = 0; y < 16; y++) {
+                     int py = st->tile_y * 16 + y;
+                     int px0 = st->tile_x * 16;
+-                    int n = MIN(16, fb_w - px0);
++                    int n = MIN(16, (int)(stride / bpp) - px0);
+                     uint8_t buf[16 * 8];
+ 
+                     if (py >= fb_h || n <= 0) {

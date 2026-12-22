@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:55:47 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add the other multimedia IOMMUs
+
+Besides the seven IOMMUs in the device tree, the APQ8064 has IOMMUs for
+the JPEG decoder (0x07300000), VPE (0x07400000), rotator (0x07700000),
+JPEG encoder (0x07800000) and video capture (0x07200000), each with two
+context banks.  Linux 3.4 probes all of them; when some fail, its context
+lookup later fails for the GPU too ("Could not find context
+<gfx3d_user>") and KGSL does not come up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c         | 5 +++++
+ include/hw/arm/qcom-apq8064.h | 9 +++++++--
+ 2 files changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 7ee0607..e1ec6fe 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -102,6 +102,11 @@ static const struct {
+     [APQ8064_IOMMU_VIDC_B]    = { "vidc-b", 0x07b00000, { 55, 56 }, 2 },
+     [APQ8064_IOMMU_GFX3D]     = { "gfx3d", 0x07c00000, { 69, 70 }, 3 },
+     [APQ8064_IOMMU_GFX3D1]    = { "gfx3d1", 0x07d00000, { 210, 211 }, 3 },
++    [APQ8064_IOMMU_JPEGD]     = { "jpegd", 0x07300000, { 66, 65 }, 2 },
++    [APQ8064_IOMMU_VPE]       = { "vpe", 0x07400000, { 52, 51 }, 2 },
++    [APQ8064_IOMMU_ROT]       = { "rot", 0x07700000, { 60, 59 }, 2 },
++    [APQ8064_IOMMU_IJPEG]     = { "ijpeg", 0x07800000, { 68, 67 }, 2 },
++    [APQ8064_IOMMU_VCAP]      = { "vcap", 0x07200000, { 237, 236 }, 2 },
+ };
+ 
+ static const struct {
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 7441b68..37cea9f 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -32,9 +32,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomApq8064State, QCOM_APQ8064)
+ #define APQ8064_NCPUS           4
+ #define APQ8064_NUM_GSBI        7
+ #define APQ8064_NUM_UART        2       /* the GSBI7 and GSBI6 UARTs */
+-#define APQ8064_NUM_IOMMU       7
++#define APQ8064_NUM_IOMMU       12
+ 
+-/* IOMMU instances, as in the device tree */
++/* IOMMU instances (the device tree lists the first seven) */
+ enum {
+     APQ8064_IOMMU_MDP_PORT0,
+     APQ8064_IOMMU_MDP_PORT1,
+@@ -43,6 +43,11 @@ enum {
+     APQ8064_IOMMU_VIDC_B,
+     APQ8064_IOMMU_GFX3D,
+     APQ8064_IOMMU_GFX3D1,
++    APQ8064_IOMMU_JPEGD,
++    APQ8064_IOMMU_VPE,
++    APQ8064_IOMMU_ROT,
++    APQ8064_IOMMU_IJPEG,
++    APQ8064_IOMMU_VCAP,
+ };
+ 
+ #define APQ8064_DRAM_BASE       0x80000000

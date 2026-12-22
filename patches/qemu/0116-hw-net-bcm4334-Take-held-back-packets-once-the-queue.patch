@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 14:17:40 +0100
+Subject: [PATCH] hw/net/bcm4334: Take held-back packets once the queue drains
+
+When the queue towards the host filled up, QEMU's network held packets
+back but nothing asked for them again, so a fast sender stalled until it
+retransmitted.  Flush the network queue when half the queue is free.
+An 8 MiB adb push over Wi-Fi now takes 7 s instead of minutes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/net/bcm4334.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/hw/net/bcm4334.c b/hw/net/bcm4334.c
+index 494cdd5..715c9d9 100644
+--- a/hw/net/bcm4334.c
++++ b/hw/net/bcm4334.c
+@@ -962,6 +962,10 @@ static int bcm4334_sdio_read(void *opaque, int fn, uint32_t addr,
+                 s->reading = NULL;
+                 s->txq_head = (s->txq_head + 1) % TXQ_LEN;
+                 s->txq_count--;
++                if (s->txq_count == TXQ_LEN / 2) {
++                    /* Room again for what the network held back */
++                    qemu_flush_queued_packets(qemu_get_queue(s->nic));
++                }
+             }
+         }
+         return 0;

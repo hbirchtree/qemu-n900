@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:02:27 +0100
+Subject: [PATCH] hw/misc/mali400: Fix tiled ETC1 texture addressing
+
+Block compressed textures are tiled in 16x16 pixel tiles holding 4x4
+blocks in u-interleaved order, with faces and layers 16 pixel aligned,
+not in tiles of 16x16 blocks.  Random ETC1 data now decodes like Mesa's
+software decoder apart from the base colour overflow cases the format
+leaves undefined.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400_pp.c | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/hw/misc/mali400_pp.c b/hw/misc/mali400_pp.c
+index 792210a..769143e 100644
+--- a/hw/misc/mali400_pp.c
++++ b/hw/misc/mali400_pp.c
+@@ -653,17 +653,19 @@ static void pp_fetch_texel(MaliMem *m, const PPTexDesc *t, int level,
+     float r = 0, g = 0, bl = 0, a = 1;
+ 
+     if (t->format == 0x20) {
+-        /* ETC1: 4x4 blocks of 8 bytes, 16x16 blocks per tile */
+-        uint32_t bw = DIV_ROUND_UP(w, 4), bh = DIV_ROUND_UP(h, 4);
++        /*
++         * ETC1: 4x4 pixel blocks of 8 bytes.  Tiled, a 16x16 pixel tile
++         * holds 4x4 blocks in u-interleaved order.
++         */
+         uint32_t bx = x / 4, by = y / 4;
+-        uint32_t face_size = ROUND_UP(bw, 16) * ROUND_UP(bh, 16) * 8;
++        uint32_t face_size = ROUND_UP(w, 16) * ROUND_UP(h, 16) / 2;
+ 
+         addr = base + face * face_size;
+         if (t->tiled) {
+-            uint32_t tpr = DIV_ROUND_UP(bw, 16);
++            uint32_t tpr = DIV_ROUND_UP(w, 16);
+ 
+-            addr += ((by / 16) * tpr + bx / 16) * 256 * 8 +
+-                    pp_uinterleave(bx, by) * 8;
++            addr += ((by / 4) * tpr + bx / 4) * 16 * 8 +
++                    pp_uinterleave(bx & 3, by & 3) * 8;
+         } else {
+             addr += by * t->stride + bx * 8;
+         }

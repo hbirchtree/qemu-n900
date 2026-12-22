@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 01:52:53 +0100
+Subject: [PATCH] hw/misc/qcom_apq8064_clk: Report the modem PLLs locked
+
+Google's Linux 3.4 kernels for APQ8064 wait for PLL0, PLL5, PLL6 and
+PLL7 of the modem subsystem to lock (clock-8960.c); report them locked
+like the other PLLs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_apq8064_clk.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+index c74420e..59d6efb 100644
+--- a/hw/misc/qcom_apq8064_clk.c
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -292,6 +292,11 @@ static const QcomClkBranch gcc_branches[] = {
+ };
+ 
+ static const QcomClkLock gcc_locks[] = {
++    /* modem PLLs that Linux 3.4 waits on (clock-8960.c) */
++    { 0x30d8, 16 }, /* pll0 */
++    { 0x30f8, 16 }, /* pll5 */
++    { 0x3118, 16 }, /* pll6 */
++    { 0x3138, 16 }, /* pll7 */
+     { 0x3158, 16 }, /* pll8 */
+     { 0x3178, 16 }, /* pll3 */
+     { 0x31d8, 16 }, /* pll14 */

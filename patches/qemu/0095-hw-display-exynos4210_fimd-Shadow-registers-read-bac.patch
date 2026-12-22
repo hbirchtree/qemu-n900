@@ -1,0 +1,108 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 06:29:47 +0100
+Subject: [PATCH] hw/display/exynos4210_fimd: Shadow registers read back the
+ active addresses
+
+The shadow address registers at 0x40a0 and up are read-only copies of
+the frame buffer start, end and size the window scans out, taken over
+from VIDWxxADD whenever the window is not write protected in SHADOWCON.
+The model kept them as plain read/write storage the guest never writes.
+
+Samsung's s3cfb driver waits after each window update until the shadow
+start address matches what it programmed, and only then signals the
+release fences of the update.  With the shadow registers reading 0 that
+wait never ended: overlay buffers were never released and Samsung's
+stock Android firmware hung in its boot animation.
+
+Latch the scanned out addresses into the shadow registers after every
+register write unless the window is protected, and ignore guest writes to
+them.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/display/exynos4210_fimd.c | 49 +++++++++++++++++++++---------------
+ 1 file changed, 29 insertions(+), 20 deletions(-)
+
+diff --git a/hw/display/exynos4210_fimd.c b/hw/display/exynos4210_fimd.c
+index 93da6c9..a61588e 100644
+--- a/hw/display/exynos4210_fimd.c
++++ b/hw/display/exynos4210_fimd.c
+@@ -281,6 +281,7 @@ struct Exynos4210fimdWindow {
+     uint32_t blendeq;       /* Window blending equation control register */
+     uint32_t rtqoscon;      /* Window RTQOS Control Registers */
+     uint32_t palette[256];  /* Palette RAM */
++    /* read-only copies of the address registers the window scans out */
+     uint32_t shadow_buf_start;      /* Start address of shadow frame buffer */
+     uint32_t shadow_buf_end;        /* End address of shadow frame buffer */
+     uint32_t shadow_buf_size;       /* Virtual shadow screen width */
+@@ -1086,6 +1087,27 @@ static void exynos4210_fimd_invalidate(void *opaque)
+     s->invalidate = true;
+ }
+ 
++/*
++ * The shadow address registers read back the addresses the window is
++ * scanning out: the selected buffer's, taken over from VIDWxxADD whenever
++ * the window is not write protected through SHADOWCON.  Samsung's s3cfb
++ * driver waits for them to match what it programmed before it signals the
++ * release fences of a window update.
++ */
++static void fimd_latch_shadow(Exynos4210fimdState *s, unsigned win)
++{
++    Exynos4210fimdWindow *w = &s->window[win];
++    int id = fimd_get_buffer_id(w);
++
++    if (FIMD_WINDOW_PROTECTED(s->shadowcon, win)) {
++        return;
++    }
++    w->shadow_buf_start = w->buf_start[id];
++    w->shadow_buf_end = w->buf_end[id];
++    w->shadow_buf_size = w->virtpage_width |
++        (w->virtpage_offsize << FIMD_VIDWADD2_OFFSIZE_SHIFT);
++}
++
+ /* Updates specified window's MemorySection based on values of WINCON,
+  * VIDOSDA, VIDOSDB, VIDWADDx and SHADOWCON registers */
+ static void fimd_update_memory_section(Exynos4210fimdState *s, unsigned win)
+@@ -1718,26 +1740,10 @@ static void exynos4210_fimd_write(void *opaque, hwaddr offset,
+         }
+         s->window[w].buf_start[2] = val;
+         break;
+-    case FIMD_SHD_ADD0_START ... FIMD_SHD_ADD0_END:
+-        if (offset & 0x0004) {
+-            qemu_log_mask(LOG_GUEST_ERROR,
+-                          "FIMD: bad write offset 0x%08"HWADDR_PRIx"\n",
+-                          offset);
+-            break;
+-        }
+-        s->window[(offset - FIMD_SHD_ADD0_START) >> 3].shadow_buf_start = val;
+-        break;
+-    case FIMD_SHD_ADD1_START ... FIMD_SHD_ADD1_END:
+-        if (offset & 0x0004) {
+-            qemu_log_mask(LOG_GUEST_ERROR,
+-                          "FIMD: bad write offset 0x%08"HWADDR_PRIx"\n",
+-                          offset);
+-            break;
+-        }
+-        s->window[(offset - FIMD_SHD_ADD1_START) >> 3].shadow_buf_end = val;
+-        break;
+-    case FIMD_SHD_ADD2_START ... FIMD_SHD_ADD2_END:
+-        s->window[(offset - FIMD_SHD_ADD2_START) >> 2].shadow_buf_size = val;
++    case FIMD_SHD_ADD0_START ... FIMD_SHD_ADD2_END:
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "FIMD: write to read-only shadow register 0x%08"
++                      HWADDR_PRIx "\n", offset);
+         break;
+     case FIMD_PAL_MEM_START ... FIMD_PAL_MEM_END:
+         w = (offset - FIMD_PAL_MEM_START) >> 10;
+@@ -1759,6 +1765,9 @@ static void exynos4210_fimd_write(void *opaque, hwaddr offset,
+                       "FIMD: bad write offset 0x%08"HWADDR_PRIx"\n", offset);
+         break;
+     }
++    for (w = 0; w < NUM_OF_WINDOWS; w++) {
++        fimd_latch_shadow(s, w);
++    }
+ }
+ 
+ static uint64_t exynos4210_fimd_read(void *opaque, hwaddr offset,

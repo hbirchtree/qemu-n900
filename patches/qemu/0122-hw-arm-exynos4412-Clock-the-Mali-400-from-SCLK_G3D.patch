@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:44:15 +0100
+Subject: [PATCH] hw/arm/exynos4412: Clock the Mali-400 from SCLK_G3D
+
+Connect the GPU's "core" clock input to the clock controller's
+SCLK_G3D, so its timing model (speed=device) runs at the clock the
+guest's DVFS chose.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 6b4aad6..a5fb357 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -37,6 +37,7 @@
+ #include "hw/sd/sdhci.h"
+ #include "hw/usb/hcd-ehci.h"
+ #include "hw/audio/exynos4_i2s.h"
++#include "hw/core/qdev-clock.h"
+ #include "system/address-spaces.h"
+ #include "system/system.h"
+ #include "target/arm/cpu-qom.h"
+@@ -421,7 +422,7 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     Exynos4412State *s = EXYNOS4412_SOC(socdev);
+     MemoryRegion *sysmem = get_system_memory();
+     SysBusDevice *sbd;
+-    DeviceState *dev, *dev2, *uart[4], *pdma0, *pdma1;
++    DeviceState *dev, *dev2, *uart[4], *pdma0, *pdma1, *cmu;
+     int i, n;
+ 
+     /* CPUs; the secondaries wait for the PMU to power them up */
+@@ -536,8 +537,10 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     }
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->pmu), 0, EXYNOS4412_PMU_ADDR);
+ 
+-    /* Clock controller */
+-    sysbus_create_simple("exynos4412.cmu", EXYNOS4412_CMU_ADDR, NULL);
++    /* Clock controller; the GPU runs on its SCLK_G3D */
++    cmu = sysbus_create_simple("exynos4412.cmu", EXYNOS4412_CMU_ADDR, NULL);
++    clock_set_source(qdev_get_clock_in(DEVICE(&s->gpu), "core"),
++                     qdev_get_clock_out(cmu, "sclk_g3d"));
+ 
+     /* Memory controllers (registers only) */
+     sysbus_create_simple("exynos4412.dmc", EXYNOS4412_DMC0_ADDR, NULL);

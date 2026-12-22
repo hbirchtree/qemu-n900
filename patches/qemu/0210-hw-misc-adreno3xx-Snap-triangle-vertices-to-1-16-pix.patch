@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 13:39:23 +0100
+Subject: [PATCH] hw/misc/adreno3xx: Snap triangle vertices to 1/16 pixel
+
+Interpolated varyings and depth read back from an Adreno 320 fit
+vertices snapped down to 1/16 pixel to within float precision.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/adreno3xx_draw.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/adreno3xx_draw.c b/hw/misc/adreno3xx_draw.c
+index 5716d89..47b2830 100644
+--- a/hw/misc/adreno3xx_draw.c
++++ b/hw/misc/adreno3xx_draw.c
+@@ -1543,9 +1543,14 @@ static void raster_tri(A3xxJob *j, A3xxWorker *w, const A3xxTri *t,
+     if (minx > maxx || miny > maxy) {
+         return;
+     }
++    /*
++     * Vertices snap down to 1/16 pixel (fitted to an Adreno 320's
++     * interpolated varyings and depth); samples are at the integer
++     * positions (drivers move the viewport by about half a pixel).
++     */
+     for (int i = 0; i < 3; i++) {
+-        X[i] = llrint(v[i]->win[0] * 256.0);
+-        Y[i] = llrint(v[i]->win[1] * 256.0);
++        X[i] = (int64_t)floor(v[i]->win[0] * 16.0) * 16;
++        Y[i] = (int64_t)floor(v[i]->win[1] * 16.0) * 16;
+     }
+     area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
+     if (area == 0) {

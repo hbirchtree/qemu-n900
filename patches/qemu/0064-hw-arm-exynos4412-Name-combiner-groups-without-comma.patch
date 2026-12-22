@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 17:30:38 +0100
+Subject: [PATCH] hw/arm/exynos4412: Name combiner groups without comma macros
+
+Spell out the combiner bit at each use instead of macros expanding to
+"group, bit", which checkpatch rejects, and wrap a long line in the
+SysMMU model.  No functional change.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4412.c     | 12 ++++++------
+ hw/misc/exynos_sysmmu.c |  3 ++-
+ 2 files changed, 8 insertions(+), 7 deletions(-)
+
+diff --git a/hw/arm/exynos4412.c b/hw/arm/exynos4412.c
+index 83106ff..5473170 100644
+--- a/hw/arm/exynos4412.c
++++ b/hw/arm/exynos4412.c
+@@ -104,10 +104,10 @@ static const int exynos4412_g3d_spi[] = {
+ static const int exynos4412_combiner_spi[COMBINER_NUM_GROUPS] = {
+     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 107, 108, 48, 42,
+ };
+-#define COMBINER_GPIO_AUDIO 10, 0   /* pinctrl 2 */
++#define COMBINER_GPIO_AUDIO 10      /* pinctrl 2, bit 0 */
+ #define COMBINER_FIMD0      11      /* bits 0-2: fifo, vsync, lcd_sys */
+-#define COMBINER_MCT_G(n)   12, 4 + (n)
+-#define COMBINER_SYSMMU_FIMD0 5, 2
++#define COMBINER_MCT        12      /* bits 5-7: global comparators 1-3 */
++#define COMBINER_SYSMMU     5       /* bit 2: FIMD0's System MMU */
+ 
+ /* MCT local timers are a per-CPU interrupt, PPI 12 (ID 28) */
+ #define PPI_MCT_LOCAL       12
+@@ -538,7 +538,7 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+                        exynos4412_spi(s, SPI_EINT_16_31));
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->pinctrl[2]),
+                        EXYNOS4X12_PINCTRL_IRQ_GPIO,
+-                       exynos4412_combiner_irq(s, COMBINER_GPIO_AUDIO));
++                       exynos4412_combiner_irq(s, COMBINER_GPIO_AUDIO, 0));
+     sysbus_connect_irq(SYS_BUS_DEVICE(&s->pinctrl[3]),
+                        EXYNOS4X12_PINCTRL_IRQ_GPIO,
+                        exynos4412_spi(s, SPI_GPIO_C2C));
+@@ -552,7 +552,7 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     sysbus_connect_irq(sbd, 0, exynos4412_spi(s, SPI_MCT_G0));
+     for (n = 1; n < 4; n++) {
+         sysbus_connect_irq(sbd, n,
+-                           exynos4412_combiner_irq(s, COMBINER_MCT_G(n)));
++                           exynos4412_combiner_irq(s, COMBINER_MCT, 4 + n));
+     }
+     for (n = 0; n < EXYNOS4412_NCPUS; n++) {
+         sysbus_connect_irq(sbd, 4 + n, exynos4412_ppi(s, n, PPI_MCT_LOCAL));
+@@ -622,7 +622,7 @@ static void exynos4412_realize(DeviceState *socdev, Error **errp)
+     sysbus_realize_and_unref(sbd, &error_fatal);
+     sysbus_mmio_map(sbd, 0, EXYNOS4412_SYSMMU_FIMD0_ADDR);
+     sysbus_connect_irq(sbd, 0,
+-                       exynos4412_combiner_irq(s, COMBINER_SYSMMU_FIMD0));
++                       exynos4412_combiner_irq(s, COMBINER_SYSMMU, 2));
+     s->sysmmu_fimd = EXYNOS_SYSMMU(dev);
+ 
+     dev = qdev_new("exynos4210.fimd");
+diff --git a/hw/misc/exynos_sysmmu.c b/hw/misc/exynos_sysmmu.c
+index a81c215..354f2f6 100644
+--- a/hw/misc/exynos_sysmmu.c
++++ b/hw/misc/exynos_sysmmu.c
+@@ -29,7 +29,8 @@
+ #include "system/address-spaces.h"
+ #include "trace.h"
+ 
+-#define TYPE_EXYNOS_SYSMMU_IOMMU_MEMORY_REGION "exynos-sysmmu-iommu-memory-region"
++#define TYPE_EXYNOS_SYSMMU_IOMMU_MEMORY_REGION \
++    "exynos-sysmmu-iommu-memory-region"
+ 
+ #define REG_MMU_CTRL        0x000
+ #define REG_MMU_CFG         0x004

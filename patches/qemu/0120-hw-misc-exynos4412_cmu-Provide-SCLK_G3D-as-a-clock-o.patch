@@ -1,0 +1,118 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:43:58 +0100
+Subject: [PATCH] hw/misc/exynos4412_cmu: Provide SCLK_G3D as a clock output
+
+Compute the GPU clock from the registers that make it: MOUT_G3D0 (MPLL
+or APLL) or MOUT_G3D1 (EPLL or VPLL) through DIV_G3D, with the PLL
+rates from their M/P/S (and K) values, and publish it as the clock
+output "sclk_g3d", updated whenever a PLL, SRC_G3D or DIV_G3D changes.
+Mali's DVFS changes these, and the Mali-400 model's timing follows.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/exynos4412_cmu.c | 53 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/hw/misc/exynos4412_cmu.c b/hw/misc/exynos4412_cmu.c
+index dce97e6..9cf2c57 100644
+--- a/hw/misc/exynos4412_cmu.c
++++ b/hw/misc/exynos4412_cmu.c
+@@ -18,6 +18,7 @@
+ #include "qemu/module.h"
+ #include "hw/core/sysbus.h"
+ #include "migration/vmstate.h"
++#include "hw/core/qdev-clock.h"
+ #include "qom/object.h"
+ #include "trace.h"
+ 
+@@ -36,6 +37,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Exynos4412CmuState, EXYNOS4412_CMU)
+ #define VPLL_CON0       0x0c120
+ #define MPLL_CON0       0x10108
+ #define APLL_CON0       0x14100
++#define SRC_G3D         0x0c22c
++#define DIV_G3D         0x0c52c
++#define XUSBXTI_HZ      24000000ULL
+ 
+ /* Mux status sits 0x200 above the mux (source) register */
+ #define MUX_STAT_DELTA  0x200
+@@ -91,8 +95,43 @@ struct Exynos4412CmuState {
+ 
+     MemoryRegion iomem;
+     uint32_t reg[CMU_SIZE / 4];
++    Clock *sclk_g3d;
+ };
+ 
++static uint64_t exynos4412_cmu_pll_hz(Exynos4412CmuState *s, hwaddr con0)
++{
++    uint32_t v = s->reg[con0 >> 2];
++    uint32_t m = extract32(v, 16, 10), p = extract32(v, 8, 6);
++    uint32_t sdiv = extract32(v, 0, 3);
++    int64_t k = 0;
++
++    if (!(v & PLL_ENABLE) || !p) {
++        return XUSBXTI_HZ;
++    }
++    if (con0 == EPLL_CON0 || con0 == VPLL_CON0) {
++        k = (int16_t)s->reg[(con0 + 4) >> 2];
++    }
++    return ((m << 16) + k) * XUSBXTI_HZ / ((uint64_t)p << sdiv) >> 16;
++}
++
++/*
++ * SCLK_G3D, the Mali-400's clock: MOUT_G3D0 (MPLL or APLL) or MOUT_G3D1
++ * (EPLL or VPLL), through DIV_G3D.  Mali's DVFS moves it.
++ */
++static void exynos4412_cmu_update_g3d(Exynos4412CmuState *s)
++{
++    uint32_t src = s->reg[SRC_G3D >> 2];
++    uint64_t hz;
++
++    if (src & BIT(8)) {
++        hz = exynos4412_cmu_pll_hz(s, src & BIT(4) ? VPLL_CON0 : EPLL_CON0);
++    } else {
++        hz = exynos4412_cmu_pll_hz(s, src & BIT(0) ? APLL_CON0 : MPLL_CON0);
++    }
++    clock_update_hz(s->sclk_g3d, hz / (extract32(s->reg[DIV_G3D >> 2],
++                                                 0, 4) + 1));
++}
++
+ static bool exynos4412_cmu_is_gate(hwaddr offset)
+ {
+     hwaddr lo = offset & 0x3fff;
+@@ -172,6 +211,18 @@ static void exynos4412_cmu_write(void *opaque, hwaddr offset,
+         break;
+     }
+     s->reg[offset >> 2] = val;
++    switch (offset) {
++    case APLL_CON0:
++    case MPLL_CON0:
++    case EPLL_CON0:
++    case EPLL_CON0 + 4:
++    case VPLL_CON0:
++    case VPLL_CON0 + 4:
++    case SRC_G3D:
++    case DIV_G3D:
++        exynos4412_cmu_update_g3d(s);
++        break;
++    }
+ }
+ 
+ static const MemoryRegionOps exynos4412_cmu_ops = {
+@@ -197,6 +248,7 @@ static void exynos4412_cmu_reset_hold(Object *obj, ResetType type)
+         s->reg[exynos4412_cmu_reset_values[i].offset >> 2] =
+             exynos4412_cmu_reset_values[i].value;
+     }
++    exynos4412_cmu_update_g3d(s);
+ }
+ 
+ static void exynos4412_cmu_init(Object *obj)
+@@ -206,6 +258,7 @@ static void exynos4412_cmu_init(Object *obj)
+     memory_region_init_io(&s->iomem, obj, &exynos4412_cmu_ops, s,
+                           TYPE_EXYNOS4412_CMU, CMU_SIZE);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
++    s->sclk_g3d = qdev_init_clock_out(DEVICE(obj), "sclk_g3d");
+ }
+ 
+ static const VMStateDescription exynos4412_cmu_vmstate = {

@@ -1,0 +1,376 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 16:39:27 +0100
+Subject: [PATCH] hw/timer/exynos4210_mct: Support four local timers
+
+The Exynos4412 MCT has a local timer for each of its four cores, at
+0x500 and 0x600 after the two of the Exynos4210.  Add a
+"num-local-timers" property, default 2, which sizes the register window.
+Local timer interrupts stay sysbus IRQs 4 onwards, and the third and
+fourth timers migrate in a subsection, so the Exynos4210 machines are
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/timer/exynos4210_mct.c | 135 +++++++++++++++++++++++++++++++-------
+ 1 file changed, 112 insertions(+), 23 deletions(-)
+
+diff --git a/hw/timer/exynos4210_mct.c b/hw/timer/exynos4210_mct.c
+index 0424539..f7511bb 100644
+--- a/hw/timer/exynos4210_mct.c
++++ b/hw/timer/exynos4210_mct.c
+@@ -62,6 +62,8 @@
+ 
+ #include "hw/arm/exynos4210.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "qapi/error.h"
+ #include "qom/object.h"
+ 
+ //#define DEBUG_MCT
+@@ -114,6 +116,26 @@
+ #define    L1_INT_CSTAT     0x430
+ #define    L1_INT_ENB       0x434
+ #define    L1_WSTAT         0x440
++#define    L2_TCNTB         0x500
++#define    L2_TCNTO         0x504
++#define    L2_ICNTB         0x508
++#define    L2_ICNTO         0x50C
++#define    L2_FRCNTB        0x510
++#define    L2_FRCNTO        0x514
++#define    L2_TCON          0x520
++#define    L2_INT_CSTAT     0x530
++#define    L2_INT_ENB       0x534
++#define    L2_WSTAT         0x540
++#define    L3_TCNTB         0x600
++#define    L3_TCNTO         0x604
++#define    L3_ICNTB         0x608
++#define    L3_ICNTO         0x60C
++#define    L3_FRCNTB        0x610
++#define    L3_FRCNTO        0x614
++#define    L3_TCON          0x620
++#define    L3_INT_CSTAT     0x630
++#define    L3_INT_ENB       0x634
++#define    L3_WSTAT         0x640
+ 
+ #define MCT_CFG_GET_PRESCALER(x)    ((x) & 0xFF)
+ #define MCT_CFG_GET_DIVIDER(x)      (1 << ((x) >> 8 & 7))
+@@ -175,7 +197,12 @@ enum LocalTimerRegCntIndexes {
+     L_REG_CNT_AMOUNT
+ };
+ 
+-#define MCT_SFR_SIZE            0x444
++/*
++ * The Exynos4210 has two local timers, the Exynos4412 four; each takes
++ * 0x100 bytes of the register file.
++ */
++#define MCT_LT_MAX              4
++#define MCT_SFR_SIZE(nlt)       (L0_WSTAT + 4 + 0x100 * ((nlt) - 1))
+ 
+ #define MCT_GT_CMP_NUM          4
+ 
+@@ -253,7 +280,8 @@ struct Exynos4210MCTState {
+     /* Registers */
+     uint32_t    reg_mct_cfg;
+ 
+-    Exynos4210MCTLT l_timer[2];
++    Exynos4210MCTLT l_timer[MCT_LT_MAX];
++    uint32_t    num_lt;                 /* number of local timers */
+     Exynos4210MCTGT g_timer;
+ 
+     uint32_t    freq;                   /* all timers tick frequency, TCLK */
+@@ -342,18 +370,41 @@ static const VMStateDescription vmstate_exynos4210_mct_gt = {
+     }
+ };
+ 
++static bool exynos4210_mct_lt23_needed(void *opaque)
++{
++    Exynos4210MCTState *s = opaque;
++
++    return s->num_lt > 2;
++}
++
++static const VMStateDescription vmstate_exynos4210_mct_lt23 = {
++    .name = "exynos4210.mct/lt23",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = exynos4210_mct_lt23_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_STRUCT_SUB_ARRAY(l_timer, Exynos4210MCTState, 2, 2, 0,
++            vmstate_exynos4210_mct_lt, Exynos4210MCTLT),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_exynos4210_mct_state = {
+     .name = "exynos4210.mct",
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINT32(reg_mct_cfg, Exynos4210MCTState),
+-        VMSTATE_STRUCT_ARRAY(l_timer, Exynos4210MCTState, 2, 0,
++        VMSTATE_STRUCT_SUB_ARRAY(l_timer, Exynos4210MCTState, 0, 2, 0,
+             vmstate_exynos4210_mct_lt, Exynos4210MCTLT),
+         VMSTATE_STRUCT(g_timer, Exynos4210MCTState, 0,
+             vmstate_exynos4210_mct_gt, Exynos4210MCTGT),
+         VMSTATE_UINT32(freq, Exynos4210MCTState),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_exynos4210_mct_lt23,
++        NULL
+     }
+ };
+ 
+@@ -932,8 +983,8 @@ static void exynos4210_ltick_event(void *opaque)
+     uint32_t tcnto;
+     uint32_t icnto;
+ #ifdef DEBUG_MCT
+-    static uint64_t time1[2] = {0};
+-    static uint64_t time2[2] = {0};
++    static uint64_t time1[MCT_LT_MAX] = {0};
++    static uint64_t time2[MCT_LT_MAX] = {0};
+ #endif
+ 
+     /* Call tick_timer event handler, it will update its tcntb and icntb. */
+@@ -1001,6 +1052,7 @@ static void tx_ptimer_set_freq(ptimer_state *s, uint32_t freq)
+ static void exynos4210_mct_update_freq(Exynos4210MCTState *s)
+ {
+     uint32_t freq = s->freq;
++    int i;
+     s->freq = 24000000 /
+             ((MCT_CFG_GET_PRESCALER(s->reg_mct_cfg) + 1) *
+                     MCT_CFG_GET_DIVIDER(s->reg_mct_cfg));
+@@ -1012,10 +1064,10 @@ static void exynos4210_mct_update_freq(Exynos4210MCTState *s)
+         tx_ptimer_set_freq(s->g_timer.ptimer_frc, s->freq);
+ 
+         /* local timer */
+-        tx_ptimer_set_freq(s->l_timer[0].tick_timer.ptimer_tick, s->freq);
+-        tx_ptimer_set_freq(s->l_timer[0].ptimer_frc, s->freq);
+-        tx_ptimer_set_freq(s->l_timer[1].tick_timer.ptimer_tick, s->freq);
+-        tx_ptimer_set_freq(s->l_timer[1].ptimer_frc, s->freq);
++        for (i = 0; i < MCT_LT_MAX; i++) {
++            tx_ptimer_set_freq(s->l_timer[i].tick_timer.ptimer_tick, s->freq);
++            tx_ptimer_set_freq(s->l_timer[i].ptimer_frc, s->freq);
++        }
+     }
+ }
+ 
+@@ -1034,9 +1086,8 @@ static void exynos4210_mct_reset(DeviceState *d)
+     exynos4210_gfrc_tx_commit(&s->g_timer);
+ 
+     /* local timer */
+-    memset(s->l_timer[0].reg.cnt, 0, sizeof(s->l_timer[0].reg.cnt));
+-    memset(s->l_timer[1].reg.cnt, 0, sizeof(s->l_timer[1].reg.cnt));
+-    for (i = 0; i < 2; i++) {
++    for (i = 0; i < MCT_LT_MAX; i++) {
++        memset(s->l_timer[i].reg.cnt, 0, sizeof(s->l_timer[i].reg.cnt));
+         s->l_timer[i].reg.int_cstat = 0;
+         s->l_timer[i].reg.int_enb = 0;
+         s->l_timer[i].reg.tcon = 0;
+@@ -1112,13 +1163,17 @@ static uint64_t exynos4210_mct_read(void *opaque, hwaddr offset,
+ 
+         /* Local timers */
+     case L0_TCNTB: case L0_ICNTB: case L0_FRCNTB:
+-    case L1_TCNTB: case L1_ICNTB: case L1_FRCNTB:
++    case L1_TCNTB:
++    case L2_TCNTB: case L3_TCNTB: case L1_ICNTB:
++    case L2_ICNTB: case L3_ICNTB: case L1_FRCNTB:
++    case L2_FRCNTB: case L3_FRCNTB:
+         lt_i = GET_L_TIMER_IDX(offset);
+         index = GET_L_TIMER_CNT_REG_IDX(offset, lt_i);
+         value = s->l_timer[lt_i].reg.cnt[index];
+         break;
+ 
+     case L0_TCNTO: case L1_TCNTO:
++    case L2_TCNTO: case L3_TCNTO:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         value = exynos4210_ltick_cnt_get_cnto(&s->l_timer[lt_i].tick_timer);
+@@ -1126,6 +1181,7 @@ static uint64_t exynos4210_mct_read(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_ICNTO: case L1_ICNTO:
++    case L2_ICNTO: case L3_ICNTO:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         value = exynos4210_ltick_int_get_cnto(&s->l_timer[lt_i].tick_timer);
+@@ -1133,27 +1189,32 @@ static uint64_t exynos4210_mct_read(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_FRCNTO: case L1_FRCNTO:
++    case L2_FRCNTO: case L3_FRCNTO:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         value = exynos4210_lfrc_get_count(&s->l_timer[lt_i]);
+         break;
+ 
+     case L0_TCON: case L1_TCON:
++    case L2_TCON: case L3_TCON:
+         lt_i = ((offset & 0xF00) - L0_TCNTB) / 0x100;
+         value = s->l_timer[lt_i].reg.tcon;
+         break;
+ 
+     case L0_INT_CSTAT: case L1_INT_CSTAT:
++    case L2_INT_CSTAT: case L3_INT_CSTAT:
+         lt_i = ((offset & 0xF00) - L0_TCNTB) / 0x100;
+         value = s->l_timer[lt_i].reg.int_cstat;
+         break;
+ 
+     case L0_INT_ENB: case L1_INT_ENB:
++    case L2_INT_ENB: case L3_INT_ENB:
+         lt_i = ((offset & 0xF00) - L0_TCNTB) / 0x100;
+         value = s->l_timer[lt_i].reg.int_enb;
+         break;
+ 
+     case L0_WSTAT: case L1_WSTAT:
++    case L2_WSTAT: case L3_WSTAT:
+         lt_i = ((offset & 0xF00) - L0_TCNTB) / 0x100;
+         value = s->l_timer[lt_i].reg.wstat;
+         break;
+@@ -1178,10 +1239,12 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+     uint32_t i;
+     uint32_t old_val;
+ #ifdef DEBUG_MCT
+-    static uint32_t icntb_max[2] = {0};
+-    static uint32_t icntb_min[2] = {UINT32_MAX, UINT32_MAX};
+-    static uint32_t tcntb_max[2] = {0};
+-    static uint32_t tcntb_min[2] = {UINT32_MAX, UINT32_MAX};
++    static uint32_t icntb_max[MCT_LT_MAX] = {0};
++    static uint32_t icntb_min[MCT_LT_MAX] = {
++        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
++    static uint32_t tcntb_max[MCT_LT_MAX] = {0};
++    static uint32_t tcntb_min[MCT_LT_MAX] = {
++        UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+ #endif
+ 
+     new_frc = s->g_timer.reg.cnt;
+@@ -1315,6 +1378,7 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+ 
+         /* Local timers */
+     case L0_TCON: case L1_TCON:
++    case L2_TCON: case L3_TCON:
+         lt_i = GET_L_TIMER_IDX(offset);
+         old_val = s->l_timer[lt_i].reg.tcon;
+ 
+@@ -1367,6 +1431,7 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_TCNTB: case L1_TCNTB:
++    case L2_TCNTB: case L3_TCNTB:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         /*
+@@ -1395,6 +1460,7 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_ICNTB: case L1_ICNTB:
++    case L2_ICNTB: case L3_ICNTB:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         s->l_timer[lt_i].reg.wstat |= L_WSTAT_ICNTB_WRITE;
+@@ -1436,6 +1502,7 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_FRCNTB: case L1_FRCNTB:
++    case L2_FRCNTB: case L3_FRCNTB:
+         lt_i = GET_L_TIMER_IDX(offset);
+         DPRINTF("local timer[%d] FRCNTB write %llx\n", lt_i, value);
+ 
+@@ -1445,14 +1512,18 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_TCNTO: case L1_TCNTO:
++    case L2_TCNTO: case L3_TCNTO:
+     case L0_ICNTO: case L1_ICNTO:
++    case L2_ICNTO: case L3_ICNTO:
+     case L0_FRCNTO: case L1_FRCNTO:
++    case L2_FRCNTO: case L3_FRCNTO:
+         qemu_log_mask(LOG_GUEST_ERROR,
+                       "exynos4210.mct: write to RO register " HWADDR_FMT_plx,
+                       offset);
+         break;
+ 
+     case L0_INT_CSTAT: case L1_INT_CSTAT:
++    case L2_INT_CSTAT: case L3_INT_CSTAT:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         DPRINTF("local timer[%d] CSTAT write %llx\n", lt_i, value);
+@@ -1464,6 +1535,7 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_INT_ENB: case L1_INT_ENB:
++    case L2_INT_ENB: case L3_INT_ENB:
+         lt_i = GET_L_TIMER_IDX(offset);
+         old_val = s->l_timer[lt_i].reg.int_enb;
+ 
+@@ -1479,6 +1551,7 @@ static void exynos4210_mct_write(void *opaque, hwaddr offset,
+         break;
+ 
+     case L0_WSTAT: case L1_WSTAT:
++    case L2_WSTAT: case L3_WSTAT:
+         lt_i = GET_L_TIMER_IDX(offset);
+ 
+         s->l_timer[lt_i].reg.wstat &= ~value;
+@@ -1510,7 +1583,7 @@ static void exynos4210_mct_init(Object *obj)
+     memset(&s->g_timer.reg, 0, sizeof(struct gregs));
+ 
+     /* Local timers */
+-    for (i = 0; i < 2; i++) {
++    for (i = 0; i < MCT_LT_MAX; i++) {
+         s->l_timer[i].tick_timer.ptimer_tick =
+             ptimer_init(exynos4210_ltick_event, &s->l_timer[i],
+                         PTIMER_POLICY_LEGACY);
+@@ -1524,13 +1597,23 @@ static void exynos4210_mct_init(Object *obj)
+     for (i = 0; i < MCT_GT_CMP_NUM; i++) {
+         sysbus_init_irq(dev, &s->g_timer.irq[i]);
+     }
+-    for (i = 0; i < 2; i++) {
++    for (i = 0; i < MCT_LT_MAX; i++) {
+         sysbus_init_irq(dev, &s->l_timer[i].irq);
+     }
++}
+ 
+-    memory_region_init_io(&s->iomem, obj, &exynos4210_mct_ops, s,
+-                          "exynos4210-mct", MCT_SFR_SIZE);
+-    sysbus_init_mmio(dev, &s->iomem);
++static void exynos4210_mct_realize(DeviceState *dev, Error **errp)
++{
++    Exynos4210MCTState *s = EXYNOS4210_MCT(dev);
++
++    if (s->num_lt < 1 || s->num_lt > MCT_LT_MAX) {
++        error_setg(errp, "num-local-timers must be between 1 and %d",
++                   MCT_LT_MAX);
++        return;
++    }
++    memory_region_init_io(&s->iomem, OBJECT(dev), &exynos4210_mct_ops, s,
++                          "exynos4210-mct", MCT_SFR_SIZE(s->num_lt));
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+ }
+ 
+ static void exynos4210_mct_finalize(Object *obj)
+@@ -1540,16 +1623,22 @@ static void exynos4210_mct_finalize(Object *obj)
+ 
+     ptimer_free(s->g_timer.ptimer_frc);
+ 
+-    for (i = 0; i < 2; i++) {
++    for (i = 0; i < MCT_LT_MAX; i++) {
+         ptimer_free(s->l_timer[i].tick_timer.ptimer_tick);
+         ptimer_free(s->l_timer[i].ptimer_frc);
+     }
+ }
+ 
++static const Property exynos4210_mct_properties[] = {
++    DEFINE_PROP_UINT32("num-local-timers", Exynos4210MCTState, num_lt, 2),
++};
++
+ static void exynos4210_mct_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
++    dc->realize = exynos4210_mct_realize;
++    device_class_set_props(dc, exynos4210_mct_properties);
+     device_class_set_legacy_reset(dc, exynos4210_mct_reset);
+     dc->vmsd = &vmstate_exynos4210_mct_state;
+ }

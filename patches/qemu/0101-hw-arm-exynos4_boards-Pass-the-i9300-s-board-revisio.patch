@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 08:06:39 +0100
+Subject: [PATCH] hw/arm/exynos4_boards: Pass the i9300's board revision
+
+Samsung's boot loader on a production GT-I9300 passes board revision 12
+(/proc/cpuinfo reads "Revision: 000c" on a phone).  Samsung's 3.0
+kernels choose the key layout by it: with revision 0 they take the
+prototype layout, find no interrupt for the home key's pin and register
+no keys at all.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/exynos4_boards.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/hw/arm/exynos4_boards.c b/hw/arm/exynos4_boards.c
+index fc0b241..d37bfc3 100644
+--- a/hw/arm/exynos4_boards.c
++++ b/hw/arm/exynos4_boards.c
+@@ -395,6 +395,8 @@ static void i9300_init(MachineState *machine)
+      * Device tree kernels ignore it.
+      */
+     s->binfo.board_id = 3765;
++    /* and the board revision of a production GT-I9300 */
++    s->binfo.board_rev = 12;
+     /* Linux runs in the non-secure world under the boot ROM's monitor */
+     s->binfo.board_setup_addr = EXYNOS4412_BOARD_SETUP_ADDR;
+     s->binfo.write_board_setup = i9300_write_board_setup;

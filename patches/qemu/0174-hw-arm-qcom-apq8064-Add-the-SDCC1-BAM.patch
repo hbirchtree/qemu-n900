@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 02:58:44 +0100
+Subject: [PATCH] hw/arm/qcom-apq8064: Add the SDCC1 BAM
+
+Map SDCC1's BAM at 0x12402000 (SPI 98, six pipes) and connect it to the
+SDCC.  Mainline now reads and writes the eMMC by DMA ("DMA channels RX
+dma0chan1, TX dma0chan2"), and Linux 3.4's msm_sdcc finds its SPS-BAM:
+
+  mmc0: Qualcomm MSM SDCC-BAM at 0x0000000012402000 irq 130
+  mmcblk0: p1 p2 p3 p4 p5 p6 p7 p8
+  EXT4-fs (mmcblk0p7): mounted filesystem with ordered data mode
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/qcom-apq8064.c         | 14 +++++++++++++-
+ include/hw/arm/qcom-apq8064.h |  1 +
+ 2 files changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 3fa6a80..de0cc64 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -77,6 +77,7 @@
+ #define APQ8064_SPI_RPM_WAKEUP  22
+ #define APQ8064_SPI_TLMM        16
+ #define APQ8064_SPI_SDCC1       104
++#define APQ8064_SPI_SDCC1_BAM   98
+ #define APQ8064_SPI_GPU         80
+ #define APQ8064_SPI_MDP         75
+ #define APQ8064_SPI_DSI         82
+@@ -473,6 +474,7 @@ static void apq8064_init(Object *obj)
+     object_initialize_child(obj, "dsi", &s->dsi, TYPE_QCOM_DSI);
+     object_initialize_child(obj, "gpu", &s->gpu, TYPE_ADRENO320);
+     object_initialize_child(obj, "bamdma-bam", &s->bamdma_bam, TYPE_QCOM_BAM);
++    object_initialize_child(obj, "sdcc1-bam", &s->sdcc1_bam, TYPE_QCOM_BAM);
+ }
+ 
+ static void apq8064_realize(DeviceState *dev, Error **errp)
+@@ -640,7 +642,17 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->ssbi), 0, APQ8064_SSBI_PM8921);
+     sysbus_mmio_map(SYS_BUS_DEVICE(&s->ssbi2), 0, APQ8064_SSBI_PM8821);
+ 
+-    /* SD card controllers: SDCC1 has the eMMC */
++    /* SD card controllers: SDCC1 has the eMMC; DMA through its BAM */
++    qdev_prop_set_uint32(DEVICE(&s->sdcc1_bam), "num-pipes", 6);
++    qdev_prop_set_uint32(DEVICE(&s->sdcc1_bam), "size", 0x8000);
++    if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdcc1_bam), errp)) {
++        return;
++    }
++    sysbus_mmio_map(SYS_BUS_DEVICE(&s->sdcc1_bam), 0, APQ8064_SDCC1 + 0x2000);
++    sysbus_connect_irq(SYS_BUS_DEVICE(&s->sdcc1_bam), 0,
++                       apq8064_spi(s, APQ8064_SPI_SDCC1_BAM));
++    object_property_set_link(OBJECT(&s->sdcc1), "bam", OBJECT(&s->sdcc1_bam),
++                             &error_abort);
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->sdcc1), errp)) {
+         return;
+     }
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 5d3a86f..a07ea9d 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -84,6 +84,7 @@ struct QcomApq8064State {
+     QcomDsiState dsi;
+     Adreno3xxState gpu;
+     QcomBamState bamdma_bam;
++    QcomBamState sdcc1_bam;
+ 
+     MemoryRegion monitor_rom;
+     MemoryRegion scm_mailbox;

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 18:54:23 +0100
+Subject: [PATCH] hw/misc/qcom_apq8064_clk: Status of the LPASS audio interface
+ clocks
+
+Linux 3.4 checks that the I2S and MI2S oversampling clocks run once
+enabled (halt check "enable" on bit 1 of their status registers) and
+warned "codec_i2s_spkr_osr_clk status stuck at 'off'" when audio
+started.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/qcom_apq8064_clk.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/hw/misc/qcom_apq8064_clk.c b/hw/misc/qcom_apq8064_clk.c
+index cfd87ae..b00c30f 100644
+--- a/hw/misc/qcom_apq8064_clk.c
++++ b/hw/misc/qcom_apq8064_clk.c
+@@ -393,6 +393,12 @@ static const QcomClkBranch lcc_branches[] = {
+     { 0x005c,  0, 0x0054, 11, 1 }, /* pcm_clk_out */
+     { 0x00d4,  0, 0x00cc, 10, 1 }, /* audio_slimbus_clk */
+     { 0x00d4,  1, 0x00cc, 12, 1 }, /* sps_slimbus_clk */
++    /* Linux 3.4's clock-8960.c: audio interface OSR clocks (ENABLE check) */
++    { 0x0050,  1, 0x0048, 17, 1 }, /* mi2s_osr_clk */
++    { 0x0068,  1, 0x0060, 21, 1 }, /* codec_i2s_mic_osr_clk */
++    { 0x0074,  1, 0x006c, 21, 1 }, /* codec_i2s_spkr_osr_clk */
++    { 0x0080,  1, 0x0078, 21, 1 }, /* spare_i2s_mic_osr_clk */
++    { 0x008c,  1, 0x0084, 21, 1 }, /* spare_i2s_spkr_osr_clk */
+ };
+ 
+ static const QcomClkLock lcc_locks[] = {

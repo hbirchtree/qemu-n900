@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 22 Dec 2026 15:42:11 +0100
+Subject: [PATCH] hw/misc/lsm330dlc: Read with a little noise
+
+Samsung's sensor library passes the accelerometer's axes on as relative
+input events, and Linux's input layer drops relative events of value 0,
+so an axis that read exactly 0 never reached Android, which then saw no
+acceleration at all.  Real sensors are never that still: add +-2 mg of
+alternating noise.  Android's sensor service now reports the gravity the
+properties set, and auto-rotation follows it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/lsm330dlc.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/hw/misc/lsm330dlc.c b/hw/misc/lsm330dlc.c
+index 0562cf1..6f5f12a 100644
+--- a/hw/misc/lsm330dlc.c
++++ b/hw/misc/lsm330dlc.c
+@@ -43,6 +43,7 @@ typedef struct Lsm330dlcState {
+     uint8_t addr;
+     bool addr_set;
+     int32_t axis[3];            /* mg, N900 convention */
++    uint32_t samples;           /* reads of OUT_X_L, for the noise */
+ } Lsm330dlcState;
+ 
+ OBJECT_DECLARE_SIMPLE_TYPE(Lsm330dlcState, LSM330DLC)
+@@ -55,8 +56,13 @@ static uint8_t lsm330dlc_output(Lsm330dlcState *s, uint8_t reg)
+     if (s->gyro) {
+         return 0;
+     }
+-    /* Android's frame is the opposite of the N900 convention's */
+-    counts = -s->axis[axis] * 1024 / 1000;
++    /*
++     * Android's frame is the opposite of the N900 convention's.  A little
++     * noise, as a real sensor has: Samsung's sensor library reports the
++     * axes as relative input events, and the input layer drops zeros, so
++     * an axis that read exactly 0 would never arrive
++     */
++    counts = -s->axis[axis] * 1024 / 1000 + ((s->samples & 1) ? 2 : -2);
+     counts = MIN(MAX(counts, -2048), 2047) << 4;
+     return (reg & 1) ? (counts >> 8) & 0xff : counts & 0xff;
+ }
+@@ -71,6 +77,9 @@ static uint8_t lsm330dlc_recv(I2CSlave *i2c)
+         val = s->gyro ? GYRO_ID : ACCEL_ID;
+     } else if (reg >= REG_OUT_X_L && reg < REG_OUT_X_L + 6) {
+         val = lsm330dlc_output(s, reg);
++        if (reg == REG_OUT_X_L + 5) {
++            s->samples++;
++        }
+     } else {
+         val = s->reg[reg];
+     }
