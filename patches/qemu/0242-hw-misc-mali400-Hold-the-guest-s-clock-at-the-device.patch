@@ -1,0 +1,187 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 19:11:39 +0100
+Subject: [PATCH] hw/misc/mali400: Hold the guest's clock at the device's time
+ under -icount
+
+With speed=device under -icount (sleep=off) the timing was nonsense:
+the job's end was compared with the virtual clock only once the host
+had rendered it, and meanwhile an idle guest's clock jumped to its next
+timer.  The workbench's fill probe on CM11 gave 491 ns a pixel for an
+opaque layer (the phone: 0.888), other cases from -35 to 956, and one
+4 layer frame took 4000 s.
+
+As adreno3xx does, a virtual timer now holds the clock while a job is
+rendered: from the job's start (when it was posted, or when the core's
+previous job would end) the clock may not pass the device's time for
+the work done so far.  Each core holds it for its own job, so the PPs
+working in parallel hold it at the earliest; the GP lets go while it
+waits for the guest to grow the tile heap.  Without -icount nothing
+changes, and speed=full arms no timer.
+
+The same probe under -icount shift=1,sleep=off: opaque colour 0.830 ns
+a pixel (phone 0.888), blended 0.754 (0.883), hidden by depth 0.734
+(0.903), 64 vec4 mad 83.13 (83.56).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/misc/mali400.c          | 60 +++++++++++++++++++++++++++++++++++++-
+ hw/misc/mali400_internal.h |  2 ++
+ include/hw/misc/mali400.h  |  1 +
+ 3 files changed, 62 insertions(+), 1 deletion(-)
+
+diff --git a/hw/misc/mali400.c b/hw/misc/mali400.c
+index 98118ea..9bfe282 100644
+--- a/hw/misc/mali400.c
++++ b/hw/misc/mali400.c
+@@ -23,6 +23,7 @@
+ #include "hw/core/qdev-properties.h"
+ #include "hw/core/qdev-clock.h"
+ #include "qemu/timer.h"
++#include "exec/icount.h"
+ #include "migration/blocker.h"
+ #include "system/address-spaces.h"
+ #include "trace.h"
+@@ -450,8 +451,12 @@ static void mali_core_post(Mali400Priv *p, MaliCore *c, MaliMMU *mmu)
+     c->job_generation = c->generation;
+     c->job_pending = true;
+     c->post_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    c->start_ns = MAX(c->post_ns, c->busy_until);
+     qemu_cond_broadcast(&c->cond);
+     qemu_mutex_unlock(&c->lock);
++    if (p->s->icount) {
++        timer_mod_ns(c->sync, c->start_ns);
++    }
+ }
+ 
+ /* Called with BQL held: stop whatever the core is doing */
+@@ -459,6 +464,7 @@ static void mali_core_abort(MaliCore *c)
+ {
+     if (c->hold) {
+         timer_del(c->hold);
++        timer_del(c->sync);
+     }
+     c->held = false;
+     qemu_mutex_lock(&c->lock);
+@@ -604,6 +610,51 @@ static double mali_job_cycles(MaliCore *c)
+ 
+ static void mali_job_finish(MaliCore *c, bool timed);
+ 
++/*
++ * With -icount (sleep=off) an idle guest's clock jumps to its next timer,
++ * and the model may take much longer than the device: the guest would
++ * see a job take the host's time, or skip ahead of it.  While a job is
++ * being rendered, this timer holds the virtual clock at the device's
++ * time for the work done so far (the job's start plus its cycles so
++ * far), so the guest sees the device's timing however long the model
++ * takes.  The cores hold the clock each for its own job; the earliest
++ * holds it.  (Without -icount the clock runs with the host's, and the
++ * result is only held back until the device would be done.)
++ */
++static void mali_sync_timer(void *opaque)
++{
++    MaliCore *c = opaque;
++    Mali400State *s = c->p->s;
++    int64_t t0 = get_clock_realtime();
++
++    for (;;) {
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), due;
++        bool busy;
++
++        qemu_mutex_lock(&c->lock);
++        busy = (c->busy || c->job_pending) &&
++               c->job_generation == c->generation && !c->waiting_heap &&
++               !c->quit && qatomic_read(&s->powered);
++        qemu_mutex_unlock(&c->lock);
++        if (!busy) {
++            return;             /* rendered, or waiting for the guest */
++        }
++        due = c->start_ns + (int64_t)(mali_job_cycles(c) *
++                                      NANOSECONDS_PER_SECOND /
++                                      mali_clock_hz(s));
++        if (due > now) {
++            timer_mod_ns(c->sync, due);
++            return;
++        }
++        if (get_clock_realtime() - t0 > 5 * SCALE_MS) {
++            /* let the main loop run; an idle guest's clock hardly moves */
++            timer_mod_ns(c->sync, now + 1000);
++            return;
++        }
++        g_usleep(100);
++    }
++}
++
+ /*
+  * Performance counters, numbered as on the chip (found with fixed
+  * workloads on a Galaxy S III, mobile-gpu-workbench section 10): the
+@@ -711,7 +762,7 @@ static void mali_job_finish(MaliCore *c, bool timed)
+         int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+         double cycles = mali_job_cycles(c);
+         uint64_t hz = mali_clock_hz(s);
+-        int64_t until = MAX(c->post_ns, c->busy_until) +
++        int64_t until = c->start_ns +
+                         (int64_t)(cycles * NANOSECONDS_PER_SECOND / hz);
+ 
+         trace_mali400_job_time(c->name, (uint64_t)cycles, hz / 1000000,
+@@ -922,6 +973,10 @@ static void mali_gp_cmd(Mali400Priv *p, uint32_t v)
+         c->heap_start = p->gp_regs[GP_ALLOC_START / 4];
+         c->heap_end = p->gp_regs[GP_ALLOC_END / 4];
+         c->heap_updated = true;
++        if (p->s->icount) {
++            /* the PLBU goes on: hold the clock again */
++            timer_mod_ns(c->sync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++        }
+         qemu_cond_broadcast(&c->cond);
+         qemu_mutex_unlock(&c->lock);
+     }
+@@ -1406,6 +1461,7 @@ static void mali400_realize(DeviceState *dev, Error **errp)
+         error_setg(errp, "mali400: speed must be \"full\" or \"device\"");
+         return;
+     }
++    s->icount = s->device_speed && icount_enabled();
+     if (!s->device_clock_hz) {
+         error_setg(errp, "mali400: device-clock-hz must not be 0");
+         return;
+@@ -1448,6 +1504,7 @@ static void mali400_realize(DeviceState *dev, Error **errp)
+         c->done_bh = qemu_bh_new(mali_done_bh, c);
+         c->oom_bh = qemu_bh_new(mali_oom_bh, c);
+         c->hold = timer_new_ns(QEMU_CLOCK_VIRTUAL, mali_hold_expired, c);
++        c->sync = timer_new_ns(QEMU_CLOCK_VIRTUAL, mali_sync_timer, c);
+         tname = g_strdup_printf("mali-%s", c->name);
+         qemu_thread_create(&c->thread, tname, mali_core_thread, c,
+                            QEMU_THREAD_JOINABLE);
+@@ -1496,6 +1553,7 @@ static void mali400_unrealize(DeviceState *dev)
+         qemu_bh_delete(c->done_bh);
+         qemu_bh_delete(c->oom_bh);
+         timer_free(c->hold);
++        timer_free(c->sync);
+         qemu_cond_destroy(&c->cond);
+         qemu_mutex_destroy(&c->lock);
+     }
+diff --git a/hw/misc/mali400_internal.h b/hw/misc/mali400_internal.h
+index 015b59a..ca1483b 100644
+--- a/hw/misc/mali400_internal.h
++++ b/hw/misc/mali400_internal.h
+@@ -356,6 +356,8 @@ struct MaliCore {
+     int64_t busy_until;         /* modelled end of the previous job */
+     bool want_cycles;           /* a counter of active cycles is on */
+     QEMUTimer *hold;            /* holds the result back until then */
++    QEMUTimer *sync;            /* -icount: holds the guest's clock */
++    int64_t start_ns;           /* modelled start of the job */
+     bool held;
+ 
+     /* helper pool, see mali_core_parallel() */
+diff --git a/include/hw/misc/mali400.h b/include/hw/misc/mali400.h
+index 6a163f4..1d9aa86 100644
+--- a/include/hw/misc/mali400.h
++++ b/include/hw/misc/mali400.h
+@@ -79,6 +79,7 @@ struct Mali400State {
+     bool powered;
+     char *speed;            /* "full" or "device" */
+     bool device_speed;
++    bool icount;            /* device_speed under -icount */
+     uint32_t device_clock_hz;
+     Clock *clk;
+ 

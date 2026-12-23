@@ -16,8 +16,9 @@ qemu:                           # for example ~/qemu/build/qemu-system-arm
 memory: 2048
 
 # Speed of the processor, in million instructions per second: full (as fast
-# as this computer manages), 1000, 500 or 250, or exact. Those numbers keep
-# the tablet's clock in step with the wall clock; exact (about 500) runs on
+# as this computer manages), 1000, 500 or 250, or exact or exact-1000. Those
+# numbers keep the tablet's clock in step with the wall clock; exact (500)
+# and exact-1000 (1000, closer to the real chip for GL draw calls) run on
 # virtual time only, so that what the tablet measures, GPU timing included,
 # is the same on every run and every computer, but its clock no longer
 # follows the wall clock: the viewer's picture and sound drift.

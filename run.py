@@ -40,7 +40,9 @@ MAEMO = HERE
 BUILT_QEMU = os.path.join(HERE, "qemu", "build", "qemu-system-arm")
 
 # Nanoseconds per instruction, as powers of two, for QEMU's -icount
-SPEEDS = {"full": None, 1000: "0", 500: "1", 250: "2", "exact": "1"}
+SPEEDS = {"full": None, 1000: "0", 500: "1", 250: "2", "exact": "1",
+          "exact-1000": "0"}
+EXACT = ("exact", "exact-1000")     # virtual time only (sleep=off)
 # The GPU model of each board, whose "speed" property gpu_speed sets
 GPUS = {"i9300": "mali400", "asusflo": "adreno320"}
 BOARDS = ("n900", "i9300", "asusflo")
@@ -104,9 +106,10 @@ class Settings:
         if self.board not in BOARDS:
             raise SettingsError(f"board must be one of: {', '.join(BOARDS)}")
         if self.board == "n900":
-            if raw.get("cpu_speed") == "exact" or "gpu_speed" in raw:
-                raise SettingsError("cpu_speed: exact and gpu_speed are for "
-                                    "the i9300 and asusflo")
+            if raw.get("cpu_speed") in EXACT or "gpu_speed" in raw:
+                raise SettingsError("cpu_speed: exact, exact-1000 and "
+                                    "gpu_speed are for the i9300 and "
+                                    "asusflo")
             return                  # run.sh checks the rest
         s = take(raw, {**COMMON, **BOARD_KEYS[self.board]})
         self.s = s
@@ -219,10 +222,10 @@ def common_options(settings):
     args = []
     if s["memory"]:
         args += ["-m", str(s["memory"])]
-    if s["cpu_speed"] == "exact":
+    if s["cpu_speed"] in EXACT:
         # Virtual time only: what the guest measures is exact, but its clock
         # no longer follows the wall clock
-        args += ["-icount", f"shift={SPEEDS['exact']},sleep=off"]
+        args += ["-icount", f"shift={SPEEDS[s['cpu_speed']]},sleep=off"]
     elif SPEEDS[s["cpu_speed"]] is not None:
         args += ["-icount", f"shift={SPEEDS[s['cpu_speed']]},align=on"]
     # Only when asked for: QEMU without the property still starts
