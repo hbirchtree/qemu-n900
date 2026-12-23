@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 15:05:26 +0100
+Subject: [PATCH] hw/input/mms114: Answer the version check of Samsung's stock
+ driver
+
+The touch screen never worked with Samsung's stock firmware: its driver
+compares the versions of the firmware's sections (read from 0xe1, pages
+from 0xe5) with those it ships, reflashes the ones that differ, and gives
+up on the chip when that fails.  Even with nothing to flash it enters
+the in-system configuration mode (0x5f) and the update mode (0xae),
+whose status it reads back at 0xaf.
+
+Report the versions and pages of the S III's last firmware, and answer
+the update commands with a done status without changing anything.
+CM11's driver does not look at these.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/input/mms114.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/hw/input/mms114.c b/hw/input/mms114.c
+index a7adf2a..60eb135 100644
+--- a/hw/input/mms114.c
++++ b/hw/input/mms114.c
+@@ -32,6 +32,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(Mms114State, MMS114)
+ 
+ #define REG_PACKET_SIZE     0x0f
+ #define REG_INFORMATION     0x10
++#define REG_ISC_ENTER       0x5f
++#define REG_ISC_UPDATE      0xae
++#define REG_ISC_STATUS      0xaf
++#define REG_ISC_VERSION     0xe1
++
++#define ISC_ENTER_UPDATE        0x55
++#define ISC_STATUS_UPDATE_MODE  0x01
++#define ISC_STATUS_CRC_OK       0x03
+ #define REG_TSP_REV         0xf0
+ 
+ #define EVENT_SIZE          8
+@@ -46,6 +54,7 @@ struct Mms114State {
+     uint8_t reg[256];
+     uint8_t ptr;
+     bool addr_phase;
++    bool isc_command;           /* the rest of this write is a command's */
+ 
+     /* Pending events, and the one being read out */
+     uint8_t events[MAX_EVENTS * EVENT_SIZE];
+@@ -222,9 +231,28 @@ static int mms114_send(I2CSlave *i2c, uint8_t data)
+     if (s->addr_phase) {
+         s->addr_phase = false;
+         s->ptr = data;
++        s->isc_command = false;
+         return 0;
+     }
+     trace_mms114_write(s->ptr, data);
++    if (s->isc_command) {
++        return 0;
++    }
++    switch (s->ptr) {
++    case REG_ISC_ENTER:
++        /* Entering the in-system configuration (flashing) mode */
++        s->isc_command = true;
++        return 0;
++    case REG_ISC_UPDATE:
++        /*
++         * Update commands: entering update mode, writing a page (with a
++         * good CRC, nothing is actually written); the status says done
++         */
++        s->reg[REG_ISC_STATUS] = data == ISC_ENTER_UPDATE ?
++            ISC_STATUS_UPDATE_MODE : ISC_STATUS_CRC_OK;
++        s->isc_command = true;
++        return 0;
++    }
+     s->reg[s->ptr++] = data;
+     return 0;
+ }
+@@ -246,6 +274,19 @@ static void mms114_reset_hold(Object *obj, ResetType type)
+     s->reg[REG_TSP_REV] = 0x01;
+     s->reg[REG_TSP_REV + 1] = 0x01;
+     s->reg[REG_TSP_REV + 3] = 0xbb;
++    /*
++     * The versions of the firmware's sections (boot loader, core, private
++     * and public configuration) and their pages.  Samsung's later driver,
++     * in its stock firmware, reflashes every section whose version differs
++     * from the one it ships, and gives up on the chip when that fails;
++     * these are the versions and pages of the S III's last firmware.
++     */
++    static const uint8_t isc_info[] = {
++        0x02, 0x45, 0x22, 0x22,         /* versions, from 0xe1 */
++        0x00, 0x01, 0x17, 0x1d,         /* first pages, from 0xe5 */
++        0x00, 0x16, 0x1c, 0x1e,         /* last pages, from 0xe9 */
++    };
++    memcpy(&s->reg[REG_ISC_VERSION], isc_info, sizeof(isc_info));
+ }
+ 
+ static void mms114_reset_exit(Object *obj, ResetType type)

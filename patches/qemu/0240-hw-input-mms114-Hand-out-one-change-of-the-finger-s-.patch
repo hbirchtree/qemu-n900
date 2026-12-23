@@ -1,0 +1,128 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 14:40:50 +0100
+Subject: [PATCH] hw/input/mms114: Hand out one change of the finger's state
+ per read
+
+The model handed out every pending event in one packet.  Linux's driver
+reports a packet as one input frame, so when a press and its release
+were both pending at the read (a short tap, a busy guest), Android saw a
+single frame ending with the finger up, and the tap was lost.
+
+A packet now ends with the first event that changes the finger's state
+from what the host last read; the packet size register says as much, and
+the interrupt line gives another edge for what is left.  Moves that
+follow moves are merged, so the queue never has to drop a press or a
+release.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/input/mms114.c | 57 +++++++++++++++++++++++++++++++++++++++--------
+ 1 file changed, 48 insertions(+), 9 deletions(-)
+
+diff --git a/hw/input/mms114.c b/hw/input/mms114.c
+index 481cbaa..a7adf2a 100644
+--- a/hw/input/mms114.c
++++ b/hw/input/mms114.c
+@@ -53,9 +53,10 @@ struct Mms114State {
+     uint8_t out[MAX_EVENTS * EVENT_SIZE];
+     uint8_t out_len;
+ 
+-    /* Pointer state */
++    /* Pointer state, and the finger's state as last read by the host */
+     uint32_t abs_x, abs_y;
+     bool pressed, was_pressed;
++    bool reported_pressed;
+ 
+     qemu_irq irq;
+     QemuInputHandlerState *input;
+@@ -74,7 +75,11 @@ static void mms114_push_event(Mms114State *s)
+     uint32_t x = s->abs_x * (s->width - 1) / INPUT_EVENT_ABS_MAX;
+     uint32_t y = s->abs_y * (s->height - 1) / INPUT_EVENT_ABS_MAX;
+ 
+-    if (s->num_events == MAX_EVENTS) {
++    if (s->num_events && s->pressed &&
++        (s->events[(s->num_events - 1) * EVENT_SIZE] & FLAG_PRESSED)) {
++        /* A move after a move: only the newest position matters */
++        s->num_events--;
++    } else if (s->num_events == MAX_EVENTS) {
+         /* Keep the newest position */
+         memmove(s->events, s->events + EVENT_SIZE,
+                 (MAX_EVENTS - 1) * EVENT_SIZE);
+@@ -92,6 +97,44 @@ static void mms114_push_event(Mms114State *s)
+     mms114_update_irq(s);
+ }
+ 
++/*
++ * Hand out pending events in one packet, but at most one change of the
++ * finger's state: Linux reports a packet as one input frame, so a press
++ * and its release in the same packet would be a frame ending up, and the
++ * tap would be lost.  What is left waits for the next interrupt.
++ */
++static int mms114_packet_events(Mms114State *s)
++{
++    int n = 0;
++
++    while (n < s->num_events) {
++        bool down = s->events[n++ * EVENT_SIZE] & FLAG_PRESSED;
++
++        if (down != s->reported_pressed) {
++            break;
++        }
++    }
++    return n;
++}
++
++static void mms114_hand_out(Mms114State *s)
++{
++    int n = mms114_packet_events(s);
++
++    if (n) {
++        s->reported_pressed = s->events[(n - 1) * EVENT_SIZE] & FLAG_PRESSED;
++    }
++    s->out_len = n * EVENT_SIZE;
++    memcpy(s->out, s->events, s->out_len);
++    s->num_events -= n;
++    memmove(s->events, s->events + s->out_len, s->num_events * EVENT_SIZE);
++    if (s->num_events) {
++        /* Another edge for what is still waiting */
++        qemu_irq_raise(s->irq);
++    }
++    mms114_update_irq(s);
++}
++
+ static void mms114_input_event(DeviceState *dev, QemuConsole *src,
+                                QemuInputEvent *evt)
+ {
+@@ -143,11 +186,7 @@ static int mms114_event(I2CSlave *i2c, enum i2c_event event)
+         break;
+     case I2C_START_RECV:
+         if (s->ptr == REG_INFORMATION) {
+-            /* Hand out the pending events in one packet */
+-            s->out_len = s->num_events * EVENT_SIZE;
+-            memcpy(s->out, s->events, s->out_len);
+-            s->num_events = 0;
+-            mms114_update_irq(s);
++            mms114_hand_out(s);
+         }
+         break;
+     default:
+@@ -163,7 +202,7 @@ static uint8_t mms114_recv(I2CSlave *i2c)
+     uint8_t val;
+ 
+     if (reg == REG_PACKET_SIZE) {
+-        val = s->num_events * EVENT_SIZE;
++        val = mms114_packet_events(s) * EVENT_SIZE;
+     } else if (reg >= REG_INFORMATION &&
+                reg < REG_INFORMATION + sizeof(s->out)) {
+         int i = reg - REG_INFORMATION;
+@@ -198,7 +237,7 @@ static void mms114_reset_hold(Object *obj, ResetType type)
+     s->ptr = 0;
+     s->num_events = 0;
+     s->out_len = 0;
+-    s->pressed = s->was_pressed = false;
++    s->pressed = s->was_pressed = s->reported_pressed = false;
+     /*
+      * TSP revision, hardware revision, firmware version.  Samsung's mms_ts
+      * driver reflashes any firmware older than 0xbb, the last one it ships
