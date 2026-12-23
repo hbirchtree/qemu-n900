@@ -1,0 +1,286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 23 Dec 2026 14:21:28 +0100
+Subject: [PATCH] hw/audio: End streams without the 6 s waits in Linux 3.4
+
+Every sound Android 4.4 played ended with two timeouts in the kernel,
+6 s in all, with AudioFlinger's output thread stuck in pcm_close:
+
+- "APR: Improper apr pkt received": the DSP model answered
+  ASM_DATA_CMD_EOS with a header-only ASM_DATA_CMDRSP_EOS, which Linux's
+  APR drops (it takes only packets longer than the header), so the PCM
+  driver waited 5 s for the acknowledgement.  Send a status word with it.
+
+- "tabla_codec_enable_chmask: Slim close tx/rx wait timeout": when a
+  stream stops, the WCD9310 driver waits up to 1 s for the codec to report
+  its SLIMbus ports disconnected.  The codec model now does: it remembers
+  which channel each of its ports connects to (CONNECT_SOURCE/SINK), and
+  when RECONFIGURE_NOW removes a channel (NEXT_REMOVE_CHANNEL) or a port
+  is disconnected, it sets the port's disconnect bit in the interface
+  device's port interrupt registers and raises its SLIMbus interrupt in
+  its interrupt controller (status, mask and clear registers at 0x94-0x9e)
+  on its line, TLMM GPIO 42 on the Nexus 7.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01CaZwxGUiLLHgTTSMvVzdnf
+---
+ hw/arm/asusflo.c              |   4 ++
+ hw/arm/qcom-apq8064.c         |   4 +-
+ hw/audio/qcom_lpass_q6.c      |   5 +-
+ hw/audio/qcom_slimbus.c       | 106 +++++++++++++++++++++++++++++++++-
+ include/hw/arm/qcom-apq8064.h |   1 +
+ 5 files changed, 116 insertions(+), 4 deletions(-)
+
+diff --git a/hw/arm/asusflo.c b/hw/arm/asusflo.c
+index 179d3d8..57dd356 100644
+--- a/hw/arm/asusflo.c
++++ b/hw/arm/asusflo.c
+@@ -47,6 +47,7 @@
+ #define ASUSFLO_GPIO_ACOK   23
+ #define ASUSFLO_GPIO_USB_ID 77
+ #define ASUSFLO_GPIO_WPC_POK 34         /* Qi receiver: power OK, low */
++#define ASUSFLO_GPIO_CODEC_IRQ 42       /* WCD9310 interrupt, active high */
+ 
+ /*
+  * The keys, active low.  Power is on TLMM GPIO 26; the volume keys moved
+@@ -234,6 +235,9 @@ static void asusflo_init(MachineState *machine)
+     }
+     sysbus_realize(SYS_BUS_DEVICE(soc), &error_fatal);
+ 
++    qdev_connect_gpio_out_named(soc->slimbus, "codec-irq", 0,
++        qdev_get_gpio_in(DEVICE(&soc->tlmm), ASUSFLO_GPIO_CODEC_IRQ));
++
+     /* GSBI1 I2C: the battery charger and fuel gauge */
+     bus = I2C_BUS(qdev_get_child_bus(DEVICE(&soc->qup1), "i2c"));
+     ms->charger = DEVICE(i2c_slave_create_simple(bus, "smb345", 0x6a));
+diff --git a/hw/arm/qcom-apq8064.c b/hw/arm/qcom-apq8064.c
+index 792e3ef..1335ac8 100644
+--- a/hw/arm/qcom-apq8064.c
++++ b/hw/arm/qcom-apq8064.c
+@@ -721,8 +721,8 @@ static void apq8064_realize(DeviceState *dev, Error **errp)
+     sysbus_connect_irq(sbd, 1, apq8064_spi(s, APQ8064_SPI_LPASS_SMSM));
+     qdev_connect_gpio_out_named(DEVICE(&s->rpm), "ipc", APQ8064_IPC_Q6_SMD,
+         qdev_get_gpio_in_named(s->lpass_q6, "ipc", APQ8064_IPC_Q6_SMD));
+-    sysbus_create_simple("qcom-slimbus", APQ8064_SLIMBUS,
+-                         apq8064_spi(s, APQ8064_SPI_SLIMBUS));
++    s->slimbus = sysbus_create_simple("qcom-slimbus", APQ8064_SLIMBUS,
++                                      apq8064_spi(s, APQ8064_SPI_SLIMBUS));
+ 
+     /* GSBI1's QUP as an I2C controller (the board's devices go on it) */
+     if (!sysbus_realize(SYS_BUS_DEVICE(&s->qup1), errp)) {
+diff --git a/hw/audio/qcom_lpass_q6.c b/hw/audio/qcom_lpass_q6.c
+index 7f50af0..fed3a73 100644
+--- a/hw/audio/qcom_lpass_q6.c
++++ b/hw/audio/qcom_lpass_q6.c
+@@ -404,9 +404,12 @@ static void asm_check_eos(Q6Session *ss)
+     if (ss->eos && !ss->count) {
+         AprHdr h = asm_hdr(ss);
+ 
++        uint32_t status = 0;
++
+         ss->eos = false;
++        /* Linux's APR drops packets without payload: send a status */
+         apr_send(ss->q6, &h, APR_MSG_TYPE_EVENT, ASM_DATA_CMDRSP_EOS,
+-                 ss->eos_token, NULL, 0);
++                 ss->eos_token, &status, sizeof(status));
+     }
+ }
+ 
+diff --git a/hw/audio/qcom_slimbus.c b/hw/audio/qcom_slimbus.c
+index 7d4a0f7..74a2484 100644
+--- a/hw/audio/qcom_slimbus.c
++++ b/hw/audio/qcom_slimbus.c
+@@ -12,7 +12,10 @@
+  *
+  * The codec here is a register file: enough for Linux to identify a
+  * WCD9310 2.0 and set it up, with its two SLIMbus devices (the codec and
+- * its interface device).  Audio does not travel over this model's bus:
++ * its interface device).  When a reconfiguration removes the data channel
++ * of one of its ports, the codec reports the port disconnected through
++ * its interrupt controller and line (named output "codec-irq"), which
++ * Linux waits for when a stream stops.  Audio does not travel over this model's bus:
+  * the LPASS DSP model hands it to QEMU's audio backend.
+  *
+  * Copyright (c) 2026 The QEMU Project Developers
+@@ -50,6 +53,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomSlimbusState, QCOM_SLIMBUS)
+ #define MT_CORE             0
+ #define MC_REPORT_PRESENT   0x01
+ #define MC_ASSIGN_LADDR     0x02
++#define MC_CONNECT_SOURCE   0x10
++#define MC_CONNECT_SINK     0x11
++#define MC_DISCONNECT_PORT  0x14
++#define MC_NEXT_REMOVE_CH   0x58
+ #define MC_REQUEST_INFO     0x20
+ #define MC_REQUEST_CLR_INFO 0x21
+ #define MC_REPLY_INFO       0x24
+@@ -62,6 +69,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(QcomSlimbusState, QCOM_SLIMBUS)
+ #define RX_QUEUE            16
+ #define CODEC_REGS          0x400
+ #define CODEC_REG_BASE      0x800       /* value element of register 0 */
++#define CODEC_PORTS         24
++
++/* WCD9310 interrupt controller (codec registers); bit 0: SLIMbus ports */
++#define TABLA_INTR_MASK0    0x94
++#define TABLA_INTR_STATUS0  0x98
++#define TABLA_INTR_CLEAR0   0x9c
++#define TABLA_INTR_REGS     3
++#define TABLA_IRQ_SLIMBUS   BIT(0)
++/* Interface device: port interrupts */
++#define PGD_PORT_INT_STATUS0    0x34
++#define PGD_PORT_INT_CLR0       0x38
++#define PGD_PORT_INT_SOURCE0    0x60
++#define PGD_PORT_DISCONNECT     BIT(2)
+ 
+ enum { DEV_PGD, DEV_CODEC, DEV_INTF, NUM_DEVS };
+ 
+@@ -88,6 +108,9 @@ struct QcomSlimbusState {
+     uint8_t laddr[NUM_DEVS];
+     uint8_t codec[CODEC_REGS];
+     uint8_t intf[CODEC_REGS];
++    uint8_t port_ch[CODEC_PORTS];   /* the codec's ports' channels, 0: none */
++    uint8_t removing[256 / 8];      /* channels a reconfiguration removes */
++    qemu_irq codec_irq;
+ };
+ 
+ static const uint8_t slice_size[8] = { 1, 2, 3, 4, 6, 8, 12, 16 };
+@@ -97,6 +120,54 @@ static void slim_update_irq(QcomSlimbusState *s)
+     qemu_set_irq(s->irq, !!(s->int_stat & s->regs[MGR_INT_EN / 4]));
+ }
+ 
++static void slim_update_codec_irq(QcomSlimbusState *s)
++{
++    bool on = false;
++
++    for (int i = 0; i < TABLA_INTR_REGS; i++) {
++        on |= s->codec[TABLA_INTR_STATUS0 + i] & ~s->codec[TABLA_INTR_MASK0 + i];
++    }
++    qemu_set_irq(s->codec_irq, on);
++}
++
++static void slim_port_disconnected(QcomSlimbusState *s, unsigned pn)
++{
++    if (pn >= CODEC_PORTS) {
++        return;
++    }
++    s->port_ch[pn] = 0;
++    s->intf[PGD_PORT_INT_SOURCE0 + pn] |= PGD_PORT_DISCONNECT;
++    s->intf[PGD_PORT_INT_STATUS0 + pn / 8] |= BIT(pn % 8);
++    s->codec[TABLA_INTR_STATUS0] |= TABLA_IRQ_SLIMBUS;
++    slim_update_codec_irq(s);
++}
++
++/* Side effects of writes to the codec's and interface's registers */
++static void slim_reg_written(QcomSlimbusState *s, int dev, unsigned reg,
++                             unsigned n)
++{
++    for (unsigned r = reg; r < reg + n; r++) {
++        if (dev == DEV_CODEC && r >= TABLA_INTR_CLEAR0 &&
++            r < TABLA_INTR_CLEAR0 + TABLA_INTR_REGS) {
++            s->codec[TABLA_INTR_STATUS0 + r - TABLA_INTR_CLEAR0] &=
++                ~s->codec[r];
++            s->codec[r] = 0;
++        } else if (dev == DEV_INTF && r >= PGD_PORT_INT_CLR0 &&
++                   r < PGD_PORT_INT_CLR0 + CODEC_PORTS / 8) {
++            unsigned i = r - PGD_PORT_INT_CLR0;
++
++            for (int j = 0; j < 8; j++) {
++                if (s->intf[r] & BIT(j)) {
++                    s->intf[PGD_PORT_INT_SOURCE0 + i * 8 + j] = 0;
++                }
++            }
++            s->intf[PGD_PORT_INT_STATUS0 + i] &= ~s->intf[r];
++            s->intf[r] = 0;
++        }
++    }
++    slim_update_codec_irq(s);
++}
++
+ static void slim_rx_push(QcomSlimbusState *s, const uint8_t *msg, int len)
+ {
+     uint32_t *w;
+@@ -211,6 +282,7 @@ static void slim_handle_tx(QcomSlimbusState *s)
+         }
+         if (mc == MC_REQUEST_CHG_VAL && regs) {
+             memcpy(&regs[reg], &m[6], n);
++            slim_reg_written(s, dev, reg, n);
+         }
+         reply[0] = (4 + n) | MT_CORE << 5;
+         reply[1] = mc == MC_REQUEST_VALUE || mc == MC_REQUEST_CHG_VAL ?
+@@ -230,11 +302,36 @@ static void slim_handle_tx(QcomSlimbusState *s)
+         if (regs && slim_element(ec, &reg, &n) && 5 + n <= len) {
+             memcpy(&regs[reg], &m[5], n);
+             trace_qcom_slimbus_write(dev, reg, n, m[5]);
++            slim_reg_written(s, dev, reg, n);
+         }
+         break;
+     }
++    case MC_CONNECT_SOURCE:
++    case MC_CONNECT_SINK:
++        /* port number, channel number */
++        if (logical && slim_dev_at(s, la) == DEV_CODEC && m[3] < CODEC_PORTS) {
++            s->port_ch[m[3]] = m[4];
++        }
++        break;
++    case MC_DISCONNECT_PORT:
++        if (logical && slim_dev_at(s, la) == DEV_CODEC) {
++            slim_port_disconnected(s, m[3]);
++        }
++        break;
++    case MC_NEXT_REMOVE_CH:
++        /* broadcast: the channel number follows the 2 byte header */
++        s->removing[m[2] / 8] |= BIT(m[2] % 8);
++        break;
+     case MC_RECONFIGURE_NOW:
+         s->int_stat |= MGR_INT_RECFG_DONE;
++        for (unsigned pn = 0; pn < CODEC_PORTS; pn++) {
++            uint8_t ch = s->port_ch[pn];
++
++            if (ch && (s->removing[ch / 8] & BIT(ch % 8))) {
++                slim_port_disconnected(s, pn);
++            }
++        }
++        memset(s->removing, 0, sizeof(s->removing));
+         break;
+     }
+ done:
+@@ -331,7 +428,11 @@ static void slim_reset(DeviceState *dev)
+     s->codec[0x04] = 2;
+     s->codec[0x07] = 1;
+     s->codec[0x08] = 0x22;
++    memset(&s->codec[TABLA_INTR_MASK0], 0xff, TABLA_INTR_REGS);
++    memset(s->port_ch, 0, sizeof(s->port_ch));
++    memset(s->removing, 0, sizeof(s->removing));
+     qemu_set_irq(s->irq, 0);
++    qemu_set_irq(s->codec_irq, 0);
+ }
+ 
+ static void slim_init(Object *obj)
+@@ -342,6 +443,7 @@ static void slim_init(Object *obj)
+                           SLIM_SIZE);
+     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
++    qdev_init_gpio_out_named(DEVICE(obj), &s->codec_irq, "codec-irq", 1);
+ }
+ 
+ static const VMStateDescription vmstate_slim = {
+@@ -360,6 +462,8 @@ static const VMStateDescription vmstate_slim = {
+         VMSTATE_UINT8_ARRAY(laddr, QcomSlimbusState, NUM_DEVS),
+         VMSTATE_UINT8_ARRAY(codec, QcomSlimbusState, CODEC_REGS),
+         VMSTATE_UINT8_ARRAY(intf, QcomSlimbusState, CODEC_REGS),
++        VMSTATE_UINT8_ARRAY(port_ch, QcomSlimbusState, CODEC_PORTS),
++        VMSTATE_UINT8_ARRAY(removing, QcomSlimbusState, 256 / 8),
+         VMSTATE_END_OF_LIST()
+     }
+ };
+diff --git a/include/hw/arm/qcom-apq8064.h b/include/hw/arm/qcom-apq8064.h
+index 8a39f50..09a4e2a 100644
+--- a/include/hw/arm/qcom-apq8064.h
++++ b/include/hw/arm/qcom-apq8064.h
+@@ -75,6 +75,7 @@ struct QcomApq8064State {
+     QcomClkCtlState lcc;
+     QcomRpmState rpm;
+     DeviceState *lpass_q6;      /* the audio DSP; "audiodev" is the board's */
++    DeviceState *slimbus;       /* its "codec-irq" goes where the board has it */
+     MsmUartDmState uart[APQ8064_NUM_UART];
+     QcomTlmmState tlmm;
+     QcomSsbiState ssbi;         /* PM8921 */
